@@ -3,125 +3,106 @@
 
 import SwiftUI
 
-/// the intelligence pane: the engines that can run a feature, then one switch per
+/// the Intelligence add-on's cards: the engines that can run a feature, then one switch per
 /// feature, each off until it is turned on
-struct IntelligenceSettings: View {
+struct IntelligenceSections: View {
     @State private var removing: UUID?
-    /// a copy the pane can observe: `Intelligence.readiness` is a plain cache
-    @State private var readiness = Intelligence.readiness
+    /// a copy the cards can observe: the add-on's readiness is a plain cache
+    @State private var isReady = Addons.intelligence?.isReady ?? false
     @State private var engines = IntelligenceEngine.all
     @State private var isAdding = false
     @State private var addons = Addons.shared
-    @AppStorage(AgentTask.enabledKey) private var agentIsOn = false
-    @AppStorage(AgentTask.fillsSavedKey) private var agentFillsSaved = false
-    private var isReady: Bool { readiness == .ready }
 
     var body: some View {
-        SettingsPage {
-            SettingsHero(
-                symbol: SettingsPane.intelligence.symbol, title: "Intelligence",
-                sentence: "Help that reads the page you're on, on engines you choose.")
-            if addons.installed.contains(.intelligence) {
-                SettingsCard(
-                    title: "Engines",
-                    info: "Apple's model is built into macOS and never leaves this Mac. Add a local server or your own API key to read longer pages."
-                ) {
-                    SettingsPlainRow(title: "Apple on-device model") {
-                        Text(isReady ? "Ready" : "Unavailable").foregroundStyle(.secondary)
+        Group {
+            SettingsCard(
+                title: "Engines",
+                info: "Apple's model is built into macOS and never leaves this Mac. Add a local server or your own API key to read longer pages."
+            ) {
+                SettingsPlainRow(title: "Apple on-device model") {
+                    Text(isReady ? "Ready" : "Unavailable").foregroundStyle(.secondary)
+                }
+                .settingsAnchor(.onDeviceModel)
+                if !isReady {
+                    HStack {
+                        Label(Addons.intelligence?.readinessNote ?? "", systemImage: "exclamationmark.triangle")
+                            .font(.caption)
+                            .foregroundStyle(.warning)
+                        Spacer(minLength: 12)
+                        Button("Open Apple Intelligence Settings") {
+                            if let url = URL(
+                                string: "x-apple.systempreferences:com.apple.Siri-Settings.extension")
+                            {
+                                NSWorkspace.shared.open(url)
+                            }
+                        }
                     }
-                    .settingsAnchor(.onDeviceModel)
-                    if !isReady {
-                        HStack {
-                            Label(readiness.explanation, systemImage: "exclamationmark.triangle")
+                }
+                ForEach(engines) { engine in
+                    HStack {
+                        VStack(alignment: .leading, spacing: 1) {
+                            Text(engine.name)
+                            Text("\(engine.model) · \(engine.isOnThisMac ? "this Mac" : engine.host)")
                                 .font(.caption)
-                                .foregroundStyle(.warning)
-                            Spacer(minLength: 12)
-                            Button("Open Apple Intelligence Settings") {
-                                if let url = URL(
-                                    string: "x-apple.systempreferences:com.apple.Siri-Settings.extension")
-                                {
-                                    NSWorkspace.shared.open(url)
-                                }
-                            }
+                                .foregroundStyle(.secondary)
                         }
-                    }
-                    ForEach(engines) { engine in
-                        HStack {
-                            VStack(alignment: .leading, spacing: 1) {
-                                Text(engine.name)
-                                Text("\(engine.model) · \(engine.isOnThisMac ? "this Mac" : engine.host)")
-                                    .font(.caption)
-                                    .foregroundStyle(.secondary)
+                        Spacer(minLength: 12)
+                        Button("Remove", role: .destructive) { removing = engine.id }
+                            .controlSize(.small)
+                            .confirmationDialog(
+                                "Remove \(engine.name)?", isPresented: Binding { removing == engine.id } set: { if !$0 { removing = nil } }
+                            ) {
+                                Button("Remove", role: .destructive) { remove(engine) }
                             }
-                            Spacer(minLength: 12)
-                            Button("Remove", role: .destructive) { removing = engine.id }
-                                .controlSize(.small)
-                                .confirmationDialog(
-                                    "Remove \(engine.name)?", isPresented: Binding { removing == engine.id } set: { if !$0 { removing = nil } }
-                                ) {
-                                    Button("Remove", role: .destructive) { remove(engine) }
-                                }
-                        }
                     }
-                    Button("Add Engine…") { isAdding = true }
-                        .frame(maxWidth: .infinity, alignment: .trailing)
-                        .settingsAnchor(.addEngine)
                 }
-
-                SettingsCard(title: "Features") {
-                    FeatureRow(
-                        Intelligence.tidyTitlesKey, "Tidy tab names",
-                        info: "Gives pinned tabs and favourites short names. Tabs you named yourself are never changed.",
-                        sends: "page titles and descriptions", anchor: .tidyTabNames, engines: engines, isAppleReady: isReady
-                    ) {
-                        // names you typed yourself are untouched
-                        TabNameStore.shared.clearAllGenerated()
-                        Task { await Intelligence.shared.reset() }
-                    }
-                    FeatureRow(
-                        Intelligence.askPageKey, "Ask about this page (⌘F)",
-                        info: "Adds a question mode to Find that answers only from the current page.",
-                        sends: "the page's text and your question", anchor: .askAboutPage, engines: engines,
-                        isAppleReady: isReady)
-                    FeatureRow(
-                        Intelligence.iconIdeasKey, "Icon ideas",
-                        info: "Suggests icons for a space from its name, and for what you type in the icon picker.",
-                        sends: "what you type", anchor: .iconIdeas, engines: engines, isAppleReady: isReady)
-                    FeatureRow(
-                        Intelligence.settingsSearchKey, "Ask in Settings search",
-                        info: "Finds a setting from a question when no name matches.",
-                        sends: "what you type", anchor: .askSettings, engines: engines, isAppleReady: isReady)
-                    FeatureRow(
-                        Intelligence.routingRulesKey, "Link rules from a sentence",
-                        info: "Drafts a link rule from a sentence you write. Nothing is saved until you confirm it.",
-                        sends: "your sentence and space names", anchor: .rulesFromWords, engines: engines,
-                        isAppleReady: isReady)
-                    if addons.installed.contains(.capture) { FeatureRow(
-                        Intelligence.captureSecretsKey, "Spot secrets in captures",
-                        info: "Scan in the capture editor asks about strings its patterns can't settle. It runs only on a model on this Mac.",
-                        sends: "unclear strings from a capture", anchor: .captureSecrets, engines: engines,
-                        isAppleReady: isReady) }
-                }
+                Button("Add Engine…") { isAdding = true }
+                    .frame(maxWidth: .infinity, alignment: .trailing)
+                    .settingsAnchor(.addEngine)
             }
 
-            if addons.installed.contains(.agent) {
-                SettingsCard(title: "Built-in Agent") {
-                    TaggedSwitchRow(
-                        title: "Built-in agent",
-                        info: "Works in your tabs when you ask, from File > Ask Agent. It runs on Claude Code on this Mac, "
-                            + "under your Claude account, and counts against that plan.",
-                        tag: "Claude Code",
-                        isOn: Binding(get: { agentIsOn }, set: { AgentTask.isEnabled = $0 }).undoable("Built-in agent"))
-                    .settingsAnchor(.builtInAgent)
-                    SettingsToggle(
-                        title: "Let the agent fill saved passwords and cards",
-                        info: "Artemis fills them itself and asks for \(OwnerUnlock.method) every time. The agent never sees them.",
-                        isOn: $agentFillsSaved)
-                    .disabled(!agentIsOn)
-                    .settingsAnchor(.agentFillsSaved)
+            SettingsCard(title: "Features") {
+                FeatureRow(
+                    IntelligenceKeys.tidyTitles, "Tidy tab names",
+                    info: "Gives pinned tabs and favourites short names. Tabs you named yourself are never changed.",
+                    sends: "page titles and descriptions", anchor: .tidyTabNames, engines: engines, isAppleReady: isReady
+                ) {
+                    // names you typed yourself are untouched
+                    TabNameStore.shared.clearAllGenerated()
+                    Task { await Addons.intelligence?.reset() }
                 }
-
-                AgentSections()
+                FeatureRow(
+                    IntelligenceKeys.askPage, "Ask about this page (⌘F)",
+                    info: "Adds a question mode to Find that answers only from the current page.",
+                    sends: "the page's text and your question", anchor: .askAboutPage, engines: engines,
+                    isAppleReady: isReady)
+                FeatureRow(
+                    IntelligenceKeys.iconIdeas, "Icon ideas",
+                    info: "Suggests icons for a space from its name, and for what you type in the icon picker.",
+                    sends: "what you type", anchor: .iconIdeas, engines: engines, isAppleReady: isReady)
+                FeatureRow(
+                    IntelligenceKeys.settingsSearch, "Ask in Settings search",
+                    info: "Finds a setting from a question when no name matches.",
+                    sends: "what you type", anchor: .askSettings, engines: engines, isAppleReady: isReady)
+                FeatureRow(
+                    IntelligenceKeys.askHistory, "Ask your history",
+                    info: "Orders the pages ⌘T finds for a question like \"the recipe from last week\" and says why each fits.",
+                    sends: "your question and the titles of pages it found", anchor: .askHistory, engines: engines,
+                    isAppleReady: isReady)
+                FeatureRow(
+                    IntelligenceKeys.routingRules, "Link rules from a sentence",
+                    info: "Drafts a link rule from a sentence you write. Nothing is saved until you confirm it.",
+                    sends: "your sentence and space names", anchor: .rulesFromWords, engines: engines,
+                    isAppleReady: isReady)
+                FeatureRow(
+                    IntelligenceKeys.sortTabs, "Name tidied folders",
+                    info: "Tidy Tabs groups tabs by what they are for. On, a model names each folder it makes.",
+                    sends: "words and titles from a group of tabs", anchor: .sortTabs, engines: engines, isAppleReady: isReady)
+                if addons.installed.contains(.capture) { FeatureRow(
+                    IntelligenceKeys.captureSecrets, "Spot secrets in captures",
+                    info: "Scan in the capture editor asks about strings its patterns can't settle. It runs only on a model on this Mac.",
+                    sends: "unclear strings from a capture", anchor: .captureSecrets, engines: engines,
+                    isAppleReady: isReady) }
             }
         }
         .onAppear(perform: refreshReadiness)
@@ -138,8 +119,8 @@ struct IntelligenceSettings: View {
     }
 
     private func refreshReadiness() {
-        Intelligence.refreshReadiness()
-        readiness = Intelligence.readiness
+        Addons.intelligence?.refreshReadiness()
+        isReady = Addons.intelligence?.isReady ?? false
     }
 
     /// features that ran on the engine go back to Apple's model
@@ -147,9 +128,32 @@ struct IntelligenceSettings: View {
         engine.key = ""
         engines.removeAll { $0.id == engine.id }
         IntelligenceEngine.all = engines
-        for key in Intelligence.featureKeys.map(Intelligence.engineKey)
+        for key in IntelligenceKeys.all.map(IntelligenceKeys.engine)
         where UserDefaults.standard.string(forKey: key) == engine.id.uuidString {
             UserDefaults.standard.removeObject(forKey: key)
+        }
+    }
+}
+
+struct BuiltInAgentCard: View {
+    @AppStorage(AgentTask.enabledKey) private var agentIsOn = false
+    @AppStorage(AgentTask.fillsSavedKey) private var agentFillsSaved = false
+
+    var body: some View {
+        SettingsCard(title: "Built-in Agent") {
+            TaggedSwitchRow(
+                title: "Built-in agent",
+                info: "Works in your tabs when you ask, from File > Ask Agent. It runs on Claude Code on this Mac, "
+                    + "under your Claude account, and counts against that plan.",
+                tag: "Claude Code",
+                isOn: Binding(get: { agentIsOn }, set: { AgentTask.isEnabled = $0 }).undoable("Built-in agent"))
+            .settingsAnchor(.builtInAgent)
+            SettingsToggle(
+                title: "Let the agent fill saved passwords and cards",
+                info: "Artemis fills them itself and asks for \(OwnerUnlock.method) every time. The agent never sees them.",
+                isOn: $agentFillsSaved)
+            .disabled(!agentIsOn)
+            .settingsAnchor(.agentFillsSaved)
         }
     }
 }
@@ -179,7 +183,7 @@ private struct FeatureRow: View {
         self.isAppleReady = isAppleReady
         self.turnedOff = turnedOff
         _isOn = AppStorage(wrappedValue: false, key)
-        _engineID = AppStorage(wrappedValue: "", Intelligence.engineKey(key))
+        _engineID = AppStorage(wrappedValue: "", IntelligenceKeys.engine(key))
     }
 
     var body: some View {

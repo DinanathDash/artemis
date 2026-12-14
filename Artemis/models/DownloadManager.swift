@@ -16,6 +16,8 @@ final class DownloadItem: NSObject, Identifiable {
     private(set) var filename = "Download"
     private(set) var state: State = .downloading
     private(set) var fractionCompleted: Double = 0
+    /// bytes so far, while the server hasn't said how many are coming
+    private(set) var unsizedBytes: Int64?
     private(set) var destination: URL?
     private(set) var errorText: String?
 
@@ -29,6 +31,7 @@ final class DownloadItem: NSObject, Identifiable {
     @ObservationIgnored let agentFolder: URL?
     func isFrom(_ webView: WKWebView) -> Bool { download?.webView === webView }
     @ObservationIgnored private var progressObservation: NSKeyValueObservation?
+    @ObservationIgnored private var bytesObservation: NSKeyValueObservation?
     /// the name the requester chose, over the one the response suggests
     @ObservationIgnored private let preferredFilename: String?
     /// where WebKit writes until the download finishes: `name.download`, so Finder,
@@ -57,6 +60,19 @@ final class DownloadItem: NSObject, Identifiable {
                 self?.fractionCompleted = fraction
             }
         }
+        // whole MB only, for the same reason
+        var counted: Int64 = -(1 << 20)
+        bytesObservation = download.progress.observe(\.completedUnitCount) { [weak self] progress, _ in
+            let bytes = progress.completedUnitCount
+            guard progress.totalUnitCount < 0, bytes - counted >= 1 << 20 else { return }
+            counted = bytes
+            DispatchQueue.main.async { self?.unsizedBytes = bytes }
+        }
+    }
+
+    /// how far it has got: a percentage, or the bytes so far while the size is unknown
+    var progressText: String {
+        unsizedBytes.map { ByteCountFormatter.string(fromByteCount: $0, countStyle: .file) } ?? "\(Int(fractionCompleted * 100))%"
     }
 
     init(blocked filename: String, isPrivate: Bool) {
@@ -178,8 +194,8 @@ extension DownloadItem: WKDownloadDelegate {
         completionHandler: @escaping (URL?) -> Void
     ) {
         if let agentFolder {
-            let name = (preferredFilename ?? suggestedFilename).replacingOccurrences(of: "/", with: "_").replacingOccurrences(of: ":", with: "_")
-            return start(at: Self.uniqueURL(for: agentFolder.appendingPathComponent(Self.plainName(name))), download, completionHandler)
+            let name = Self.plainName(preferredFilename ?? suggestedFilename)
+            return start(at: Self.uniqueURL(for: agentFolder.appendingPathComponent(name)), download, completionHandler)
         }
         Self.chooseDestination(for: preferredFilename ?? suggestedFilename, in: download.webView?.window) {
             [weak self] url, picked in
@@ -189,11 +205,20 @@ extension DownloadItem: WKDownloadDelegate {
         }
     }
 
-    /// a name shown as it is: no bidi controls, which can show `gpj.command` as `dnammoc.jpg`,
-    /// and no leading dot hiding the file
+    /// one path component, shown as it is on one line: no separators, no bidi controls, which can show
+    /// `gpj.command` as `dnammoc.jpg`, no line breaks pushing the extension off the label, no leading dot
     static func plainName(_ name: String) -> String {
-        let plain = String(String.UnicodeScalarView(name.unicodeScalars.filter { !$0.properties.isBidiControl })).drop { $0 == "." }
+        let shown = name.unicodeScalars.filter(isShown).map { $0 == "/" || $0 == ":" ? "_" : $0 }
+        let plain = String(String.UnicodeScalarView(shown)).drop { $0 == "." }
         return plain.isEmpty ? "Download" : String(plain)
+    }
+
+    private static func isShown(_ scalar: Unicode.Scalar) -> Bool {
+        if scalar.properties.isBidiControl { return false }
+        switch scalar.properties.generalCategory {
+        case .control, .lineSeparator, .paragraphSeparator: return false
+        default: return true
+        }
     }
 
     /// a non-clashing name in the chosen folder, or where a save panel says when asking each time,
@@ -333,11 +358,18 @@ final class DownloadManager {
     /// finished ones for a few seconds
     private(set) var shelf: [DownloadItem] = []
 
-    /// the share of everything on the shelf still running that has arrived
+    /// the share of everything on the shelf still running, of known size, that has arrived
     var fraction: Double {
-        let running = shelf.filter { $0.state == .downloading }
-        guard !running.isEmpty else { return 1 }
+        let running = shelf.filter { $0.state == .downloading && $0.unsizedBytes == nil }
+        guard !running.isEmpty else { return shelf.contains { $0.state == .downloading } ? 0 : 1 }
         return running.map(\.fractionCompleted).reduce(0, +) / Double(running.count)
+    }
+
+    /// the shelf's progress: the share arrived, or the bytes so far while no running download has a known size
+    var progressText: String {
+        let running = shelf.filter { $0.state == .downloading }
+        guard !running.isEmpty, running.allSatisfy({ $0.unsizedBytes != nil }) else { return "\(Int(fraction * 100))%" }
+        return ByteCountFormatter.string(fromByteCount: running.compactMap(\.unsizedBytes).reduce(0, +), countStyle: .file)
     }
 
     func register(_ download: WKDownload, filename: String? = nil, into agentFolder: URL? = nil) {

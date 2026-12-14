@@ -33,13 +33,14 @@ final class ExtensionWindow: NSObject, WKWebExtensionWindow {
 
     /// what a profile's extensions see of this window: the space you're in when it
     /// is theirs, else the first of their own. never another profile's tabs, and
-    /// incognito ones only in an incognito window. a locked space has no selected tab
+    /// incognito ones only in an incognito window. a locked space shows only its favourites
     @MainActor
     private func space(for context: WKWebExtensionContext) -> (tabs: [BrowserTab], selected: BrowserTab?) {
         guard let scope else { return ([], nil) }
         let lock = SpaceLock.shared
         if parent != nil {
-            return (scope.currentSpace.tabs, lock.unlocked(scope.currentSpace.selectedTab, in: scope.currentSpace))
+            let space = scope.currentSpace
+            return (lock.isLocked(space) ? [] : space.tabs, lock.unlocked(space.selectedTab, in: space))
         }
         let profile = context.webExtensionController.flatMap(WebExtensionRuntime.profile(of:))
             ?? Profile.defaultID
@@ -47,7 +48,8 @@ final class ExtensionWindow: NSObject, WKWebExtensionWindow {
             ? scope.currentSpace : scope.spaces.first { $0.profileID == profile }
         let essentials = scope.core.profile(profile)?.essentials ?? []
         let selected = space?.selectedTab ?? essentials.first
-        return (((space?.tabs ?? []) + essentials).filter { !$0.isPrivate }, lock.unlocked(selected, in: space))
+        let open = space.map(lock.isLocked) == true ? [] : space?.tabs ?? []
+        return ((open + essentials).filter { !$0.isPrivate }, lock.unlocked(selected, in: space))
     }
 
     /// favourites are open tabs too, and WebKit throws the whole list away when
@@ -86,6 +88,43 @@ final class ExtensionWindow: NSObject, WKWebExtensionWindow {
         await MainActor.run {
             let own = parent == nil ? nil : tabManager.flatMap(BrowserWindows.shared.window(of:))
             (own ?? Lobby.keyWindow)?.makeKeyAndOrderFront(nil)
+        }
+    }
+}
+
+/// a window an extension made with `windows.create`. its pages are tabs of the browser window;
+/// to the extension it is a window of its own, gone when the last of them closes
+final class CreatedExtensionWindow: NSObject, WKWebExtensionWindow {
+    var pages: [BrowserTab]
+    weak var controller: WKWebExtensionController?
+    private let type: WKWebExtension.WindowType
+
+    init(pages: [BrowserTab], type: WKWebExtension.WindowType, controller: WKWebExtensionController) {
+        self.pages = pages
+        self.type = type
+        self.controller = controller
+    }
+
+    /// a page whose space has since locked drops out until it opens
+    private var shown: [BrowserTab] { pages.filter { !$0.isLockedAway } }
+
+    func tabs(for context: WKWebExtensionContext) -> [any WKWebExtensionTab] { shown }
+
+    func activeTab(for context: WKWebExtensionContext) -> (any WKWebExtensionTab)? { shown.first }
+
+    func windowType(for context: WKWebExtensionContext) -> WKWebExtension.WindowType { type }
+
+    func focus(for context: WKWebExtensionContext) async throws {
+        try await MainActor.run {
+            guard let page = shown.first else { throw ExtensionManager.tabLocked }
+            page.manager?.selectedTabID = page.id
+        }
+    }
+
+    func close(for context: WKWebExtensionContext) async throws {
+        try await MainActor.run {
+            if shown.isEmpty { throw ExtensionManager.tabLocked }
+            for page in shown { page.manager?.close(page) }
         }
     }
 }

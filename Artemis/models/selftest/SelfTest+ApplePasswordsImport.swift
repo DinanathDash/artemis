@@ -21,7 +21,7 @@ extension SelfTest {
     }
 
     /// a ZIP of `files` made with `ditto` in `work`; nil when `ditto` fails
-    private static func zipped(_ files: [String: Data], in work: URL, name: String) -> URL? {
+    static func zipped(_ files: [String: Data], in work: URL, name: String) -> URL? {
         let source = work.appending(path: name + "-src")
         try? FileManager.default.createDirectory(at: source, withIntermediateDirectories: true)
         for (path, data) in files { try? data.write(to: source.appending(path: path)) }
@@ -138,9 +138,9 @@ extension SelfTest {
         let card = autofill.cards(in: profile).first { $0.last4 == "1111" }
         record(
             "apple passwords cxf: a login with its code and note, a passkey that signs, and a card; a re-import changes nothing",
-            cxfFirst?.counts.added == 1 && cxfFirst?.passkeys == 1 && cxfFirst?.cards == 1 && cxfFirst?.counts.skipped == 2
-                && cxfAgain?.counts.added == 0 && cxfAgain?.counts.updated == 0 && cxfAgain?.passkeys == 0
-                && cxfAgain?.cards == 0 && cxfAgain?.counts.skipped == 5 && cxfAgain?.keptPasskeys.isEmpty == true
+            cxfFirst?.counts.added == 1 && cxfFirst?.passkeys.count == 1 && cxfFirst?.cards.count == 1 && cxfFirst?.counts.skipped == 2
+                && cxfAgain?.counts.added == 0 && cxfAgain?.counts.updated == 0 && cxfAgain?.passkeys.count == 0
+                && cxfAgain?.cards.count == 0 && cxfAgain?.counts.skipped == 5 && cxfAgain?.keptPasskeys.isEmpty == true
                 && cxfLogin?.title == "Code Host" && cxfLogin?.notes == "Backup note line 1\nLine 2"
                 && cxfLogin.flatMap(store.oneTimeCode(for:))?.code(at: at59) == "287082" && signs
                 && card?.holder == "Ada Lovelace" && card?.expiryMonth == 12 && card?.expiryYear == 2029
@@ -246,7 +246,7 @@ extension SelfTest {
             (try? ApplePasswordsImport.parse(deep, into: profile))?.logins.isEmpty != false
                 && (try? ApplePasswordsImport.parse(deepCollections, into: profile))?.counted.skipped == 0
                 && hostileReport?.counts.added == 1 && numbers.map { store.oneTimeCode(for: $0) == nil } == true
-                && hostileReport?.cards == 0 && hostileReport?.passkeys == 0 && hostileReport?.counts.skipped == 9
+                && hostileReport?.cards.count == 0 && hostileReport?.passkeys.count == 0 && hostileReport?.counts.skipped == 9
                 && bigReport?.counts.added == 1 && bigReport?.counts.skipped == 1
                 && unterminated?.counts.added == 0 && unterminated?.counts.skipped == 1,
             "hostile=\(String(describing: hostileReport)) big=\(String(describing: bigReport)) open=\(String(describing: unterminated))")
@@ -273,7 +273,7 @@ extension SelfTest {
         record(
             "apple passwords: a differing passkey is kept as is and said so, until Replace writes it over ours",
             oursAdded && keptOurs && keptLine.contains("0 passkeys imported, 1 kept as is")
-                && importRun.report.passkeys == 1 && importRun.report.keptPasskeys.isEmpty
+                && importRun.report.passkeys.count == 1 && importRun.report.keptPasskeys.isEmpty
                 && store.passkeys(in: profile).contains { $0.id == replacedID } && store.passkeyKey(ours) == nil,
             keptLine)
 
@@ -322,7 +322,7 @@ extension SelfTest {
         let origin = PasswordStore.importOrigin
         record(
             "apple passwords: hosts are normalised; passkeys for another site, app logins and comma tails are left out",
-            siteReport?.wrongSite == 1 && siteReport?.passkeys == 1 && siteReport?.counts.appOnly == 1
+            siteReport?.wrongSite == 1 && siteReport?.passkeys.count == 1 && siteReport?.counts.appOnly == 1
                 && siteReport?.text.contains("1 passkey for the wrong website left out") == true
                 && pathReport?.counts.added == 1 && pathReport?.counts.appOnly == 1
                 && login("https://comma.selftest.example") != nil && login("https://b") == nil
@@ -331,6 +331,87 @@ extension SelfTest {
                 && origin("http://site.example:8080") == "http://site.example:8080" && origin("ftp://site.example") == nil
                 && origin("https://[::1]:8443/") == "https://[::1]:8443" && origin("site.example") == "https://site.example",
             "sites=\(String(describing: siteReport)) path=\(String(describing: pathReport))")
+
+        // other managers' files
+        func json(_ object: Any) -> Data { (try? JSONSerialization.data(withJSONObject: object)) ?? Data() }
+        let bitwarden = json([
+            "encrypted": false,
+            "items": [
+                [
+                    "id": "b1", "type": 1, "name": "Bank", "notes": "pin in drawer",
+                    "login": [
+                        "username": "fin", "password": "bw-one", "totp": rfc,
+                        "uris": [["uri": "https://bank.bitwarden.example"], ["uri": "https://bank2.bitwarden.example"]],
+                        "fido2Credentials": [
+                            [
+                                "credentialId": "b64." + Data("bw-cred".utf8).base64URL, "keyValue": pk.derRepresentation.base64URL,
+                                "rpId": "bitwarden.example", "userHandle": Data("u".utf8).base64URL, "userName": "fin",
+                            ]
+                        ],
+                    ],
+                ],
+                ["id": "b2", "type": 2, "name": "A note", "notes": "just text"],
+            ],
+        ])
+        let enpass = json([
+            "folders": [],
+            "items": [
+                [
+                    "uuid": "e1", "title": "Mail", "trashed": 0,
+                    "fields": [
+                        ["type": "url", "value": "https://mail.enpass.example", "deleted": 0],
+                        ["type": "email", "value": "fin@enpass.example", "deleted": 0],
+                        ["type": "password", "value": "en-pw", "deleted": 0],
+                    ],
+                ],
+                ["uuid": "e2", "title": "Gone", "trashed": 1, "fields": [["type": "password", "value": "x"]]],
+            ],
+        ])
+        let pux = json([
+            "accounts": [
+                [
+                    "vaults": [
+                        [
+                            "items": [
+                                [
+                                    "uuid": "p1", "state": "active", "overview": ["title": "Shop", "url": "https://shop.pux.example"],
+                                    "details": [
+                                        "loginFields": [
+                                            ["designation": "username", "value": "fin"], ["designation": "password", "value": "op-pw"],
+                                        ],
+                                        "sections": [["fields": [["value": ["totp": "otpauth://totp/Shop?secret=\(rfc)"]]]]],
+                                    ],
+                                ],
+                                ["uuid": "p2", "state": "archived", "overview": ["url": "https://old.pux.example"]],
+                            ]
+                        ]
+                    ]
+                ]
+            ]
+        ])
+        let foreign = [bitwarden, enpass].compactMap { try? ApplePasswordsImport.parse($0, into: profile) }
+        var puxParsed: ApplePasswordsImport.Parsed?
+        if let zip = zipped(["export.data": pux, "export.attributes": json(["version": 3])], in: work, name: "lab") {
+            let file = zip.deletingPathExtension().appendingPathExtension("1pux")
+            try? FileManager.default.moveItem(at: zip, to: file)
+            puxParsed = try? await ApplePasswordsImport.read(file, into: profile)
+        }
+        let sealed = [json(["encrypted": true, "passwordProtected": true, "data": "2.x|y|z"]), json(["encrypted": true, "items": []])]
+        let csvs = "type,name,url,email,username,password,otpUrl,additional_urls\n"
+            + "login,Proton,https://proton.csv.example,fin@proton.example,,pp,otpauth://totp/P?secret=\(rfc),\"[\"\"https://more.csv.example\"\"]\"\n"
+        let more = PasswordStore.entries(csvs)?.entries ?? []
+        record(
+            "import flow: Bitwarden, Enpass and 1Password files bring their logins, codes and passkeys; an encrypted one says so",
+            foreign.count == 2 && foreign[0].logins.map(\.origin) == ["https://bank.bitwarden.example", "https://bank2.bitwarden.example"]
+                && foreign[0].logins.allSatisfy { $0.code != nil && $0.notes == "pin in drawer" } && foreign[0].passkeys.count == 1
+                && foreign[0].passkeys.first?.passkey.id == Data("bw-cred".utf8).base64URL && foreign[0].counted.skipped == 1
+                && foreign[1].logins.map { "\($0.username) \($0.password)" } == ["fin@enpass.example en-pw"]
+                && puxParsed?.logins.map { "\($0.origin) \($0.username) \($0.code != nil)" } == ["https://shop.pux.example fin true"]
+                && sealed.allSatisfy { failure($0) == .encrypted }
+                && more.map { "\($0.origin) \($0.username) \($0.code != nil)" }
+                    == ["https://proton.csv.example fin@proton.example true", "https://more.csv.example fin@proton.example true"],
+            "\(foreign.map { ($0.logins.count, $0.passkeys.count, $0.counted.skipped) }) pux=\(puxParsed?.logins.count ?? -1) "
+                + "sealed=\(sealed.map { String(describing: failure($0)) }) csv=\(more.map(\.origin))")
     }
 
     /// `applepasswordsshots`: the import sheet before a file and after one with conflicts, into

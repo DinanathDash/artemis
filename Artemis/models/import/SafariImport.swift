@@ -13,20 +13,28 @@ nonisolated enum SafariImport {
     private static let specials: Set<String> = ["pinned", "privatePinned", "recentlyClosed", "TopScopedBookmarkList"]
 
     static func detect(home: URL) -> [ImportedBrowser] {
+        [("Safari", bundleID, "Safari"), ("Safari Technology Preview", "com.apple.SafariTechnologyPreview", "SafariTechnologyPreview")]
+            .flatMap { detect(home: home, name: $0, bundleID: $1, folder: $2) }
+    }
+
+    /// `folder` names the app's data folder in ~/Library and in its container's Library
+    private static func detect(home: URL, name: String, bundleID: String, folder: String) -> [ImportedBrowser] {
         let files = FileManager.default
-        let safari = home.appending(path: "Library/Safari")
+        let safari = home.appending(path: "Library/\(folder)")
         guard files.fileExists(atPath: safari.path) else { return [] }
-        var browser = ImportedBrowser(name: "Safari", bundleID: bundleID, family: .safari, root: safari)
+        var browser = ImportedBrowser(name: name, bundleID: bundleID, family: .safari, root: safari)
         // checked before any container path is touched
         guard SQLiteCopy.isReadable(safari.appending(path: "Bookmarks.plist")) else {
             browser.wall = .fullDiskAccess
             return [browser]
         }
-        let container = home.appending(path: "Library/Containers/com.apple.Safari/Data/Library")
+        let container = home.appending(path: "Library/Containers/\(bundleID)/Data/Library")
+        var unread: [String] = []
         let tree = kids(
-            (try? Data(contentsOf: safari.appending(path: "Bookmarks.plist")))
-                .flatMap { try? PropertyListSerialization.propertyList(from: $0, format: nil) as? [String: Any] } ?? [:])
-        let tabs = SQLiteCopy.withDatabase(at: container.appending(path: "Safari/SafariTabs.db"), read) ?? Tabs()
+            Importers.read(safari.appending(path: "Bookmarks.plist"), as: "bookmarks", unread: &unread) {
+                try? PropertyListSerialization.propertyList(from: $0, format: nil) as? [String: Any]
+            } ?? [:])
+        let tabs = SQLiteCopy.withDatabase(at: container.appending(path: "\(folder)/SafariTabs.db"), read) ?? Tabs()
 
         let rows = tabs.rows
         let byID = Dictionary(rows.map { ($0.id, $0) }) { first, _ in first }
@@ -111,7 +119,7 @@ nonisolated enum SafariImport {
         browser.profiles = keys.indices.map { at in
             let row = at == 0 ? defaultRow : named[at - 1]
             let key = keys[at]
-            let folder = at == 0 ? safari : container.appending(path: "Safari/Profiles/\(key.uppercased())")
+            let folder = at == 0 ? safari : container.appending(path: "\(folder)/Profiles/\(key.uppercased())")
             let history = folder.appending(path: "History.db")
             let hasHistory = files.fileExists(atPath: history.path)
             let jars =
@@ -119,10 +127,11 @@ nonisolated enum SafariImport {
                 ? [container.appending(path: "Cookies/Cookies.binarycookies"), home.appending(path: "Library/Cookies/Cookies.binarycookies")]
                 : [container.appending(path: "WebKit/WebsiteDataStore/\(key.lowercased())/Cookies/Cookies.binarycookies")]
             let jar = jars.first { files.fileExists(atPath: $0.path) }
+            let ownFavourites = row?.attributes["CustomFavoritesFolderServerID"] as? String
             let bar =
                 at == 0
                 ? tree.first { $0["Title"] as? String == "BookmarksBar" }
-                : (row?.attributes["CustomFavoritesFolderServerID"] as? String).flatMap { favouritesFolder(tree, $0, 0) }
+                : ownFavourites.flatMap { favouritesFolder(tree, $0, 0) }
             return ImportedProfile(
                 id: Importers.stableID("\(bundleID)/profile/\(key)"), key: key,
                 name: row?.title.flatMap { $0.isEmpty ? nil : $0 } ?? (at == 0 ? "Personal" : "Profile"),
@@ -131,7 +140,7 @@ nonisolated enum SafariImport {
                 history: hasHistory ? .safari(history) : nil, cookies: jar.map { [.binary($0)] } ?? [],
                 logins: .csvOnly(hint: passwordsHint),
                 historyCount: hasHistory ? SQLiteCopy.count(history, "SELECT count(*) FROM history_items;") : 0,
-                cookieCount: jar.map(BinaryCookies.count) ?? 0)
+                cookieCount: jar.map(BinaryCookies.count) ?? 0, unreadable: at == 0 || ownFavourites != nil ? unread : [])
         }
         return [browser]
     }
@@ -166,7 +175,7 @@ nonisolated enum SafariImport {
             guard let url = entry["url"] as? String, let micros = entry["time_usec"] as? Double else { continue }
             let visit = ImportedVisit(
                 url: url, title: entry["title"] as? String ?? "", lastVisited: Date(timeIntervalSince1970: micros / 1_000_000),
-                visitCount: entry["visit_count"] as? Int ?? 1)
+                visitCount: entry["visits_count"] as? Int ?? entry["visit_count"] as? Int ?? 1)
             guard var known = visits[url] else {
                 visits[url] = visit
                 continue
@@ -192,43 +201,87 @@ nonisolated enum SafariImport {
     /// `root` the caller deletes, and nil leaves nothing behind
     @concurrent static func readExport(_ file: URL) async -> ImportedBrowser? {
         var root = file.deletingLastPathComponent()
-        var found = ["bookmarks.html": file]
+        var files = [file]
         if file.pathExtension.lowercased() == "zip" {
             let destination = exports.appending(path: UUID().uuidString)
             _ = await ZipArchive.extract(file, to: destination)
             root = destination
-            found = [:]
             let unpacked = FileManager.default.enumerator(at: destination, includingPropertiesForKeys: nil)?.allObjects
-            for url in (unpacked as? [URL] ?? []).sorted(by: { $0.path < $1.path }) {
-                let name = url.lastPathComponent.lowercased()
-                for kind in ["bookmarks.html", "history.json", "passwords.csv"] where name.hasSuffix(kind) && found[kind] == nil {
-                    found[kind] = url
+            files = (unpacked as? [URL] ?? []).sorted { $0.path < $1.path }
+        }
+        // file names are in the Mac's language, so each file is known by its kind of content
+        var found: [String: URL] = [:]
+        var histories: [URL] = []
+        var unread: [String] = []
+        // a zip Finder made carries ._ resource-fork files
+        for url in files where !url.lastPathComponent.hasPrefix(".") {
+            switch url.pathExtension.lowercased() {
+            case "html", "htm": found["bookmarks"] = found["bookmarks"] ?? url
+            case "csv": found["passwords"] = found["passwords"] ?? url
+            case "json":
+                let json = Importers.read(url, as: url.lastPathComponent, unread: &unread) {
+                    try? JSONSerialization.jsonObject(with: $0) as? [String: Any]
                 }
+                switch (json?["metadata"] as? [String: Any])?["data_type"] as? String {
+                case "history": histories.append(url)
+                case "payment_cards": found["cards"] = found["cards"] ?? url
+                default: break
+                }
+            default: break
             }
         }
-        let parsed = found["bookmarks.html"].flatMap { try? Data(contentsOf: $0) }.flatMap(BookmarkImport.parse)
-        let visits = found["history.json"].map(exportedHistory)?.count ?? 0
-        let passwords = found["passwords.csv"]
-        guard parsed?.isEmpty == false || visits > 0 || passwords != nil else {
+        // every profile past the first adds its name to the first's file name
+        histories.sort { ($0.lastPathComponent.count, $0.path) < ($1.lastPathComponent.count, $1.path) }
+        let parsed = found["bookmarks"].flatMap { Importers.read($0, as: $0.lastPathComponent, unread: &unread, BookmarkImport.parse) }
+        let visits = histories.map { exportedHistory($0).count }
+        let passwords = found["passwords"]
+        let cards = found["cards"].map(exportedCards) ?? []
+        guard parsed?.isEmpty == false || visits.contains(where: { $0 > 0 }) || passwords != nil || !cards.isEmpty else {
             if root != file.deletingLastPathComponent() { try? FileManager.default.removeItem(at: root) }
             return nil
         }
 
-        func tabs(_ links: [BookmarkImport.Link]) -> [ImportedTab] {
-            links.map { ImportedTab(url: $0.url.absoluteString, title: $0.title) }
-        }
-        let loose = tabs(parsed?.loose ?? []).map(ImportedItem.tab)
-        let folders = (parsed?.folders ?? []).map { ImportedItem.folder(name: $0.name, expanded: false, tabs($0.links).map(ImportedItem.tab)) }
+        let tree = (parsed?.tree ?? []).map { ImportedItem($0, named: false) }
+        let loose = tree.filter { if case .tab = $0 { true } else { false } }
+        let folders = tree.filter { if case .folder = $0 { true } else { false } }
         // the live default profile's key, so an export and a later live read land as one
         let key = "DefaultProfile"
         let profile = ImportedProfile(
             id: Importers.stableID("\(bundleID)/profile/\(key)"), key: key, name: "Safari", isDefault: true, folder: root,
-            favourites: tabs(parsed?.favourites ?? []),
+            favourites: (parsed?.favourites ?? []).map { ImportedTab(url: $0.url.absoluteString, title: $0.title) },
             bookmarks: (loose.isEmpty ? [] : [.folder(name: "Bookmarks", expanded: false, loose)]) + folders,
-            history: visits > 0 ? found["history.json"].map { .safariExport($0) } : nil,
-            logins: passwords.map { .csv($0) } ?? .csvOnly(hint: passwordsHint), historyCount: visits,
-            loginCount: passwords.map(csvRows) ?? 0)
-        return ImportedBrowser(name: "Safari", bundleID: bundleID, family: .safari, root: root, profiles: [profile])
+            history: visits.first.flatMap { $0 > 0 ? .safariExport(histories[0]) : nil },
+            logins: passwords.map { .csv($0) } ?? .csvOnly(hint: passwordsHint), cards: cards,
+            historyCount: visits.first ?? 0, loginCount: passwords.map(csvRows) ?? 0, cardCount: cards.count, unreadable: unread)
+        let first = histories.first?.deletingPathExtension().lastPathComponent ?? ""
+        let others = zip(histories, visits).dropFirst().filter { $0.1 > 0 }.map { url, count in
+            let stem = url.deletingPathExtension().lastPathComponent
+            let suffix = stem.hasPrefix(first) ? String(stem.dropFirst(first.count)) : stem
+            let trimmed = suffix.trimmingCharacters(in: CharacterSet(charactersIn: " -_–—()"))
+            let name = trimmed.isEmpty ? stem : trimmed
+            return ImportedProfile(
+                id: Importers.stableID("\(bundleID)/export/\(name)"), key: "export/\(name)", name: name, folder: root,
+                history: .safariExport(url), historyCount: count)
+        }
+        return ImportedBrowser(name: "Safari", bundleID: bundleID, family: .safari, root: root, profiles: [profile] + others)
+    }
+
+    /// PaymentCards.json from the export, numbers in plain text
+    static func exportedCards(_ json: URL) -> [(card: SavedCard, number: String, code: String?)] {
+        guard let data = try? Data(contentsOf: json),
+            let entries = (try? JSONSerialization.jsonObject(with: data) as? [String: Any])?["payment_cards"] as? [[String: Any]]
+        else { return [] }
+        return entries.compactMap { entry in
+            let number = (entry["card_number"] as? String ?? "").filter(\.isNumber)
+            guard (12...19).contains(number.count) else { return nil }
+            let year = entry["card_expiration_year"] as? Int ?? 0
+            var card = SavedCard(
+                expiryMonth: entry["card_expiration_month"] as? Int ?? 0, expiryYear: year < 100 && year > 0 ? 2000 + year : year,
+                brand: CardBrand(number: number), last4: String(number.suffix(4)))
+            card.holder = entry["cardholder_name"] as? String ?? ""
+            card.nickname = entry["card_name"] as? String ?? ""
+            return (card, number, nil)
+        }
     }
 
     private struct Row {

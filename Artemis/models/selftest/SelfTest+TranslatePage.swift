@@ -377,6 +377,36 @@ extension SelfTest {
             "windows: what another window shows counts as on screen",
             manager.onScreenTabIDs.contains(first.id))
 
+        let panes: [BrowserTab] = (0..<4).map {
+            manager.newTab(url: URL(string: "https://pane.windows.selftest.example/\($0)")!, select: false)
+        }
+        manager.createSplit(panes, anchor: panes[0])
+        manager.selectedTabID = panes[1].id
+        other.selectedTabID = first.id
+        manager.close(panes[1])
+        let paneShown = manager.selectedTab?.id
+        record(
+            "windows: closing a pane of a window's split keeps that window in the split, not on the tab another window picked",
+            paneShown.map { [panes[0].id, panes[2].id, panes[3].id].contains($0) } == true && other.selectedTab?.id == first.id,
+            manager.selectedTab?.displayTitle ?? "nil")
+        manager.selectedTabID = panes[0].id
+        other.selectedTabID = first.id
+        other.close(panes[0])
+        record(
+            "windows: a pane closed from another window keeps the window showing it in its split",
+            manager.selectedTab?.id == panes[2].id && other.selectedTab?.id == first.id,
+            manager.selectedTab?.displayTitle ?? "nil")
+        // panes 2 and 3 are left, a pair
+        manager.selectedTabID = panes[3].id
+        other.selectedTabID = first.id
+        manager.close(panes[3])
+        record(
+            "windows: closing a pane of a two-pane split keeps that window on the other pane, not on the tab another window picked",
+            manager.selectedTab?.id == panes[2].id && other.selectedTab?.id == first.id,
+            manager.selectedTab?.displayTitle ?? "nil")
+        for pane in panes where manager.currentSpace.tabs.contains(where: { $0 === pane }) { manager.close(pane) }
+        manager.selectedTabID = first.id
+
         // deleting a space reindexes every window's pager, and moves any window still on it
         let persisted = manager.core.persistedSpaceID
         let doomed = Space(name: "Doomed", icon: "circle.fill")

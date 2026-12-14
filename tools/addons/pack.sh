@@ -77,8 +77,18 @@ for shot in "$(dirname "$0")"/screenshots/*.jpg; do
   mkdir -p "$OUT/$ID" && cp "$shot" "$OUT/$ID/screenshot-${SHA:0:8}.jpg"
   SHOTS+="${SHOTS:+,}\"$ID\":{\"sha256\":\"$SHA\",\"size\":$SIZE}"
 done
+# demo videos for the store's cards and the add-ons' settings pages: <id>.mp4 in ADDON_VIDEOS, hosted only
+VIDEOS=""
+for video in "${ADDON_VIDEOS:-$HOME/.cache/artemis/addon-videos}"/*.mp4; do
+  [[ -f $video ]] || continue
+  ID=$(basename "$video" .mp4) SHA=$(shasum -a 256 "$video" | awk '{print $1}') SIZE=$(stat -f %z "$video")
+  (( SIZE <= 2097152 )) || die "$video is over 2 MB"
+  mkdir -p "$OUT/$ID" && cp "$video" "$OUT/$ID/demo-${SHA:0:8}.mp4"
+  VIDEOS+="${VIDEOS:+,}\"$ID\":{\"sha256\":\"$SHA\",\"size\":$SIZE}"
+done
 NOW=$(date +%s)
 [[ -z $SHOTS ]] || SHOTS="\"screenshots\":{$SHOTS},"
+[[ -z $VIDEOS ]] || SHOTS+="\"videos\":{$VIDEOS},"
 printf '{"serial":%s,%s%s"addons":{%s}}\n' "$NOW" "${ADDON_CHANNEL:+\"channel\":\"$ADDON_CHANNEL\",\"expires\":$((NOW + 90 * 86400)),}" \
   "$SHOTS" "$ENTRIES" >"$ADDONS/addons.json"
 cp "$ADDONS/addons.json" "$OUT/addons.json"

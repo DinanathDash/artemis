@@ -31,8 +31,8 @@ extension SelfTest {
             let host = window.contentView.flatMap({ sidebarHost(in: $0) })
         else { return record("sidebar focus: the window and its sidebar are up", false) }
         // a hovered peek never leaves
-        if let screen = NSScreen.main {
-            CGWarpMouseCursorPosition(CGPoint(x: screen.frame.maxX - 4, y: screen.frame.maxY - 4))
+        if let screen = window.screen?.visibleFrame, let primary = NSScreen.screens.first {
+            CGWarpMouseCursorPosition(CGPoint(x: screen.maxX - 60, y: primary.frame.maxY - screen.midY))
         }
         let wasCollapsed = manager.isSidebarCollapsed
         // sidebar mode: under the toolbar, ⌘L opens the centred bar and no pill moves
@@ -321,6 +321,7 @@ extension SelfTest {
         let scout = TabManager(kind: .scout)
         let page = scout.openScoutSpace(on: link("scout-page"))
         if let browser = BrowserWindows.shared.browserScope {
+            let kept = browser.selectedTabID
             page.onOpenLink?(link("from-scout"), .backgroundTab)
             page.onOpenLink?(link("from-scout-split"), .split)
             let landed = [opened(link("from-scout"), in: browser), opened(link("from-scout-split"), in: browser)]
@@ -328,11 +329,14 @@ extension SelfTest {
             record(
                 "links: from Scout, ⌘ and ⌥ open behind in the browser",
                 landed.allSatisfy { $0 != nil } && scout.currentSpace.tabs.count == 1
-                    && scout.currentSpace.splitGroups.isEmpty)
+                    && scout.currentSpace.splitGroups.isEmpty && browser.selectedTabID == kept)
+            browser.isCommandBarVisible = true
             page.onOpenLink?(link("from-scout-front"), .foregroundTab)
             let shown = opened(link("from-scout-front"), in: browser)
             made += [shown].compactMap { $0 }
-            record("links: from Scout, ⇧⌘ shows it in the browser", shown != nil && browser.selectedTabID == shown?.id)
+            record(
+                "links: from Scout, ⇧⌘ shows it in the browser",
+                shown != nil && browser.selectedTabID == shown?.id && !browser.isCommandBarVisible)
             page.onOpenLink?(link("from-scout-peek"), .peek)
             record(
                 "links: from Scout, ⇧ loads in place, since a Scout draws no Peek",

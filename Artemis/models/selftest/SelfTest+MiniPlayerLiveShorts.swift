@@ -228,6 +228,11 @@ extension SelfTest {
         let onePinned = PiPGesture.isPinch(spread: 0.22, from: 0.3, midpointMoved: 0.04)
         record("mini-player gestures: fingers spreading apart, or closing on a resting one, pinch",
             apart && onePinned, "apart \(apart) one pinned \(onePinned)")
+        var dragged: PiPGesture.Spread?
+        for d in [0.3, 0.34, 0.38, 0.42] { dragged = PiPGesture.spread(dragged, to: d, mid: .zero, pressed: true) }
+        let released = PiPGesture.spread(PiPGesture.spread(dragged, to: 0.42, mid: .zero, pressed: false), to: 0.48, mid: .zero, pressed: false)
+        record("mini-player gestures: a click-drag with a resting finger never pinches, and a spread after its release does",
+            dragged?.began == false && released.began, "dragged \(dragged?.began ?? false) released \(released.began)")
 
         g = PiPGesture(); frame = start
         _ = g.magnify(.began, by: 0.1, at: &anchor, time: 11, frame: frame, aspect: 16 / 9, minWidth: 260, screens: one)

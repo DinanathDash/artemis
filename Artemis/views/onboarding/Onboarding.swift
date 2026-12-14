@@ -32,8 +32,8 @@ enum Onboarding {
     }
 
     #if ARTEMIS_LAB
-        /// `ARTEMIS_ONBOARDING_STEP=n`: a lab window opens on the nth setup card
-        static let labStep = ProcessInfo.processInfo.environment["ARTEMIS_ONBOARDING_STEP"].flatMap { Int($0) }
+        /// `ARTEMIS_ONBOARDING_STEP=n`, or a lab group setting it: a window opens on the nth setup card
+        static var labStep = ProcessInfo.processInfo.environment["ARTEMIS_ONBOARDING_STEP"].flatMap { Int($0) }
     #endif
 
     /// whether `manager`'s window shows it: the first main window to ask

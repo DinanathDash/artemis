@@ -419,6 +419,20 @@ extension SelfTest {
         if let manager = BrowserWindows.shared.browserScope,
             let searcher = await throwawayContext(["permissions": ["search"]])
         {
+            let unspoken = await gate.handle(["artemisCompat": "tts.speak", "text": "a"], for: searcher)
+            if let speaker = await throwawayContext(["permissions": ["tts"]]) {
+                let end = await gate.handle(["artemisCompat": "tts.speak", "text": "a"], for: speaker)?["event"] as? String
+                let voices = await gate.handle(["artemisCompat": "tts.voices"], for: speaker)?["voices"] as? [[String: Any]] ?? []
+                record("bridge: tts speaks to its end for an extension declaring it, with the system's voices, and for no other",
+                    end == "end" && !voices.isEmpty && unspoken?["event"] == nil,
+                    "\(end ?? "nil"), \(voices.count) voices, undeclared \(String(describing: unspoken))")
+            }
+            let engines = await gate.handle(["artemisCompat": "search.engines"], for: searcher)?["engines"] as? [[String: Any]] ?? []
+            record("bridge: search.get lists the engines, the profile's own marked the default",
+                engines.count == SearchEngine.allCases.count
+                    && engines.filter { $0["isDefault"] as? Bool == true }.compactMap { $0["name"] as? String }
+                        == SearchEngine.allCases.filter { $0 == SearchEngine.current }.map(\.label),
+                "\(engines.count) engines")
             let home = manager.currentSpace
             let work = manager.createProfile(name: "SelfTest Search", icon: "magnifyingglass")
             let away = manager.createSpace(
@@ -517,12 +531,15 @@ extension SelfTest {
             _ = await ask(["artemisCompat": "contentSettings.set", "type": "camera",
                            "primaryPattern": site + "/*", "setting": "allow"])
             let granted = store.decision(for: site, .camera, ephemeral: false)
+            let rulesKey = "extensionPageRules." + settings.uniqueIdentifier + "@" + Profile.defaultID.uuidString
+            UserDefaults.standard.set("[]", forKey: rulesKey)
             ExtensionManager.shared.remove(InstalledExtension(
                 id: settings.uniqueIdentifier, source: .disk, webExtension: settings.webExtension, profiles: [], isPinned: false))
             let left = store.decision(for: site, .camera, ephemeral: false)
             store.forget(site, .camera)
-            record("bridge: an uninstalled extension's site settings go with it",
-                granted == .allow && left == nil, "\(String(describing: granted)) then \(String(describing: left))")
+            record("bridge: an uninstalled extension's site settings and page rules go with it",
+                granted == .allow && left == nil && UserDefaults.standard.string(forKey: rulesKey) == nil,
+                "\(String(describing: granted)) then \(String(describing: left))")
         }
 
         // --- the shim itself, in a real JS engine --------------------------
@@ -621,7 +638,7 @@ extension SelfTest {
         let framed = { (scheme: String, source: String) -> Bool in
             let frame = JSContext()!
             frame.evaluateScript("""
-                globalThis.chrome = { runtime: {} };
+                globalThis.chrome = globalThis.browser = { runtime: { id: "x" } };
                 globalThis.location = { protocol: "\(scheme):", href: "\(scheme)://b.test/", ancestorOrigins: ["https://a.test"] };
                 """)
             frame.evaluateScript(source)
@@ -666,23 +683,163 @@ extension SelfTest {
             ports.evaluateScript("seen.join('|') + ' / ' + opened.length + ' ' + chrome.runtime.lastError").toString()
                 == "Specified native messaging host not found.|Could not establish connection. Receiving end does not exist. / 0 undefined",
             ports.evaluateScript("seen.join('|') + ' / ' + opened.join()").toString())
+        let relays = JSContext()!
+        relays.evaluateScript("""
+            const event = () => { const fns = []; return { addListener: (fn) => fns.push(fn), removeListener: (fn) => fns.splice(fns.indexOf(fn), 1),
+                hasListener: (fn) => fns.includes(fn), fire: (...a) => fns.forEach((fn) => fn(...a)) }; };
+            globalThis.native = [];
+            const none = () => ({ addListener() {}, removeListener() {} });
+            globalThis.chrome = { runtime: { onMessage: event(), onConnect: none(),
+                sendNativeMessage: (id, m) => { native.push(m.text); return Promise.resolve({}); },
+                getManifest: () => ({ permissions: [] }) } };
+            """)
+        relays.evaluateScript(ExtensionCompat.compatJS)
+        relays.evaluateScript("""
+            globalThis.heard = [];
+            chrome.runtime.onMessage.addListener((m) => { heard.push(m.data ? m.data.kind : "relay"); });
+            chrome.runtime.onMessage.fire({ __artemisCompatLog: { artemisCompat: "log", level: "error", text: "relayed-x" } }, {});
+            chrome.runtime.onMessage.fire({ data: { kind: "app" } }, {});
+            """)
+        record("compat: a content script's relayed report reaches the app and none of the extension's listeners",
+            relays.evaluateScript("heard.join() + ' / ' + native.includes('relayed-x')").toString() == "app / true",
+            relays.evaluateScript("heard.join() + ' / ' + native.includes('relayed-x')").toString())
+        let workerRelays = JSContext()!
+        workerRelays.evaluateScript("""
+            const event = () => { const fns = []; return { addListener: (fn) => fns.push(fn), removeListener: (fn) => fns.splice(fns.indexOf(fn), 1),
+                hasListener: (fn) => fns.includes(fn), fire: (...a) => fns.map((fn) => fn(...a)) }; };
+            globalThis.ServiceWorkerGlobalScope = class { static [Symbol.hasInstance]() { return true; } };
+            globalThis.importScripts = () => {};
+            globalThis.setTimeout = () => 0;
+            globalThis.native = [];
+            const none = () => ({ addListener() {}, removeListener() {} });
+            globalThis.chrome = { runtime: { onMessage: event(), onConnect: none(),
+                sendNativeMessage: (id, m) => { native.push(m.text); return Promise.resolve({}); },
+                getManifest: () => ({ permissions: [] }) } };
+            """)
+        workerRelays.evaluateScript(ExtensionCompat.compatJS)
+        workerRelays.evaluateScript("""
+            globalThis.heard = [];
+            const relayed = { __artemisCompatLog: { artemisCompat: "log", level: "error", text: "relayed-y" } };
+            chrome.runtime.onMessage.fire(relayed, {});
+            const listener = (m) => { heard.push(m.data ? m.data.kind : "relay"); };
+            chrome.runtime.onMessage.addListener(listener);
+            chrome.runtime.onMessage.fire(relayed, {});
+            chrome.runtime.onMessage.fire({ data: { kind: "app" } }, {});
+            heard.push(String(chrome.runtime.onMessage.hasListener(listener)));
+            """)
+        record("compat: in a service worker too, a relayed report reaches the app and none of the extension's listeners",
+            workerRelays.evaluateScript("heard.join() + ' / ' + native.includes('relayed-y')").toString() == "app,true / true",
+            workerRelays.evaluateScript("heard.join() + ' / ' + native.includes('relayed-y')").toString()
+                + " " + (workerRelays.exception?.toString() ?? ""))
+        let held = JSContext()!
+        held.evaluateScript("""
+            const event = () => { const fns = []; return { addListener: (fn) => fns.push(fn), removeListener() {}, fire: (...a) => fns.forEach((fn) => fn(...a)) }; };
+            globalThis.posted = [];
+            globalThis.real = { name: "service-controller", error: null, onMessage: event(), onDisconnect: event(),
+                postMessage: (m) => posted.push(m), disconnect() {} };
+            Object.defineProperty(real, "sender", { get: () => null, set() {}, enumerable: true });
+            const none = () => ({ addListener() {}, removeListener() {} });
+            globalThis.chrome = { runtime: { onMessage: none(), onConnect: none(), connect: () => real,
+                sendNativeMessage: () => Promise.resolve({}), getManifest: () => ({ permissions: [] }) } };
+            """)
+        held.evaluateScript(ExtensionCompat.compatJS)
+        held.evaluateScript("""
+            globalThis.heard = [];
+            globalThis.port = chrome.runtime.connect("x", { name: "service-controller" });
+            port.sender = { url: "chrome-extension://x/popup.html" };
+            port.onMessage.addListener((m, p) => heard.push(m + " " + (p === port) + " " + (p.sender && p.sender.url)));
+            port.onDisconnect.addListener((p) => heard.push(p.error && p.error.message));
+            port.postMessage("ask");
+            real.onMessage.fire("reply", real);
+            real.error = { message: "closed" };
+            real.onDisconnect.fire(real);
+            """)
+        record("compat: a page's port keeps the sender the page gives it",
+            held.evaluateScript("heard.join(' | ') + ' / ' + posted.join() + ' ' + port.name").toString()
+                == "reply true chrome-extension://x/popup.html | closed / ask service-controller",
+            held.evaluateScript("heard.join(' | ') + ' / ' + posted.join()").toString())
+        held.evaluateScript("""
+            globalThis.real = { name: "routed", error: null, onMessage: event(), onDisconnect: event(), postMessage() {}, disconnect() {} };
+            globalThis.routed = [];
+            const later = chrome.runtime.connect("x", { name: "routed" });
+            const route = (m) => routed.push("route " + m);
+            const hello = (m) => { routed.push("hello " + m); later.onMessage.removeListener(hello); later.onMessage.addListener(route); };
+            later.onMessage.addListener(hello);
+            real.onMessage.fire("one", real);
+            real.onMessage.fire("two", real);
+            """)
+        record("compat: a port listener added while a message is delivered hears only later ones",
+            held.evaluateScript("routed.join()").toString() == "hello one,route two",
+            held.evaluateScript("routed.join()").toString())
+        let ruled = FileManager.default.temporaryDirectory
+            .appendingPathComponent("selftest-rules-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: ruled) }
+        try? FileManager.default.createDirectory(at: ruled, withIntermediateDirectories: true)
+        try? JSONSerialization.data(withJSONObject: [
+            "manifest_version": 3, "name": "Ruled", "version": "1",
+            "declarative_net_request": ["rule_resources": [["id": "r", "enabled": true, "path": "r.json"]]],
+        ]).write(to: ruled.appendingPathComponent("manifest.json"))
+        let shipped = try? JSONSerialization.data(withJSONObject: (1...3).map { id in
+            ["id": id, "action": ["type": "block"], "condition": ["urlFilter": "||ads\(id).example"]]
+        })
+        try? shipped?.write(to: ruled.appendingPathComponent("r.json"))
+        let ruleIDs = { () -> [Int] in
+            ((try? Data(contentsOf: ruled.appendingPathComponent("r.json")))
+                .flatMap { try? JSONSerialization.jsonObject(with: $0) } as? [[String: Any]] ?? [])
+                .compactMap { $0["id"] as? Int }
+        }
+        let ruleOff = ExtensionCompat.switchRules(of: "r", off: [2, 9], packageRoot: ruled)
+        let afterOff = ruleIDs()
+        ExtensionCompat.patchIfNeeded(packageRoot: ruled)
+        let afterPatch = (ruleIDs(), ExtensionCompat.switchRules(of: "r", packageRoot: ruled))
+        let ruleBack = ExtensionCompat.switchRules(of: "r", on: [2], packageRoot: ruled)
+        record("compat: a single static rule switches off, stays off through a re-patch, and comes back whole",
+            ruleOff == [2] && afterOff == [1, 3] && afterPatch.0 == [1, 3] && afterPatch.1 == [2] && ruleBack == []
+                && ruleIDs() == [1, 2, 3] && ExtensionCompat.switchRules(of: "missing", off: [1], packageRoot: ruled) == nil
+                && !FileManager.default.fileExists(atPath: ruled.appendingPathComponent("__artemis/dnr/r.whole.json").path),
+            "\(String(describing: ruleOff)) \(afterOff) \(afterPatch) \(String(describing: ruleBack)) \(ruleIDs())")
+        let crowded = ruled.appendingPathComponent("crowded", isDirectory: true)
+        try? FileManager.default.createDirectory(at: crowded, withIntermediateDirectories: true)
+        try? FileManager.default.copyItem(
+            at: ruled.appendingPathComponent("manifest.json"), to: crowded.appendingPathComponent("manifest.json"))
+        try? JSONSerialization.data(withJSONObject: (1...40).map { id in
+            ["id": id, "action": ["type": "block"], "condition": ["urlFilter": "||ads\(id).example"]]
+        }).write(to: crowded.appendingPathComponent("r.json"))
+        DispatchQueue.concurrentPerform(iterations: 40) { index in
+            _ = ExtensionCompat.switchRules(of: "r", off: [index + 1], packageRoot: crowded)
+        }
+        let crowdedOff = ExtensionCompat.switchRules(of: "r", packageRoot: crowded)
+        record("compat: static rules switched off at once all stay off",
+            crowdedOff == Array(1...40), "\(crowdedOff?.count ?? -1) of 40 off")
         let own = JSContext()!
         own.evaluateScript("""
             globalThis.got = [];
             class Scripting { executeScript(d) { got.push(d.files.join()); return Promise.resolve([]); } }
-            globalThis.chrome = { scripting: new Scripting(), declarativeNetRequest: {},
-                runtime: { sendNativeMessage: () => Promise.resolve({}), getURL: (p) => "chrome-extension://x/" + p,
+            const off = new Set();
+            globalThis.chrome = { scripting: new Scripting(),
+                declarativeNetRequest: { getEnabledRulesets: () => Promise.resolve(["r"]),
+                    updateEnabledRulesets: (o) => { got.push("recompiled " + o.enableRulesetIds); return Promise.resolve(); } },
+                runtime: { getURL: (p) => "chrome-extension://x/" + p,
+                    sendNativeMessage: (id, m) => {
+                        if (m.artemisCompat !== "rules.static") return Promise.resolve({});
+                        if (m.rulesetId !== "r") return Promise.resolve({ error: "No static ruleset has that id." });
+                        (m.disableRuleIds || []).forEach((n) => off.add(n));
+                        (m.enableRuleIds || []).forEach((n) => off.delete(n));
+                        return Promise.resolve({ disabled: [...off] });
+                    },
                     getManifest: () => ({ permissions: ["scripting", "declarativeNetRequest"] }) } };
             """)
         own.evaluateScript(ExtensionCompat.compatJS)
         own.evaluateScript("""
             chrome.scripting.executeScript({ target: { tabId: 1 }, files: ["chrome-extension://x/a.js", "b.js"] });
             const dnr = chrome.declarativeNetRequest;
-            dnr.updateStaticRules({ rulesetId: "r", enableRuleIds: [1] }).then(() => got.push("enabled"));
-            dnr.updateStaticRules({ rulesetId: "r", disableRuleIds: [1] }).catch(() => got.push("refused"));
+            dnr.updateStaticRules({ rulesetId: "r", disableRuleIds: [1, 2], enableRuleIds: [2] })
+                .then(() => dnr.getDisabledRuleIds({ rulesetId: "r" })).then((ids) => got.push("off " + ids))
+                .then(() => dnr.updateStaticRules({ rulesetId: "none", disableRuleIds: [1] }))
+                .catch(() => got.push("refused"));
             """)
-        record("compat: own-URL script files run as paths; static rules re-enable, never switch off",
-            own.evaluateScript("got.join('|')").toString() == "a.js,b.js|enabled|refused",
+        record("compat: own-URL script files run as paths; a static rule switched off recompiles its ruleset",
+            own.evaluateScript("got.join('|')").toString() == "a.js,b.js|recompiled r|off 1|refused",
             own.evaluateScript("got.join('|')").toString())
         let capture = JSContext()!
         capture.evaluateScript("""
@@ -742,6 +899,304 @@ extension SelfTest {
             ["chrome.privacy", "chrome.idle", "chrome.notifications", "chrome.offscreen", "chrome.identity",
              "chrome.sidePanel", "chrome.downloads", "chrome.search", "chrome.history"]
                 .allSatisfy { plain.evaluateScript("typeof \($0)").toString() == "undefined" })
+        let fills = JSContext()!
+        fills.evaluateScript("""
+            const event = () => { const fns = new Set(); const strict = (f) => {
+                if (typeof f !== "function") throw new Error("a function is expected"); return f; };
+                return { fns, addListener: (f) => fns.add(strict(f)), removeListener: (f) => fns.delete(strict(f)),
+                    hasListener: (f) => fns.has(f) }; };
+            const asked = [], enabled = [], committed = event(), out = {};
+            const runtime = { onMessage: event(),
+                sendNativeMessage: (id, m) => { asked.push(m.artemisCompat + (m.set ? "=" + m.set : m.url || ""));
+                    return Promise.resolve({ language: "fr", cores: 8, model: "Apple M9" }); },
+                sendMessage: (id, message, cb) => { runtime.lastError = { message: "Invalid call to runtime.sendMessage()."
+                    + " The 'extensionID' value is invalid, because cross-extension messaging is not supported." };
+                    cb(); runtime.lastError = undefined; },
+                getManifest: () => ({ manifest_version: 3,
+                    permissions: ["declarativeContent", "privacy", "system.cpu", "tabs", "webNavigation"] }) };
+            globalThis.chrome = { runtime,
+                tabs: { get: (id) => Promise.resolve({ id, url: "https://meet.test/x" }), onUpdated: event(),
+                    query: () => Promise.resolve([{ id: 4, url: "https://meet.test/x" }, { id: 5, url: "https://other.test/" }]) },
+                action: { enable: (id) => enabled.push("+" + id), disable: (id) => enabled.push("-" + id),
+                    setIcon: (details) => { out.icon = Object.keys(details).join(); } },
+                scripting: { registerContentScripts: (scripts) => { out.ported = scripts.map((s) => s.id + s.matches.length).join();
+                    return Promise.resolve(); } },
+                contextMenus: { update: (id, item) => item.parentId
+                    ? Promise.reject(new Error("Parent menu item cannot be itself or another ancestor."))
+                    : Promise.resolve(out.menu = id + Object.keys(item)) },
+                webNavigation: { onCommitted: committed } };
+            """)
+        fills.evaluateScript(ExtensionCompat.compatJS)
+        fills.evaluateScript("""
+            chrome.runtime.onMessage.removeListener(undefined);
+            chrome.runtime.onMessage.addListener(() => {});
+            out.listeners = chrome.runtime.onMessage.hasListeners();
+            chrome.runtime.sendMessage("another", {}, () => { out.elsewhere = chrome.runtime.lastError.message; });
+            chrome.webNavigation.onCommitted.addListener((d) => { out.qualifiers = d.transitionType + d.transitionQualifiers.length; });
+            committed.fns.forEach((fn) => fn({ tabId: 4, url: "https://meet.test/x" }));
+            Object.defineProperty(chrome.runtime, Symbol.for("x"), { configurable: false, writable: false, value: 7 });
+            out.frozen = chrome.runtime[Symbol.for("x")] + String(Symbol.for("x") in chrome.runtime);
+            chrome.action.setIcon({ tabId: 4, path: { 16: "a.png" }, imageData: { 16: {} } });
+            out.menu = "";
+            chrome.contextMenus.update("c", { title: "t", parentId: "p" });
+            chrome.scripting.registerContentScripts([{ id: "a", matches: ["https://a.test/*", "http://localhost:3000/*"] },
+                { id: "b", matches: ["http://localhost:3000/*"] }]);
+            chrome.privacy.network.networkPredictionEnabled.get({}, (setting) => { out.prediction = setting.levelOfControl; });
+            chrome.tabs.detectLanguage(4, (language) => { out.language = language; });
+            chrome.system.cpu.getInfo().then((cpu) => { out.cpu = cpu.numOfProcessors + cpu.archName; });
+            const pages = chrome.declarativeContent;
+            pages.onPageChanged.removeRules(undefined, () => pages.onPageChanged.addRules([{
+                conditions: [new pages.PageStateMatcher({ pageUrl: { hostEquals: "meet.test" } })],
+                actions: [new pages.ShowPageAction()] }], () => { out.shown = enabled.join(); }));
+            """)
+        let filled = fills.evaluateScript("JSON.stringify(out)").toString() ?? ""
+        record("compat: Chrome's event, messaging, navigation, icon, menu, scripting, privacy, language, system and page-rule gaps are filled",
+            filled == #"{"listeners":true,"elsewhere":"Could not establish connection. Receiving end does not exist.","#
+                + #""qualifiers":"link0","frozen":"7true","icon":"tabId,imageData","menu":"ctitle","ported":"a1","prediction":"not_controllable","cpu":"8arm64","language":"fr","shown":"+4"}"#
+                && fills.evaluateScript("asked.join(' ')").toString().contains(#""hostEquals":"meet.test""#),
+            filled + " " + (fills.evaluateScript("asked.join(' ')").toString() ?? ""))
+        // wasm-bindgen's glue and TypeScript's `using` helper, as Bitwarden 2026.11.1 runs them
+        let disposal = """
+            let freed = 0;
+            class Handle { free() { freed++; } }
+            Symbol.dispose && (Handle.prototype[Symbol.dispose] = Handle.prototype.free);
+            const handle = new Handle(), dispose = handle[Symbol.dispose];
+            if (typeof dispose !== "function") throw new TypeError("Object not disposable.");
+            dispose.call(handle);
+            [typeof Symbol.dispose, typeof Symbol.asyncDispose, freed].join(" ")
+            """
+        let disposed = [ExtensionCompat.compatJS, ExtensionCompat.contentJS].map { shim in
+            let context = JSContext()!
+            context.evaluateScript(#"globalThis.browser = globalThis.chrome = { runtime: { id: "x", getManifest: () => ({ manifest_version: 3, permissions: [] }) } };"#)
+            context.evaluateScript(shim)
+            return context.evaluateScript(disposal).toString() ?? ""
+        }
+        let site = JSContext()!
+        site.evaluateScript(#"globalThis.location = { protocol: "https:" };"#)
+        site.evaluateScript(ExtensionCompat.contentJS)
+        let siteKept = site.evaluateScript(#"Symbol.dispose !== Symbol.for("Symbol.dispose")"#).toBool()
+        record("compat: extension pages and content scripts have Symbol.dispose, which Bitwarden 2026.11.1 unlocks with; a web page's Symbol is left alone",
+            disposed == ["symbol symbol 1", "symbol symbol 1"] && siteKept, disposed.joined(separator: ", ") + " site \(siteKept)")
+        let thrown = JSContext()!
+        thrown.evaluateScript("""
+            globalThis.chrome = { runtime: { sendNativeMessage: () => Promise.resolve({}),
+                getManifest: () => ({ manifest_version: 3, permissions: [] }),
+                sendMessage: () => { throw new Error("Invalid call to runtime.sendMessage(). The 'extensionID' value is invalid,"
+                    + " because cross-extension messaging is not supported."); } } };
+            """)
+        thrown.evaluateScript(ExtensionCompat.compatJS)
+        thrown.evaluateScript("""
+            globalThis.told = [];
+            chrome.runtime.sendMessage("another", {}, (...reply) => told.push(reply.length + " " + chrome.runtime.lastError?.message));
+            told.push("sent");
+            chrome.runtime.sendMessage("another", {}).catch((error) => told.push(error.message));
+            """)
+        let thrownTold = thrown.evaluateScript("told.join('|')").toString() ?? ""
+        record("compat: a message to another extension WebKit throws on answers its callback later with lastError set, as in Chrome",
+            thrownTold == "sent|0 Could not establish connection. Receiving end does not exist.|Could not establish connection. Receiving end does not exist.",
+            thrownTold)
+        let socketed = JSContext()!
+        socketed.evaluateScript("""
+            const event = () => { const fns = []; return { addListener: (f) => fns.push(f), fire: (m) => fns.forEach((f) => f(m)) }; };
+            globalThis.posted = [];
+            globalThis.wire = event();
+            globalThis.EventTarget = class { dispatchEvent() {} };
+            globalThis.Event = globalThis.CloseEvent = globalThis.MessageEvent =
+                class { constructor(type, init) { Object.assign(this, init, { type }); } };
+            globalThis.Blob = class {};
+            globalThis.WebSocket = function () { throw new Error("WebKit's"); };
+            globalThis.location = { protocol: "webkit-extension:", href: "webkit-extension://probe/worker.js" };
+            globalThis.URL = function (url) {
+                this.protocol = url.split("//")[0]; this.hash = ""; this.href = url; this.origin = url.split("/").slice(0, 3).join("/"); };
+            globalThis.btoa = (binary) => "b64:" + binary;
+            globalThis.importScripts = () => {};
+            globalThis.chrome = globalThis.browser = { runtime: {
+                sendNativeMessage: () => Promise.resolve({}), getManifest: () => ({ permissions: [] }),
+                connectNative: () => ({ onMessage: wire, onDisconnect: event(), postMessage: (m) => posted.push(JSON.stringify(m)) }) } };
+            """)
+        socketed.evaluateScript(ExtensionCompat.compatJS)
+        socketed.evaluateScript("""
+            globalThis.heard = [];
+            globalThis.socket = new WebSocket("wss://push.test/live", "v1");
+            socket.onopen = () => { heard.push("open " + socket.readyState + socket.protocol); socket.send("hi"); socket.send(new Uint8Array([65]).buffer); };
+            socket.onmessage = (e) => heard.push("message " + e.data);
+            socket.onclose = (e) => heard.push("close " + e.code + e.wasClean + socket.readyState);
+            wire.fire({ socket: "open", protocol: "v1" });
+            """)
+        socketed.evaluateScript("""
+            wire.fire({ socket: "message", text: "yo" });
+            socket.close(3001, "bye");
+            wire.fire({ socket: "close", code: 3001, reason: "bye", clean: true });
+            """)
+        let socket = socketed.evaluateScript("heard.join() + ' ' + posted.join(' ')").toString() ?? ""
+        record("compat: a service worker's WebSocket rides a native port, text and binary, to a clean close",
+            socket == #"open 1v1,message yo,close 3001true3 {"event":"socket.open","url":"wss://push.test/live","protocols":["v1"]} "#
+                + #"{"text":"hi"} {"base64":"b64:A"} {"close":{"code":3001,"reason":"bye"}}"#,
+            socket)
+        let redeclared = JSContext()!
+        redeclared.evaluateScript("""
+            globalThis.chrome = globalThis.browser = { runtime: {
+                sendNativeMessage: () => Promise.resolve({}), getManifest: () => ({ permissions: [] }) } };
+            """)
+        redeclared.evaluateScript(ExtensionCompat.compatJS)
+        redeclared.evaluateScript("chrome = null;")
+        redeclared.evaluateScript("const chrome = browser;")
+        record("compat: a page's later script may declare its own `chrome`, though none can assign it",
+            redeclared.exception == nil
+                && redeclared.evaluateScript("chrome === browser && !!globalThis.chrome.runtime").toBool(),
+            redeclared.exception?.toString() ?? "")
+        let refilled = JSContext()!
+        refilled.evaluateScript("""
+            globalThis.chrome = globalThis.browser = { runtime: {
+                sendNativeMessage: () => Promise.resolve({}), getManifest: () => ({ permissions: [] }) } };
+            globalThis.native = browser;
+            """)
+        refilled.evaluateScript(ExtensionCompat.compatJS)
+        refilled.evaluateScript("'use strict'; globalThis.browser = new Proxy({}, {}); var browser = {};")
+        let refused = refilled.evaluateScript("browser === native").toBool()
+        refilled.evaluateScript("var browser = chrome || browser;")
+        record("compat: a page's fill can't take `browser`, the global its events arrive through, beyond `browser = chrome`",
+            refilled.exception == nil && refused && refilled.evaluateScript("browser === chrome && chrome !== native").toBool(),
+            refilled.exception?.toString() ?? "refused \(refused)")
+        // WebKit's page namespace, then one PageNamespaceGate already emptied
+        let pageWorlds = ["{ runtime: {}, [Symbol.toStringTag]: 'WebPageNamespace' }", "{}"].map { namespace in
+            let context = JSContext()!
+            context.evaluateScript("globalThis.location = { protocol: 'https:' }; globalThis.browser = \(namespace);")
+            context.evaluateScript(ExtensionCompat.contentJS)
+            context.evaluateScript("var browser = 'page';")
+            return context.evaluateScript("String(browser)").toString() ?? ""
+        }
+        record("compat: a main-world script leaves the web page's `browser` to the page, emptied or not",
+            pageWorlds == ["page", "page"], "\(pageWorlds)")
+        let pageChrome = JSContext()!
+        pageChrome.evaluateScript("""
+            globalThis.location = { protocol: 'https:' };
+            globalThis.browser = { runtime: {}, [Symbol.toStringTag]: 'WebPageNamespace' };
+            globalThis.chrome = globalThis.own = { app: { isInstalled: false } };
+            """)
+        pageChrome.evaluateScript(ExtensionCompat.contentJS)
+        let ownChrome = pageChrome.evaluateScript("chrome === own").toBool()
+        pageChrome.evaluateScript("chrome = { csi() {} };")
+        record("compat: a main-world script leaves the web page's own `chrome` to the page, to read and to replace",
+            ownChrome && pageChrome.evaluateScript("typeof chrome.csi").toString() == "function",
+            "kept \(ownChrome), then \(pageChrome.evaluateScript("typeof chrome.csi").toString() ?? "?")")
+        // the gate's emptied `browser`, then none at all
+        let pageObjects = ["{}", "undefined"].map { browser in
+            let context = JSContext()!
+            context.evaluateScript("""
+                globalThis.location = { protocol: 'https:' }; globalThis.browser = \(browser);
+                globalThis.chrome = { app: {}, csi() {}, loadTimes() {} };
+                """)
+            context.evaluateScript(ExtensionCompat.contentJS)
+            context.evaluateScript("globalThis.once = console.error;")
+            context.evaluateScript(ExtensionCompat.contentJS)
+            return context.evaluateScript("""
+                [Object.getOwnPropertyNames(chrome).join(), chrome.csi.name,
+                 typeof browser === 'object' ? Object.getOwnPropertyNames(browser).join() || 'empty' : typeof browser,
+                 console.error === once].join(' ')
+                """).toString() ?? ""
+        }
+        record("compat: a main-world script changes nothing on the page's own `chrome` or `browser`, and runs once per page",
+            pageObjects == ["app,csi,loadTimes csi empty true", "app,csi,loadTimes csi undefined true"], "\(pageObjects)")
+        let workerFill = JSContext()!
+        workerFill.evaluateScript("""
+            globalThis.importScripts = () => {};
+            globalThis.chrome = globalThis.browser = { runtime: {
+                sendNativeMessage: () => Promise.resolve({}), getManifest: () => ({ permissions: [] }) } };
+            globalThis.native = browser;
+            """)
+        workerFill.evaluateScript(ExtensionCompat.compatJS)
+        workerFill.evaluateScript("var browser = chrome || browser;")
+        record("compat: a worker's `browser = chrome` leaves `browser` native, the object its events arrive through",
+            workerFill.exception == nil && workerFill.evaluateScript("browser === native && chrome !== native").toBool(),
+            workerFill.exception?.toString() ?? workerFill.evaluateScript("String(browser === native)").toString())
+        let idle = ["globalThis.importScripts = () => {};", ""].map { scope in
+            let context = JSContext()!
+            context.evaluateScript(scope + """
+                globalThis.setTimeout = () => 0;
+                globalThis.chrome = globalThis.browser = { runtime: {
+                    sendNativeMessage: () => Promise.resolve({}), getManifest: () => ({ permissions: [] }) } };
+                """)
+            context.evaluateScript(ExtensionCompat.compatJS)
+            return context.evaluateScript("typeof requestIdleCallback").toString() ?? "nil"
+        }
+        record("compat: a worker has no requestIdleCallback, as in Chrome (Scribe binds it to `window`); a page has one",
+            idle == ["undefined", "function"], idle.joined(separator: " "))
+        let bridged = JSContext()!
+        bridged.evaluateScript("""
+            globalThis.ServiceWorkerGlobalScope = class { static [Symbol.hasInstance]() { return true; } };
+            globalThis.WindowClient = class { get url() { throw new TypeError("Illegal invocation"); }
+                focus() { throw new TypeError("Illegal invocation"); } };
+            globalThis.BroadcastChannel = class { constructor() { globalThis.channel = this; } postMessage() {} };
+            globalThis.MessageEvent = class { constructor(type, init) { this.type = type; this.data = init.data; } };
+            globalThis.dispatchEvent = (event) => globalThis.onmessage(event);
+            globalThis.clients = { matchAll: () => Promise.resolve([]), get: () => Promise.resolve(undefined) };
+            globalThis.importScripts = () => {};
+            globalThis.chrome = globalThis.browser = { runtime: { sendNativeMessage: () => Promise.resolve({}),
+                getURL: (path) => "chrome-extension://x/" + path,
+                getManifest: () => ({ background: { service_worker: "background.js" } }) } };
+            """)
+        bridged.evaluateScript(ExtensionCompat.compatJS)
+        bridged.evaluateScript("""
+            globalThis.onmessage = (event) => { globalThis.heard = [event.source instanceof WindowClient,
+                "focus" in event.source, event.source.url, {} instanceof WindowClient].join(" "); };
+            channel.onmessage({ data: { from: "p1", url: "chrome-extension://x/offscreen.html", data: {} } });
+            """)
+        let heard = bridged.evaluateScript("String(globalThis.heard)").toString() ?? ""
+        record("compat: a page's message reaches the service worker from a WindowClient, with no method it can't serve",
+            heard == "true false chrome-extension://x/offscreen.html false", heard + " " + (bridged.exception?.toString() ?? ""))
+        let controlled = JSContext()!
+        controlled.evaluateScript("""
+            globalThis.ServiceWorker = class { get scriptURL() { throw new TypeError("Illegal invocation"); }
+                set onstatechange(handler) { throw new TypeError("Illegal invocation"); } };
+            globalThis.EventTarget = class { dispatchEvent() { return true; } addEventListener() {} };
+            globalThis.BroadcastChannel = class { postMessage() {} };
+            globalThis.MessageEvent = class {};
+            globalThis.crypto = { randomUUID: () => "p1" };
+            globalThis.location = { protocol: "chrome-extension:", href: "chrome-extension://x/offscreen.html" };
+            globalThis.navigator = { serviceWorker: { controller: null } };
+            globalThis.chrome = globalThis.browser = { runtime: { sendNativeMessage: () => Promise.resolve({}),
+                getURL: (path) => "chrome-extension://x/" + path,
+                getManifest: () => ({ background: { service_worker: "background.js" } }) } };
+            """)
+        controlled.evaluateScript(ExtensionCompat.compatJS)
+        let worker = controlled.evaluateScript("""
+            (() => { const w = navigator.serviceWorker.controller; w.onstatechange = null;
+                return [w instanceof ServiceWorker, w.scriptURL, {} instanceof ServiceWorker].join(" "); })()
+            """).toString() ?? ""
+        record("compat: a page's worker is a ServiceWorker, as a page may check what answers it",
+            worker == "true chrome-extension://x/background.js false", worker + " " + (controlled.exception?.toString() ?? ""))
+        let loading = JSContext()!
+        loading.evaluateScript("""
+            globalThis.EventTarget = class { dispatchEvent() { return true; } addEventListener() {} };
+            globalThis.BroadcastChannel = class { postMessage() {} };
+            globalThis.MessageEvent = class {};
+            globalThis.crypto = { randomUUID: () => "p1" };
+            globalThis.location = { protocol: "chrome-extension:", href: "chrome-extension://x/popup.html" };
+            globalThis.document = { readyState: "loading", addEventListener: (type, fn) => { globalThis.parsed = fn; } };
+            globalThis.navigator = { serviceWorker: { controller: null, dispatchEvent: (e) => { globalThis.changed = e.type; } } };
+            globalThis.chrome = globalThis.browser = { runtime: { sendNativeMessage: () => Promise.resolve({}),
+                getURL: (path) => "chrome-extension://x/" + path,
+                getManifest: () => ({ background: { service_worker: "background.js" } }) } };
+            """)
+        loading.evaluateScript(ExtensionCompat.compatJS)
+        let claimed = loading.evaluateScript("""
+            (() => { const before = navigator.serviceWorker.controller; parsed();
+                return [before, typeof navigator.serviceWorker.controller.postMessage, globalThis.changed].join(" "); })()
+            """).toString() ?? ""
+        record("compat: an extension page loads uncontrolled and its worker takes it once parsed, unannounced",
+            claimed == " function ", claimed + " " + (loading.exception?.toString() ?? ""))
+        let badged = JSContext()!
+        badged.evaluateScript("""
+            globalThis.got = [];
+            globalThis.chrome = { action: { setBadgeText: (d) => { got.push(JSON.stringify(d)); return Promise.resolve(); } },
+                runtime: { sendNativeMessage: () => Promise.resolve({}), getManifest: () => ({ permissions: [] }) } };
+            """)
+        badged.evaluateScript(ExtensionCompat.compatJS)
+        badged.evaluateScript("chrome.action.setBadgeText({ text: 'a', tabId: null }); chrome.action.setBadgeText({ text: 'b', tabId: 4 });")
+        record("compat: an action call with a null tabId goes through as one with none",
+            badged.evaluateScript("got.join('|')").toString() == #"{"text":"a"}|{"text":"b","tabId":4}"#,
+            badged.evaluateScript("got.join('|')").toString())
         let scuttled = JSContext()!
         scuttled.evaluateScript("""
             globalThis.chrome = globalThis.browser = globalThis.native = { runtime: {
@@ -749,13 +1204,159 @@ extension SelfTest {
             globalThis.importScripts = () => {};
             """)
         scuttled.evaluateScript(ExtensionCompat.compatJS)
-        record("compat: a worker scuttling globals (MetaMask's LavaMoat) leaves `browser` WebKit's for delivery",
+        record("compat: a worker replacing or scuttling its globals leaves `browser` WebKit's for delivery",
             scuttled.evaluateScript("""
+                globalThis.browser = new Proxy({}, { get: () => undefined });
                 for (const name of ["browser", "chrome"]) {
                     try { Object.defineProperty(globalThis, name, { get() { throw new Error("scuttled"); } }); } catch (e) {}
                 }
                 browser === native && typeof chrome.runtime.getManifest === "function"
                 """).toBool())
+        record("compat: a worker's fill redefining `browser` returns without throwing; other properties still define",
+            scuttled.evaluateScript("""
+                Object.defineProperty(globalThis, "browser", { value: {}, configurable: true, writable: true }) === globalThis
+                    && Reflect.defineProperty(globalThis, "chrome", { value: {} }) && browser === native
+                    && Object.defineProperty({}, "browser", { value: 4 }).browser === 4
+                """).toBool())
+        let alarmed = JSContext()!
+        alarmed.evaluateScript("""
+            globalThis.chrome = globalThis.browser = { alarms: { create: () => {}, get: (name) => Promise.resolve(name === "set" ? { name } : null) },
+                runtime: { sendNativeMessage: () => Promise.resolve({}), getManifest: () => ({ permissions: [] }) } };
+            globalThis.seen = [];
+            """)
+        alarmed.evaluateScript(ExtensionCompat.compatJS)
+        alarmed.evaluateScript("""
+            chrome.alarms.get("unset").then((alarm) => seen.push(typeof alarm));
+            chrome.alarms.get("set", (alarm) => seen.push(alarm.name));
+            chrome.alarms.get("unset", (alarm) => seen.push(typeof alarm));
+            """)
+        let contained = JSContext()!
+        contained.evaluateScript("""
+            globalThis.navigator = { userAgent: "probe" };
+            globalThis.chrome = globalThis.browser = {
+                tabs: { query: () => Promise.resolve([{ id: 1 }, { id: 2, incognito: true }]), get: (id) => Promise.resolve({ id }) },
+                runtime: { sendNativeMessage: () => Promise.resolve({}),
+                    getManifest: () => ({ permissions: [], browser_specific_settings: { gecko: { id: "a@b" } } }) } };
+            globalThis.seen = [];
+            """)
+        contained.evaluateScript(ExtensionCompat.compatJS)
+        contained.evaluateScript("""
+            browser.tabs.query({}).then((tabs) => seen.push(...tabs.map((tab) => tab.cookieStoreId)));
+            browser.tabs.get(3, (tab) => seen.push(tab.id + tab.cookieStoreId));
+            """)
+        record("compat: a Firefox build's tabs name their cookie store",
+            contained.evaluateScript("seen.join(' ')").toString() == "firefox-default firefox-private 3firefox-default",
+            contained.evaluateScript("seen.join(' ')").toString())
+        let spoken = JSContext()!
+        spoken.evaluateScript("""
+            globalThis.sent = [];
+            globalThis.chrome = globalThis.browser = { runtime: {
+                sendNativeMessage: (id, message) => { sent.push(message); return Promise.resolve({ event: "end", voices: [{ voiceName: "A" }] }); },
+                getManifest: () => ({ permissions: ["tts"] }) } };
+            globalThis.importScripts = () => {};
+            globalThis.heard = [];
+            """)
+        spoken.evaluateScript(ExtensionCompat.compatJS)
+        spoken.evaluateScript("""
+            chrome.tts.speak("hello", { rate: 2, onEvent: (event) => heard.push(event.type + event.charIndex) });
+            chrome.tts.getVoices((voices) => heard.push(voices[0].voiceName));
+            """)
+        let said = spoken.evaluateScript("JSON.stringify(sent.find((each) => each.artemisCompat === 'tts.speak'))").toString() ?? ""
+        record("compat: a worker's tts.speak goes native with only the options given, and reports start then end",
+            spoken.evaluateScript("heard.join(' ')").toString() == "start0 end5 A"
+                && said == #"{"artemisCompat":"tts.speak","text":"hello","enqueue":false,"rate":2}"#,
+            "\(spoken.evaluateScript("heard.join(' ')").toString() ?? "") \(said)")
+        let jarred = JSContext()!
+        jarred.evaluateScript("""
+            globalThis.asked = [];
+            globalThis.chrome = globalThis.browser = { runtime: {
+                sendNativeMessage: () => Promise.resolve({}),
+                getManifest: () => ({ browser_specific_settings: { gecko: { id: "a@b" } } }) },
+                cookies: {
+                    getAllCookieStores: () => Promise.resolve([{ id: "persistent-1", incognito: false, tabIds: [1] }]),
+                    getAll: (details) => { asked.push(details.storeId); return Promise.resolve([{ name: "a", storeId: "persistent-1" }]); },
+                    get: () => Promise.resolve(null), set: () => Promise.resolve(null), remove: () => Promise.resolve(null) } };
+            globalThis.importScripts = () => {};
+            globalThis.jar = [];
+            """)
+        jarred.evaluateScript(ExtensionCompat.compatJS)
+        jarred.evaluateScript("""
+            browser.cookies.getAll({ storeId: "firefox-default" }).then((found) => jar.push(found[0].storeId));
+            browser.cookies.getAllCookieStores().then((stores) => jar.push(stores[0].id));
+            browser.cookies.getAll({ storeId: "firefox-private" }).then(() => jar.push("found"), () => jar.push("none"));
+            browser.cookies.get({ name: "a", url: "https://a.example" }).then((found) => jar.push(String(found)));
+            """)
+        record("compat: a Firefox build's cookie stores go by Firefox's names, in and out",
+            jarred.evaluateScript("jar.slice().sort().join(' ') + ' asked ' + asked.join()").toString()
+                == "firefox-default firefox-default none null asked persistent-1",
+            jarred.evaluateScript("jar.join(' ') + ' asked ' + asked.join()").toString() ?? "")
+        let twoJars = JSContext()!
+        twoJars.evaluateScript("""
+            globalThis.asked = [];
+            globalThis.chrome = globalThis.browser = { runtime: {
+                sendNativeMessage: () => Promise.resolve({}),
+                getManifest: () => ({ browser_specific_settings: { gecko: { id: "a@b" } } }) },
+                tabs: { query: () => Promise.resolve([{ id: 1 }, { id: 2, incognito: true }, { id: 3, incognito: true }]) },
+                cookies: {
+                    getAllCookieStores: () => Promise.resolve([{ id: "persistent-1", incognito: false, tabIds: [1] },
+                        { id: "private-a", incognito: true, tabIds: [2] }, { id: "private-b", incognito: true, tabIds: [3] }]),
+                    getAll: (details) => { asked.push(details.storeId); return Promise.resolve([{ name: "a", storeId: details.storeId }]); },
+                    get: () => Promise.resolve(null), set: () => Promise.resolve(null), remove: () => Promise.resolve(null) } };
+            globalThis.importScripts = () => {};
+            globalThis.jars = {};
+            """)
+        twoJars.evaluateScript(ExtensionCompat.compatJS)
+        twoJars.evaluateScript("""
+            browser.cookies.getAllCookieStores().then((stores) => { jars.stores = stores.map((store) => store.id).join(); });
+            browser.tabs.query({}).then((tabs) => { jars.tabs = tabs.map((tab) => tab.cookieStoreId).join(); });
+            browser.cookies.getAll({ storeId: "firefox-private" }).then(() => { jars.merged = "found"; }, () => { jars.merged = "none"; });
+            browser.cookies.getAll({ storeId: "private-b" }).then((found) => { jars.own = found[0].storeId; });
+            """)
+        let jarsSeen = twoJars.evaluateScript(
+            "[jars.stores, jars.tabs, jars.merged, jars.own].join(' | ') + ' asked ' + asked.join()").toString() ?? ""
+        record("compat: a Firefox build keeps each incognito window's cookie store apart",
+            jarsSeen == "firefox-default,private-a,private-b | firefox-default,private-a,private-b | none | private-b asked private-b",
+            jarsSeen)
+        let lasting = JSContext()!
+        lasting.evaluateScript("""
+            globalThis.live = [{ id: "persistent-1", incognito: false, tabIds: [1] }, { id: "private-a", incognito: true, tabIds: [2] }];
+            globalThis.chrome = globalThis.browser = { runtime: {
+                sendNativeMessage: () => Promise.resolve({}),
+                getManifest: () => ({ browser_specific_settings: { gecko: { id: "a@b" } } }) },
+                cookies: { getAllCookieStores: () => Promise.resolve(live.slice()),
+                    getAll: (details) => Promise.resolve([{ name: "a", storeId: details.storeId }]),
+                    get: () => Promise.resolve(null), set: () => Promise.resolve(null), remove: () => Promise.resolve(null) } };
+            globalThis.importScripts = () => {};
+            globalThis.seen = [];
+            globalThis.look = () => browser.cookies.getAllCookieStores().then((stores) => { seen.push(stores.map((store) => store.id).join()); });
+            """)
+        lasting.evaluateScript(ExtensionCompat.compatJS)
+        lasting.evaluateScript("look()")
+        lasting.evaluateScript("live.push({ id: 'private-b', incognito: true, tabIds: [3] }); look()")
+        lasting.evaluateScript("live.splice(1, 1); look()")
+        lasting.evaluateScript("browser.cookies.getAll({ storeId: 'firefox-private' }).then((found) => { seen.push(found[0].storeId); }, () => { seen.push('none'); })")
+        let lasted = lasting.evaluateScript("seen.join(' | ')").toString() ?? ""
+        record("compat: a Firefox incognito cookie store keeps its name while it lives, and no other takes it",
+            lasted == "firefox-default,firefox-private | firefox-default,firefox-private,private-b | firefox-default,private-b | none",
+            lasted)
+        let levelled = JSContext()!
+        levelled.evaluateScript("""
+            globalThis.chrome = globalThis.browser = { storage: { session: {} }, runtime: {
+                sendNativeMessage: () => Promise.resolve({}), getManifest: () => ({}) } };
+            globalThis.importScripts = () => {};
+            """)
+        levelled.evaluateScript(ExtensionCompat.compatJS)
+        record("compat: storage names its access levels",
+            levelled.evaluateScript("chrome.storage.AccessLevel.TRUSTED_AND_UNTRUSTED_CONTEXTS + ' ' + chrome.storage.AccessLevel.TRUSTED_CONTEXTS")
+                .toString() == "TRUSTED_AND_UNTRUSTED_CONTEXTS TRUSTED_CONTEXTS")
+        record("compat: a Firefox MV2 policy admits WebAssembly, unless it already admits eval",
+            ExtensionCompat.admittingWasm("script-src 'self'; object-src 'self';") == "script-src 'wasm-unsafe-eval' 'self'; object-src 'self';"
+                && ExtensionCompat.admittingWasm(nil).contains("'wasm-unsafe-eval'")
+                && ExtensionCompat.admittingWasm("script-src 'self' 'unsafe-eval'") == "script-src 'self' 'unsafe-eval'"
+                && ExtensionCompat.admittingWasm("default-src 'self'") == "default-src 'self'")
+        record("compat: an alarm that isn't set reads as undefined, to a promise or a callback",
+            alarmed.evaluateScript("seen.join(' ')").toString() == "undefined set undefined",
+            alarmed.evaluateScript("seen.join(' ')").toString())
 
         // a Firefox build's proxy fill and the background's relay for its content world
         let gecko = JSContext()!
@@ -1010,6 +1611,45 @@ extension SelfTest {
         record("compat: session rules a reloaded extension has not set again read as absent but stay held, in id order",
             sessionSeen == #" | 2,3 | 3 | 7 | [{"id":7},{"id":2000000001,"artemisSessionId":1},"#
                 + #"{"id":2000000002,"artemisSessionId":3},{"id":2000000003,"artemisSessionId":5}]"#, sessionSeen)
+        let refusing = JSContext()!
+        refusing.evaluateScript("""
+            globalThis.held = [{ id: 2000000001, artemisSessionId: 9, condition: { urlFilter: "stale" } }];
+            globalThis.live = new Set();
+            globalThis.writing = 0;
+            globalThis.chrome = { runtime: {
+                    sendNativeMessage: (to, m) => {
+                        if (m.artemisCompat === "rules.writing") writing += m.add;
+                        if (m.artemisCompat === "sessionRules.live") {
+                            (m.remove || []).forEach((id) => live.delete(id));
+                            (m.add || []).forEach((id) => live.add(id));
+                        }
+                        return Promise.resolve({ live: [...live] });
+                    },
+                    getManifest: () => ({ permissions: ["declarativeNetRequest"] }) },
+                declarativeNetRequest: {
+                    getEnabledRulesets: () => Promise.resolve([]),
+                    getDynamicRules: () => Promise.resolve(held),
+                    updateDynamicRules: (o) => (o.addRules || []).some((r) => r.condition.urlFilter === "bad")
+                        ? Promise.reject(new Error("Failed to apply rules."))
+                        : (held = held.filter((r) => !(o.removeRuleIds || []).includes(r.id)).concat(o.addRules || []), Promise.resolve()),
+                    getSessionRules: () => Promise.resolve([]),
+                    updateSessionRules: () => Promise.reject(new Error("session store used")) } };
+            """)
+        refusing.evaluateScript(ExtensionCompat.compatJS)
+        refusing.evaluateScript("""
+            const dnr = chrome.declarativeNetRequest;
+            const rule = (id, urlFilter) => ({ id, condition: { urlFilter } });
+            globalThis.threw = "";
+            try { dnr.updateDynamicRules({ addRules: {} }); } catch (e) { threw = e.name; }
+            Promise.all([dnr.updateDynamicRules({ addRules: [rule(3, "first"), rule(8, "bad")] }),
+                dnr.updateDynamicRules({ addRules: [rule(3, "second")] }),
+                dnr.updateSessionRules({ addRules: [rule(9, "bad")] })])
+              .then(() => Promise.all([dnr.getDynamicRules(), dnr.getSessionRules()]))
+              .then(([d, s]) => { globalThis.after = d.map((r) => r.id + r.condition.urlFilter).join() + "|" + s.length + "|" + writing + threw; });
+            """)
+        let retried = refusing.evaluateScript("globalThis.after").toString() ?? ""
+        record("compat: a refused merged rule write is retried call by call in order, and a refused call changes neither rules nor live session ids",
+            retried == "3second|0|0TypeError", retried)
         record("compat: shim defines chrome.proxy.settings",
             js.evaluateScript("typeof chrome.proxy.settings.set").toString() == "function"
                 && js.evaluateScript("typeof chrome.proxy.onProxyError.addListener").toString()
@@ -1091,14 +1731,32 @@ extension SelfTest {
         {
             bitwarden.setPermissionStatus(.grantedExplicitly, for: .clipboardWrite)
             stranger.setPermissionStatus(.grantedExplicitly, for: .clipboardWrite)
-            _ = PasswordManagerBridge.handle(
+            _ = await PasswordManagerBridge.handle(
                 ["command": "copyToClipboard", "data": "artemis-pw-probe"], from: bitwarden)
-            let readBack = PasswordManagerBridge.handle(["command": "readFromClipboard"], from: bitwarden) as? String
+            let readBack = await PasswordManagerBridge.handle(["command": "readFromClipboard"], from: bitwarden) as? String
             record("compat: bitwarden clipboard bridge round-trips",
                 readBack == "artemis-pw-probe", "read=\(readBack ?? "nil")")
             record("compat: the bitwarden endpoint is missing to an extension that can't read the clipboard",
-                PasswordManagerBridge.handle(["command": "readFromClipboard"], from: stranger) == nil)
-            let bio = PasswordManagerBridge.handle(
+                await PasswordManagerBridge.handle(["command": "readFromClipboard"], from: stranger) == nil)
+            let note = ExtensionAPIBridge.notification(
+                ["title": "Artemis", "body": "Update ready", "context": "System"], from: bitwarden)
+            record(
+                "compat: an extension's notification names the extension, whatever it says of itself",
+                note.subtitle == "Artemis Throwaway Probe" && note.title == "Artemis" && note.body == "System\nUpdate ready",
+                "\(note.subtitle) | \(note.body)")
+            let export = FileManager.default.temporaryDirectory.appending(path: "export-\(UUID().uuidString).command")
+            let panel = PasswordManagerBridge.destination
+            PasswordManagerBridge.destination = { _ in export }
+            _ = await PasswordManagerBridge.handle(
+                ["command": "downloadFile", "data": #"{"fileName":"export.command","blobData":"echo","blobOptions":{"type":"text/plain"}}"#],
+                from: bitwarden)
+            PasswordManagerBridge.destination = panel
+            let written = try? String(contentsOf: export, encoding: .utf8)
+            record(
+                "compat: a file saved through the bitwarden endpoint is quarantined like any download",
+                written == "echo" && getxattr(export.path, "com.apple.quarantine", nil, 0, 0, 0) >= 0, written ?? "nil")
+            try? FileManager.default.removeItem(at: export)
+            let bio = await PasswordManagerBridge.handle(
                 ["command": "getBiometricsStatus", "messageId": 7], from: bitwarden) as? [String: Any]
             let bioInner = bio?["message"] as? [String: Any]
             record("compat: bitwarden biometrics reported unsupported (honest)",
@@ -1108,6 +1766,36 @@ extension SelfTest {
         }
         pasteboard.clearContents()
         if let userClipboard { pasteboard.setString(userClipboard, forType: .string) }
+        // after the clipboard is the user's again: the answer takes ten seconds
+        if let bitwarden = await throwawayContext(["permissions": ["clipboardRead", "clipboardWrite"]]) {
+            bitwarden.setPermissionStatus(.grantedExplicitly, for: .clipboardWrite)
+            let asked = ContinuousClock.now
+            let reply = await PasswordManagerBridge.handle(["command": "sleep"], from: bitwarden)
+            let waited = ContinuousClock.now - asked
+            record("compat: bitwarden's sleep is answered after ten seconds, as its own host answers it",
+                reply != nil && waited >= .seconds(9.5), "\(waited) reply \(reply != nil)")
+        }
+
+        let spelled = FileManager.default.temporaryDirectory
+            .appendingPathComponent("selftest-spelled-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: spelled) }
+        try? FileManager.default.createDirectory(at: spelled, withIntermediateDirectories: true)
+        try? JSONSerialization.data(withJSONObject: [
+            "manifest_version": 3, "name": "SelfTest Spelling", "version": "1.0", "action": [String: Any](),
+            "commands": ["_execute_action": ["suggested_key": ["default": "Ctrl + Shift + Y", "mac": "Command + Shift + Y"]],
+                "play": ["suggested_key": ["default": "Alt + P"], "description": "p"]],
+            "web_accessible_resources": [["resources": ["a.svg"], "matches": ["https://*/*", "ftp://*/*"]]],
+            "externally_connectable": ["matches": ["https://*.example.com:*/*"]],
+        ] as [String: Any]).write(to: spelled.appendingPathComponent("manifest.json"))
+        ExtensionCompat.patchIfNeeded(packageRoot: spelled)
+        if let parsed = try? await WKWebExtension(resourceBaseURL: spelled) {
+            let errors = parsed.errors.map { ($0 as NSError).localizedDescription }
+                .filter { ["suggested_key", "web_accessible_resources", "externally_connectable"].contains(where: $0.contains) }
+            let keys = WKWebExtensionContext(for: parsed).commands
+                .map { "\($0.id)=\($0.activationKey ?? "nil")/\($0.modifierFlags.rawValue)" }.sorted()
+            record("compat: Chrome's spaced shortcuts, ftp sites and port wildcards load as Chrome reads them",
+                errors.isEmpty && keys == ["_execute_action=y/1179648", "play=p/524288"], (errors + keys).joined(separator: "; "))
+        } else { record("compat: Chrome's spaced shortcuts, ftp sites and port wildcards load as Chrome reads them", false) }
 
         await testAPIBridgeShim()
         await testSecurityHardening()
@@ -1396,7 +2084,7 @@ extension SelfTest {
             context.uniqueIdentifier = id
             context.setPermissionStatus(.grantedExplicitly, for: .clipboardWrite)
             let host = ExtensionCompat.redirectHost(storedID: id, manifest: addon)
-            let answered = PasswordManagerBridge.handle(["command": "getBiometricsStatus"], from: context) != nil
+            let answered = await PasswordManagerBridge.handle(["command": "getBiometricsStatus"], from: context) != nil
             identities.append((host.hasSuffix(".extensions.allizom.org") ? "add-on" : host == id + ".chromiumapp.org" ? "none" : host)
                 + (answered ? " host" : " no host"))
             ExtensionInstaller.removeStorage(forID: id)

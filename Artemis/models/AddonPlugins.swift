@@ -24,11 +24,19 @@ final class AddonPlugins {
     @ObservationIgnored private var running: [Addons.ID: ArtemisAddon] = [:]
     /// loaded code can't be unloaded: a new cdhash for an id loaded this run waits for a relaunch
     @ObservationIgnored private var classes: [Addons.ID: (cdhash: String, type: ArtemisAddon.Type)] = [:]
+    #if ARTEMIS_LAB
+        /// each loaded plug-in's `artemisCoverageWrite`
+        @ObservationIgnored fileprivate var coverageWriters: [@convention(c) (UnsafePointer<CChar>) -> Void] = []
+    #endif
 
     private final class Host: AddonHost {
         let id: Addons.ID
         init(_ id: Addons.ID) { self.id = id }
         func add(_ command: PageCommand) { AddonPlugins.shared.commands.append(Command(owner: id, command: command)) }
+        var design: AddonDesign { AddonHosting.shared }
+        var capture: CaptureHost { AddonHosting.shared }
+        var intelligence: IntelligenceHost { IntelligenceHosting(id) }
+        var easels: EaselHost { EaselPages.shared }
     }
 
     /// the signing team of this running app; nil when ad-hoc, which loads no plug-in
@@ -102,17 +110,24 @@ final class AddonPlugins {
                 let type = unsafeBitCast(entry, to: (@convention(c) () -> AnyClass).self)() as? ArtemisAddon.Type
             else { return false }
             classes[id] = (cdhash, type)
+            #if ARTEMIS_LAB
+                if let write = CFBundleGetFunctionPointerForName(loaded, "artemisCoverageWrite" as CFString) {
+                    coverageWriters.append(unsafeBitCast(write, to: (@convention(c) (UnsafePointer<CChar>) -> Void).self))
+                }
+            #endif
         }
         guard let loaded = classes[id], loaded.cdhash == cdhash else { return false }
         let addon = loaded.type.init()
         running[id] = addon
         addon.start(Host(id))
+        if id == .easels { EaselPages.shared.reloadAll() }
         return true
     }
 
     func stop(_ id: Addons.ID) {
         running.removeValue(forKey: id)?.stop()
         commands.removeAll { $0.owner == id }
+        if id == .easels { EaselPages.shared.reloadAll() }
     }
 
     /// what a running plug-in offers the app beyond `ArtemisAddon`
@@ -121,6 +136,7 @@ final class AddonPlugins {
     func holds(_ page: WKWebView) -> Bool { running.values.contains { $0.holds(page) } }
 
     func locked(_ page: WKWebView) {
+        EaselPages.shared.locked(page)
         for addon in running.values { addon.locked(page) }
     }
 }
@@ -134,3 +150,13 @@ extension EventModifiers {
         if flags.contains(.shift) { insert(.shift) }
     }
 }
+
+#if ARTEMIS_LAB
+    extension Coverage {
+        /// one slice for the app and one for each plug-in loaded this run
+        @discardableResult static func mark(_ slice: String) -> Bool {
+            for write in AddonPlugins.shared.coverageWriters { slice.withCString { write($0) } }
+            return write(slice)
+        }
+    }
+#endif

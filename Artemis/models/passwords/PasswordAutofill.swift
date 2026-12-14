@@ -333,11 +333,11 @@ final class PasswordAutofill: NSObject, WKScriptMessageHandler {
             ? store.codeMatches(for: target.origin, in: tab.loginProfile)
             : isNew ? [] : store.matches(for: target.origin, in: tab.loginProfile)
         let top = SitePermissionStore.originString(tab.webView.url) ?? target.origin
-        let recipes = isNew ? store.recipes(for: target.origin, under: top, in: tab.loginProfile) : []
+        let candidates = isNew ? store.recipes(for: target.origin, under: top, in: tab.loginProfile) : []
         let passkeys = isNew || fillsCodes ? [] : PasskeyBridge.shared.offered(to: target.origin, in: tab)
-        guard offersStrong || !logins.isEmpty || !recipes.isEmpty || !passkeys.isEmpty else { return closeSuggestions() }
+        guard offersStrong || !logins.isEmpty || !candidates.isEmpty || !passkeys.isEmpty else { return closeSuggestions() }
         let host = URL(string: target.origin)?.host() ?? ""
-        let lookalike = recipes.isEmpty ? nil : store.lookalike(of: host, in: tab.loginProfile)
+        let (recipes, lookalike) = store.offer(candidates, on: host, in: tab.loginProfile)
         let rules = PasswordRules(field: body["rules"] as? [String: Any] ?? [:], host: host)
         let number = { (key: String) in (box[key] as? Double) ?? 0 }
         var field = CGRect(x: number("x"), y: number("y"), width: number("width"), height: number("height"))
@@ -365,7 +365,10 @@ final class PasswordAutofill: NSObject, WKScriptMessageHandler {
                     self.closeSuggestions()
                     Task {
                         // a recipe's password is the site's real one, so it takes a saved login's check
-                        if derived, await !OwnerUnlock.authenticate(.passwords, "fill your password for \(host)") { return }
+                        if derived {
+                            guard await OwnerUnlock.authenticate(.passwords, "fill your password for \(host)") else { return }
+                            if !tab.isPrivate { store.recipeFilled(on: host, in: tab.loginProfile) }
+                        }
                         let fits = await self.fitting(candidates, rules, in: target, of: tab)
                         await self.generate(candidates[fits.firstIndex(of: true) ?? 0], into: target, in: tab)
                     }
@@ -567,11 +570,12 @@ struct LoginSuggestions: View {
                 }
                 : Row(icon: "key.fill", title: name, detail: elsewhere) { pick(login) }
         }
+        let domain = PasswordStore.registrableDomain(host) ?? host
         let suggested = recipes.compactMap { recipe in
             recipe.password(for: host).map { password in
                 Row(
                     icon: "key.horizontal.fill", title: recipe.name,
-                    detail: rules.problem(with: password) ?? recipe.masked(for: host)
+                    detail: rules.problem(with: password) ?? recipe.masked(for: host).map { "\($0) · \(domain)" }
                 ) { generate([password], true) }
             }
         }

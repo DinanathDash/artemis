@@ -48,14 +48,15 @@ extension SelfTest {
             named != unnamed,
             "named \(named.count)B vs unnamed \(unnamed.count)B")
 
-        // a name at rest is plain text, with no gradient mask left over from the animation
+        // a name at rest that fits is plain text, with no mask left over from the animation;
+        // the name nearly fills the frame, so a fade at its end would show
         let settled = render(
             RenamingTitle(
-                title: "A tab name long enough to reach the end",
-                renameToken: "A tab name long enough to reach the end",
+                title: "A tab name long enough to reach",
+                renameToken: "A tab name long enough to reach",
                 identity: "https://render.selftest.example/", fontSize: 13, ink: .white))
         let plain = render(
-            Text("A tab name long enough to reach the end")
+            Text("A tab name long enough to reach")
                 .font(.system(size: 13))
                 .lineLimit(1)
                 .foregroundStyle(Color.white))

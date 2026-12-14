@@ -34,18 +34,19 @@ private struct ExtensionActionButton: View {
 
     var body: some View {
         Button(action: handleClick) {
+            let side = tile ? boxSize : SidebarMetrics.standard.rowHeight
             iconImage
                 .frame(width: boxSize, height: boxSize)
-                .background {
-                    if tile { plate.fill(ink.opacity(tileFill)) } else { UrlBarHighlight(fill: ink.opacity(tileFill)) }
-                }
                 .overlay(alignment: .bottomTrailing) { badge }
                 .overlay(alignment: .bottomLeading) { pinBadge }
+                .frame(width: side, height: side)
+                .background(plate.fill(ink.opacity(tileFill)))
                 .contentShape(plate)
         }
-        .buttonStyle(.plain)
         .onHover { isHovering = $0 }
         .tooltip(ext.name)
+        .urlBarButton(!tile)
+        .accessibilityLabel(ext.name)
         .contextMenu { contextMenu }
         .popover(isPresented: $showPopup, arrowEdge: .bottom) {
             if let popupAction {
@@ -56,7 +57,7 @@ private struct ExtensionActionButton: View {
         // hung state it holds carry over to the next open
         .onChange(of: showPopup) { _, shown in
             if !shown {
-                popupAction?.closePopup()
+                if popupAction?.webExtensionContext?.isLoaded == true { popupAction?.closePopup() }
                 popupAction = nil
             }
         }
@@ -252,6 +253,28 @@ private final class PopupCloseWatch: NSObject, WKUIDelegate, WKNavigationDelegat
         onClose()
     }
 
+    /// `window.open()` of a blank or own page: one the opener can still steer (Secure Shell sets its
+    /// `location`), as in Chrome. The configuration holds the popup to its extension, so sites stay WebKit's
+    func webView(
+        _ webView: WKWebView, createWebViewWith configuration: WKWebViewConfiguration,
+        for navigationAction: WKNavigationAction, windowFeatures: WKWindowFeatures
+    ) -> WKWebView? {
+        let steerable = navigationAction.request.url.map {
+            ["", "about:blank"].contains($0.absoluteString)
+                || ($0.scheme == webView.url?.scheme && $0.host() == webView.url?.host())
+        } ?? true
+        guard steerable, let tab = ExtensionManager.shared.actionTab, !tab.isPrivate, let tabs = tab.manager else {
+            return (inner as? WKUIDelegate)?.webView?(
+                webView, createWebViewWith: configuration, for: navigationAction, windowFeatures: windowFeatures)
+        }
+        if ScoutWindow.wantsOwnWindow(windowFeatures) {
+            return ScoutWindow.openPopup(configuration: configuration, features: windowFeatures)
+        }
+        // Scout and app windows open it in their own window
+        guard tabs.kind == .main else { return tabs.newTab(configuration: configuration, select: true, in: tabs.space(of: tab)).webView }
+        return ExtensionManager.shared.openTab(nil, for: nil, configuration: configuration)?.webView
+    }
+
     func webViewWebContentProcessDidTerminate(_ webView: WKWebView) {
         (inner as? WKNavigationDelegate)?.webViewWebContentProcessDidTerminate?(webView)
         onClose()
@@ -441,7 +464,7 @@ enum ExtensionInstallFlow {
 
 /// what a parsed extension asks for, before any of it runs, needing an explicit
 /// yes. an `NSAlert`, since a SwiftUI sheet won't attach from inside a popover
-private enum ExtensionConsent {
+enum ExtensionConsent {
     @MainActor static func confirm(for ext: InstalledExtension) -> Bool {
         let alert = NSAlert()
         alert.messageText = "Install “\(ext.name)”?"

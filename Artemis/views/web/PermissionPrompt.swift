@@ -15,11 +15,7 @@ struct PermissionPrompt: View {
     @State private var remember = false
     @State private var armed = false
 
-    private var host: String {
-        request.origin
-            .replacingOccurrences(of: "https://", with: "")
-            .replacingOccurrences(of: "http://", with: "")
-    }
+    private var host: String { SitePermissionStore.asker(request.origin) }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {

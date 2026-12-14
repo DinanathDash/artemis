@@ -372,8 +372,8 @@ extension SelfTest {
         let fake = await offered(at: "https://selftest-bank.example/")
         PasswordStore.shared.delete(bank)
         record(
-            "passwords: a recipe's list on a lookalike of a saved site asks whether you meant that site",
-            fake?.lookalike == "selftestbank.test" && fake?.rows.contains { $0.title == recipe.name } == true,
+            "passwords: a lookalike of a saved site is named and offered no recipe",
+            fake?.lookalike == "selftestbank.test" && fake?.rows.contains { $0.title == recipe.name } == false,
             fake.map { "\($0.lookalike ?? "nil"): \($0.rows.map(\.title))" } ?? "no list")
         PasswordStore.shared.delete(recipe)
 

@@ -35,13 +35,13 @@ extension SelfTest {
             "manifest_version": 3, "name": "Artemis Escalation Probe", "version": "1.0",
             "permissions": ["storage"],
             "optional_permissions": ["tabs"],
-            "host_permissions": ["https://declared.example/*"],
+            "host_permissions": ["https://declared.example/*", "*://*.example.com/"],
             "optional_host_permissions": ["https://sneaky.example/*"],
             "content_scripts": [["matches": ["https://scripted.example/*", "https://example.com/*"], "js": ["cs.js"]]],
         ]
         try? JSONSerialization.data(withJSONObject: manifest)
             .write(to: root.appendingPathComponent("manifest.json"))
-        try? "document.documentElement.dataset.escalationProbe = '1';"
+        try? "document.documentElement.dataset.escalationProbe = (document.documentElement.dataset.escalationProbe || '') + '1';"
             .write(to: root.appendingPathComponent("cs.js"), atomically: true, encoding: .utf8)
 
         guard let ext = try? await manager.installFromDisk(root) else {
@@ -212,13 +212,15 @@ extension SelfTest {
         if let tabs = manager.tabManager {
             let page = tabs.newTab(url: URL(string: "https://example.com/"), select: true)
             var ran = ""
-            for _ in 0..<100 where ran.isEmpty {
-                try? await Task.sleep(for: .milliseconds(100))
+            var settled = false
+            for _ in 0..<100 where !settled {
+                try? await Task.sleep(for: .milliseconds(ran.isEmpty ? 100 : 1000))
+                settled = !ran.isEmpty
                 ran = (try? await page.webView.evaluateJavaScript(
                     "document.documentElement.dataset.escalationProbe || ''") as? String) ?? ""
             }
             record(
-                "escalation: a content script runs on a page it matches, and nobody is asked",
+                "escalation: a content script runs once on a page two of its grants reach, and nobody is asked",
                 ran == "1" && manager.escalationsAskedForTesting == 0, "ran '\(ran)', \(manager.escalationsAskedForTesting) asked")
             tabs.close(page)
         }

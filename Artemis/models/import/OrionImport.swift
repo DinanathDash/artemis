@@ -7,17 +7,22 @@ import SQLite3
 /// Orion's profiles, saved windows as spaces, bookmarks, history and cookies.
 /// A profile's files live in `Defaults` or its identifier's folder.
 nonisolated enum OrionImport {
-    private static let bundleID = "com.kagi.kagimacOS"
     /// the profile colour picker's swatches, by index
     private static let palette = ["98989D", "CC66FF", "F7509E", "FF5045", "FFA915", "FFE018", "3EFD56", "A2A2A7"]
 
     static func detect(home: URL) -> [ImportedBrowser] {
+        [("Orion", "com.kagi.kagimacOS"), ("Orion RC", "com.kagi.kagimacOS.RC")].compactMap { detect(home: home, name: $0, bundleID: $1) }
+    }
+
+    /// `name` is also the app's folder in Application Support
+    private static func detect(home: URL, name: String, bundleID: String) -> ImportedBrowser? {
         let files = FileManager.default
-        let root = home.appending(path: "Library/Application Support/Orion")
-        guard files.fileExists(atPath: root.appending(path: "Defaults").path) else { return [] }
-        let list = plist(root.appending(path: "profiles")) as? [String: Any]
+        let root = home.appending(path: "Library/Application Support/\(name)")
+        guard files.fileExists(atPath: root.appending(path: "Defaults").path) else { return nil }
+        var listed: [String] = []
+        let list = plist(root.appending(path: "profiles"), as: "other profiles", unread: &listed) as? [String: Any]
         let defaults = list?["defaults"] as? [String: Any]
-        var entries = [(key: "Defaults", name: defaults?["name"] as? String ?? "Orion", color: defaults?["color"])]
+        var entries = [(key: "Defaults", name: defaults?["name"] as? String ?? name, color: defaults?["color"])]
         for raw in list?["profiles"] as? [[String: Any]] ?? [] {
             guard let key = raw["identifier"] as? String, files.fileExists(atPath: root.appending(path: key).path) else { continue }
             entries.append((key, raw["name"] as? String ?? "Profile", raw["color"]))
@@ -33,17 +38,19 @@ nonisolated enum OrionImport {
             let history = folder.appending(path: "history")
             let hasHistory = files.fileExists(atPath: history.path)
             let isDefault = entry.key == "Defaults"
+            var unread = isDefault ? listed : []
+            let tabs = saved.map { spaces($0, profile: "\(bundleID)/\(entry.key)", colors: colors.map { [$0] } ?? [], unread: &unread) } ?? []
+            let marks = bookmarks(folder.appending(path: "favourites.plist"), unread: &unread)
             return ImportedProfile(
                 id: Importers.stableID("\(bundleID)/profile/\(entry.key)"), key: entry.key, name: entry.name,
                 isDefault: isDefault, folder: folder,
-                spaces: saved.map { spaces($0, profile: entry.key, colors: colors.map { [$0] } ?? []) } ?? [],
-                bookmarks: bookmarks(folder.appending(path: "favourites.plist")),
+                spaces: tabs, bookmarks: marks,
                 history: hasHistory ? .orion(history) : nil, cookies: isDefault && hasJar ? [.binary(jar)] : [],
                 logins: .csvOnly(hint: "In Orion, open Settings > Passwords and choose Export Passwords."),
                 historyCount: hasHistory ? SQLiteCopy.count(history, "SELECT count(*) FROM history_items;") : 0,
-                cookieCount: isDefault && hasJar ? BinaryCookies.count(jar) : 0)
+                cookieCount: isDefault && hasJar ? BinaryCookies.count(jar) : 0, unreadable: unread)
         }
-        return [ImportedBrowser(name: "Orion", bundleID: bundleID, family: .orion, root: root, profiles: profiles)]
+        return ImportedBrowser(name: name, bundleID: bundleID, family: .orion, root: root, profiles: profiles)
     }
 
     /// one visit per row, newest first; `LAST_VISIT_TIME` is UTC text or seconds since 2001, per row
@@ -72,10 +79,11 @@ nonisolated enum OrionImport {
     }
 
     /// each saved window as a space; none when no tab's URL can be read
-    private static func spaces(_ file: URL, profile: String, colors: [RGBA]) -> [ImportedSpace] {
+    /// `profile` is the bundle id and the profile's folder
+    private static func spaces(_ file: URL, profile: String, colors: [RGBA], unread: inout [String]) -> [ImportedSpace] {
         var tabCount = 0
         var resolved = 0
-        let spaces = windows(plist(file), 0).map { window -> ImportedSpace in
+        let spaces = windows(plist(file, as: "tabs", unread: &unread), 0).map { window -> ImportedSpace in
             let info = window["windowInfo"] as? [String: Any] ?? [:]
             func text(_ key: String) -> String? { (info[key] ?? window[key]).flatMap(string) }
             var list = window["tabsInfo"] ?? window["_tabsInfo"] ?? info["tabsInfo"] ?? info["_tabsInfo"]
@@ -111,7 +119,7 @@ nonisolated enum OrionImport {
             let name = text("name") ?? text("title") ?? text("titleOverride") ?? "Window"
             let key = text("namedWindowID") ?? text("id") ?? text("identifier") ?? name
             return ImportedSpace(
-                id: Importers.stableID("\(bundleID)/\(profile)/space/\(key)"), name: name, icon: emoji(info["icon"] ?? window["icon"]),
+                id: Importers.stableID("\(profile)/space/\(key)"), name: name, icon: emoji(info["icon"] ?? window["icon"]),
                 colors: colors, pinned: pinned, today: today)
         }
         guard resolved > 0 || tabCount == 0 else {
@@ -133,8 +141,8 @@ nonisolated enum OrionImport {
 
     /// favourites.plist's `id → {parentId, title, type, index, url}` as a tree;
     /// a lone root folder is unwrapped and loose links gather in "Bookmarks"
-    private static func bookmarks(_ file: URL) -> [ImportedItem] {
-        let raw = plist(file)
+    private static func bookmarks(_ file: URL, unread: inout [String]) -> [ImportedItem] {
+        let raw = plist(file, as: "bookmarks", unread: &unread)
         var nodes: [String: [String: Any]] = [:]
         if let map = raw as? [String: Any] {
             for (key, value) in map { if let node = value as? [String: Any] { nodes[key] = node } }
@@ -189,9 +197,8 @@ nonisolated enum OrionImport {
     }
 
     /// a property list, with a keyed archive's object graph resolved to plain values
-    private static func plist(_ file: URL) -> Any? {
-        guard let data = try? Data(contentsOf: file),
-            let top = try? PropertyListSerialization.propertyList(from: data, format: nil)
+    private static func plist(_ file: URL, as name: String, unread: inout [String]) -> Any? {
+        guard let top = Importers.read(file, as: name, unread: &unread, { try? PropertyListSerialization.propertyList(from: $0, format: nil) })
         else { return nil }
         guard let archive = top as? [String: Any], archive["$archiver"] != nil,
             let objects = archive["$objects"] as? [Any], let roots = archive["$top"] as? [String: Any],

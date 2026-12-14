@@ -34,10 +34,6 @@ extension SelfTest {
         let script = dir.appendingPathComponent("helper.js")
         try? standIn.write(to: script, atomically: true, encoding: .utf8)
 
-        func foreignAbove(_ window: NSWindow, in list: [Int]) -> Int {
-            let ours = Set(NSApp.windows.map(\.windowNumber))
-            return list.firstIndex(of: window.windowNumber).map { list[..<$0].filter { !ours.contains($0) }.count } ?? -1
-        }
         func scouts() -> Set<ObjectIdentifier> {
             Set(NSApp.windows.filter { $0.isVisible && BrowserWindows.shared.manager(for: $0)?.kind == .scout }.map(ObjectIdentifier.init))
         }
@@ -82,6 +78,11 @@ extension SelfTest {
                 .filter { $0[kCGWindowOwnerPID as String] as? Int32 == other.processIdentifier }
                 .compactMap { $0[kCGWindowNumber as String] as? Int })
         }
+        /// the stand-in's windows over `window` in `list`, blind to any other app on screen
+        func theirsAbove(_ window: NSWindow, in list: [Int]) -> Int {
+            let mine = theirs()
+            return list.firstIndex(of: window.windowNumber).map { list[..<$0].filter(mine.contains).count } ?? -1
+        }
         /// the apps whose windows are over the browser window, front to back
         func overMain() -> String {
             let list = (CGWindowListCopyWindowInfo([.optionOnScreenOnly], kCGNullWindowID) as? [[String: Any]] ?? [])
@@ -93,7 +94,7 @@ extension SelfTest {
 
         // a link: the Scout comes forward alone
         guard await handOff() else { return skipped("a link") }
-        let before = foreignAbove(main, in: ScoutWindow.normalStack())
+        let before = theirsAbove(main, in: ScoutWindow.normalStack())
         if let lobby = NSApp.windows.first(where: Lobby.isLobby) {
             let ax = (NSApp.accessibilityWindows() ?? []).contains { ($0 as AnyObject) === lobby }
             record("lobby: never in the Window menu, ⌘` cycling, Mission Control, AppleScript or the accessibility windows",
@@ -113,10 +114,10 @@ extension SelfTest {
         try? await Task.sleep(for: .milliseconds(1500))
         let opening = sampler.take()
         let after = ScoutWindow.normalStack()
-        record("scout: a link from another app fronts its window", NSApp.isActive && scout.isKeyWindow && foreignAbove(scout, in: after) == 0,
-            "active \(NSApp.isActive), key \(scout.isKeyWindow), \(foreignAbove(scout, in: after)) above it")
+        record("scout: a link from another app fronts its window", NSApp.isActive && scout.isKeyWindow && theirsAbove(scout, in: after) == 0,
+            "active \(NSApp.isActive), key \(scout.isKeyWindow), \(theirsAbove(scout, in: after)) above it")
         record("scout: and leaves the browser window under that app's windows",
-            foreignAbove(main, in: after) == before, "\(before) above it before, \(foreignAbove(main, in: after)) after: \(overMain())")
+            theirsAbove(main, in: after) == before, "\(before) above it before, \(theirsAbove(main, in: after)) after: \(overMain())")
         record("scout: the browser window never shows above that app's window as the Scout opens",
             opening.raises == 0 && !Lobby.isHolding,
             "\(opening.raises) raises, \(opening.shown) ms, with the Scout \(opening.withNew), over \(opening.samples) samples")
@@ -125,7 +126,7 @@ extension SelfTest {
         sampler.stop()
         let front = NSWorkspace.shared.frontmostApplication?.processIdentifier
         record("scout: closing it hands focus back to that app, the browser window staying put",
-            closing.shown == 0 && front == other.processIdentifier && foreignAbove(main, in: ScoutWindow.normalStack()) == before,
+            closing.shown == 0 && front == other.processIdentifier && theirsAbove(main, in: ScoutWindow.normalStack()) == before,
             "\(closing.shown) ms above over \(closing.samples) samples, front \(front == other.processIdentifier ? "the app" : "pid \(front ?? 0)")")
 
         // ⌘-Tab, the Dock and a reopen each bring back the window that had the focus, as it was
@@ -138,7 +139,7 @@ extension SelfTest {
             guard await send(how) else { return record(name, false, "the stand-in app stalled") }
             for _ in 0..<30 where !(NSApp.isActive && window.isKeyWindow) { try? await Task.sleep(for: .milliseconds(100)) }
             try? await Task.sleep(for: .milliseconds(300))
-            let above = foreignAbove(window, in: ScoutWindow.normalStack())
+            let above = theirsAbove(window, in: ScoutWindow.normalStack())
             record(name, NSApp.isActive && window.isKeyWindow && above == 0 && window.firstResponder === responder && !Lobby.isHolding,
                 "active \(NSApp.isActive), key \(window.isKeyWindow), \(above) above it, responder kept \(window.firstResponder === responder) (\(responder.map { "\(type(of: $0))" } ?? "none")), lobby holding \(Lobby.isHolding)")
         }
@@ -178,7 +179,7 @@ extension SelfTest {
         if await handOff(), await send("file \(page.path)") {
             for _ in 0..<50 where manager.selectedTab?.url?.isFileURL != true { try? await Task.sleep(for: .milliseconds(100)) }
             try? await Task.sleep(for: .milliseconds(2500))
-            let above = foreignAbove(main, in: ScoutWindow.normalStack())
+            let above = theirsAbove(main, in: ScoutWindow.normalStack())
             record("lobby: an opened file lands in the browser window, front and key, with no invisible key window left",
                 manager.selectedTab?.url?.isFileURL == true && NSApp.isActive && main.isKeyWindow && above == 0 && !Lobby.isHolding
                     && NSApp.keyWindow.map(Lobby.isLobby) != true,

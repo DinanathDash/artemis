@@ -48,12 +48,13 @@ nonisolated enum YabImport {
         guard let root = roots.first(where: { files.fileExists(atPath: $0.path) }) else { return [] }
         let jars = [jar, store].filter { files.fileExists(atPath: $0.path) }
         let history = library.appending(path: "Application Support/Yab/history.json")
-        let visits = files.fileExists(atPath: history.path) ? Self.history(history).count : 0
+        let read = files.fileExists(atPath: history.path) ? Self.history(history) : []
+        let visits = read?.count ?? 0
         let profile = ImportedProfile(
             id: Importers.stableID("\(bundleID)/profile/default"), key: "default", name: "Yab", isDefault: true, folder: root,
             history: visits > 0 ? .yab(history) : nil,
             cookies: jars.map { .binary($0) }, logins: .csvOnly(hint: "In the Passwords app, choose File > Export All Passwords to File."),
-            historyCount: visits, cookieCount: jars.reduce(0) { $0 + BinaryCookies.count($1) })
+            historyCount: visits, cookieCount: jars.reduce(0) { $0 + BinaryCookies.count($1) }, unreadable: read == nil ? ["history"] : [])
         return [
             ImportedBrowser(
                 name: "Yab", bundleID: bundleID, family: .yab, root: root, profiles: [profile],
@@ -61,15 +62,15 @@ nonisolated enum YabImport {
         ]
     }
 
-    /// Yab's own history.json, which covers both its engines; `last` is seconds since 2001
-    static func history(_ file: URL) -> [ImportedVisit] {
+    /// Yab's own history.json, which covers both its engines; `last` is seconds since 2001; nil when it won't read
+    static func history(_ file: URL) -> [ImportedVisit]? {
         struct Row: Decodable {
             let url: String
             let title: String?
             let last: Double
             let count: Int?
         }
-        guard let data = try? Data(contentsOf: file), let rows = try? JSONDecoder().decode([Row].self, from: data) else { return [] }
+        guard let data = try? Data(contentsOf: file), let rows = try? JSONDecoder().decode([Row].self, from: data) else { return nil }
         return rows.sorted { $0.last > $1.last }.prefix(Importers.historyLimit).map {
             ImportedVisit(
                 url: $0.url, title: $0.title ?? "", lastVisited: Date(timeIntervalSinceReferenceDate: $0.last), visitCount: $0.count ?? 1)

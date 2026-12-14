@@ -6,7 +6,7 @@
 
   tools/test-impact.py select [--base stable] [--head HEAD] [--perf] [-v]
       prints the groups to run comma-separated, 1 for the whole suite, or none (--perf: bench loops)
-  tools/test-impact.py build-map <slice-dir> <instrumented-binary> <sha>
+  tools/test-impact.py build-map <slice-dir> <sha> <instrumented-binary>...   (the app, then its plug-ins)
       writes tools/test-impact-map.json from one coverage run (tools/test-impact-map.sh runs both steps)
 """
 import argparse, json, os, re, subprocess, sys
@@ -66,16 +66,21 @@ def suite_table(text):
     return order, calls
 
 
-def build_map(slice_dir, binary, sha):
+def build_map(slice_dir, sha, binaries):
     xcrun = lambda *a: subprocess.run(["xcrun", *a], check=True, capture_output=True, text=True).stdout
-    present = {f[: -len(".profraw")] for f in os.listdir(slice_dir) if f.endswith(".profraw")}
+    # a plug-in writes its own counters beside the app's, as <slice>+<module>.profraw
+    parts = {}
+    for f in sorted(os.listdir(slice_dir)):
+        if f.endswith(".profraw"):
+            parts.setdefault(f[: -len(".profraw")].split("+")[0], []).append(os.path.join(slice_dir, f))
+    present = set(parts)
     groups = [g for g in suite_table(git("show", f"{sha}:{SUITE}"))[0] if g in present]
     slices = [LAUNCH] + groups + sorted(s for s in present if s.startswith("loop-"))
-    raw = [os.path.join(slice_dir, s + ".profraw") for s in slices]
+    raw = [(bit, path) for bit, s in enumerate(slices) for path in parts[s]]
     merged = os.path.join(slice_dir, "all.profdata")
-    xcrun("llvm-profdata", "merge", "-sparse", "-o", merged, *raw)
+    xcrun("llvm-profdata", "merge", "-sparse", "-o", merged, *(path for _, path in raw))
     executed = {}
-    for bit, path in enumerate(raw):
+    for bit, path in raw:
         name = None
         for line in xcrun("llvm-profdata", "show", "--all-functions", path).splitlines():
             if line.startswith("  ") and not line.startswith("   ") and line.endswith(":"):
@@ -84,14 +89,19 @@ def build_map(slice_dir, binary, sha):
                 name = name[name.find(":$") + 1 :] if ":$" in name else name
             elif line.strip().startswith("Function count:") and int(line.split(":")[1]) > 0:
                 executed[name] = executed.get(name, 0) | 1 << bit
-    export = json.loads(xcrun("llvm-cov", "export", "-format=text", "-skip-expansions", "-instr-profile", merged, binary))
+    export = json.loads(xcrun("llvm-cov", "export", "-format=text", "-skip-expansions", "-instr-profile", merged, binaries[0], *(arg for b in binaries[1:] for arg in ("-object", b))))
     tracked = set(git("ls-files", "*.swift").split())
-    files = {}
+    # a file compiled into two images has each function twice: one entry, run by either
+    spans = {}
     for fn in export["data"][0]["functions"]:
         path = os.path.relpath(os.path.realpath(fn["filenames"][0]), os.path.realpath(ROOT))
         lines = [n for r in fn["regions"] if r[5] == 0 for n in (r[0], r[2])]
         if path in tracked and lines:
-            files.setdefault(path, set()).add((min(lines), max(lines), format(executed.get(fn["name"], 0), "x")))
+            span = (path, min(lines), max(lines))
+            spans[span] = spans.get(span, 0) | executed.get(fn["name"], 0)
+    files = {}
+    for (path, first, last), mask in spans.items():
+        files.setdefault(path, set()).add((first, last, format(mask, "x")))
     with open(MAP, "w") as f:
         f.write('{"sha":"%s","slices":%s,"files":{\n' % (sha, json.dumps(slices)))
         f.write(",\n".join(f"{json.dumps(p)}:{json.dumps(sorted(fs), separators=(',', ':'))}" for p, fs in sorted(files.items())))
@@ -355,11 +365,12 @@ def main():
     s.add_argument("--perf", action="store_true")
     s.add_argument("-v", action="store_true")
     b = sub.add_parser("build-map")
-    for arg in ("slice_dir", "binary", "sha"):
+    for arg in ("slice_dir", "sha"):
         b.add_argument(arg)
+    b.add_argument("binaries", nargs="+")
     a = p.parse_args()
     if a.cmd == "build-map":
-        return build_map(a.slice_dir, a.binary, a.sha)
+        return build_map(a.slice_dir, a.sha, a.binaries)
     sel = Selector(git("merge-base", a.base, a.head).strip(), a.head)
     groups, loops = sel.run()
     behind = int(git("rev-list", "--count", f"{sel.sha}..{sel.base}"))

@@ -21,7 +21,7 @@ struct TabBar: View {
                     action: { drop.spaceBall = $0 }
                 .padding(.horizontal, 6)
                 .zIndex(1)
-            ForEach(space.rows(in: .pinned)) { row in
+            ForEach(SpaceLock.shared.isLocked(space) ? [] : space.rows(in: .pinned)) { row in
                 BarPinnedRow(row: row)
                     .onGeometryChange(for: CGFloat.self) { $0.frame(in: .global).midX } action: { drop.pinMids[row.id] = $0 }
             }

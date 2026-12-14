@@ -116,7 +116,7 @@ final class WebApps {
     }
 
     func launcher(of app: WebApp) -> URL {
-        Self.launchers.appending(path: app.name.replacingOccurrences(of: "/", with: "-") + ".app")
+        Self.launchers.appending(path: Self.fileName(app.name) + ".app")
     }
 
     static func pickedImage(of app: WebApp) -> URL { AppStorageLocation.file("App Icons/\(app.id.uuidString).png") }
@@ -139,9 +139,12 @@ final class WebApps {
         alert.addButton(withTitle: "Install")
         alert.addButton(withTitle: "Cancel")
         alert.window.initialFirstResponder = field
-        guard alert.runModal() == .alertFirstButtonReturn else { return }
-        let typed = field.stringValue.trimmingCharacters(in: .whitespaces)
-        open(install(url, name: typed.isEmpty ? suggested : typed, from: space, icon: tab.favicon))
+        guard let window = tab.webView.window else { return }
+        alert.beginSheetModal(for: window) { [self] response in
+            guard response == .alertFirstButtonReturn else { return }
+            let typed = field.stringValue.trimmingCharacters(in: .whitespaces)
+            open(install(url, name: typed.isEmpty ? suggested : typed, from: space, icon: tab.favicon))
+        }
     }
 
     /// a name another app holds gets a number
@@ -153,10 +156,22 @@ final class WebApps {
         return app
     }
 
+    #if ARTEMIS_LAB
+    /// an app as an older build could have saved it, its name unchecked
+    func adopt(_ app: WebApp) { apps.append(app) }
+    #endif
+
+    private static func fileName(_ name: String) -> String { name.replacingOccurrences(of: "/", with: "-") }
+
+    /// whether two names give one launcher file on a case-insensitive volume
+    private static func sameLauncher(_ a: String, _ b: String) -> Bool {
+        fileName(a).caseInsensitiveCompare(fileName(b)) == .orderedSame
+    }
+
     private func uniqueName(_ name: String, except id: UUID? = nil) -> String {
         var unique = name, n = 1
-        // launchers are named after apps on a case-insensitive volume
-        while apps.contains(where: { $0.name.caseInsensitiveCompare(unique) == .orderedSame && $0.id != id }) {
+        // one waiting on a rename keeps its old name
+        while (apps + launcherBefore.values).contains(where: { Self.sameLauncher($0.name, unique) && $0.id != id }) {
             n += 1
             unique = "\(name) \(n)"
         }
@@ -167,7 +182,9 @@ final class WebApps {
     func update(_ edited: WebApp) {
         guard let index = apps.firstIndex(where: { $0.id == edited.id }) else { return }
         var app = edited
-        app.name = uniqueName(app.name.trimmingCharacters(in: .whitespaces), except: app.id)
+        let name = app.name.trimmingCharacters(in: .whitespaces)
+        // a name an older build let share a launcher stays until the user changes it
+        app.name = name == apps[index].name ? name : uniqueName(name, except: app.id)
         if app.name.isEmpty { app.name = apps[index].name }
         let old = apps[index]
         guard app != old else { return }
@@ -187,7 +204,7 @@ final class WebApps {
         }
     }
 
-    /// the launcher as it stands before edits still on their way to it
+    /// the launcher as it stands before edits, or a removal, still on their way to it
     @ObservationIgnored private var launcherBefore: [UUID: WebApp] = [:]
     @ObservationIgnored private var launcherTasks: [UUID: Task<Void, Never>] = [:]
     @ObservationIgnored private var saveTask: Task<Void, Never>?
@@ -199,10 +216,9 @@ final class WebApps {
         launcherTasks[app.id]?.cancel()
         launcherTasks[app.id] = Task {
             try? await Task.sleep(for: .milliseconds(400))
-            guard !Task.isCancelled else { return }
-            launcherBefore[app.id] = nil
-            guard let app = self.app(app.id) else { return }
             await landing(app.id)
+            guard !Task.isCancelled, let app = self.app(app.id) else { return }
+            launcherBefore[app.id] = nil
             rewriteLauncher(from: before, to: app)
         }
     }
@@ -216,13 +232,15 @@ final class WebApps {
             return launchers.iconChanged(app.id)
         }
         launchers.quit(app.id)
-        try? FileManager.default.removeItem(at: launcher(of: old))
+        if !apps.contains(where: { $0.id != app.id && Self.sameLauncher($0.name, old.name) }) {
+            try? FileManager.default.removeItem(at: launcher(of: old))
+        }
         writeLauncher(for: app, fallback: previous)
         guard running else { return }
         // Launch Services hands an open to a launcher still quitting rather than starting the renamed one
         Task {
             for _ in 0..<50 where launchers.isRunning(app.id) { try? await Task.sleep(for: .milliseconds(40)) }
-            if window(of: app) != nil { launchers.launch(launcher(of: app)) }
+            if let app = self.app(app.id), window(of: app) != nil { launch(app) }
         }
     }
 
@@ -255,22 +273,27 @@ final class WebApps {
         save()
         try? FileManager.default.removeItem(at: Self.pickedImage(of: app))
         window(of: app)?.performClose(nil)
-        let bundle = launcher(of: app)
+        launcherTasks.removeValue(forKey: app.id)?.cancel()
+        let before = launcherBefore[app.id] ?? app
+        launcherBefore[app.id] = before
+        let bundle = launcher(of: before)
         quit(app.id) {
-            if !self.apps.contains(where: { self.launcher(of: $0) == bundle }) { try? FileManager.default.removeItem(at: bundle) }
+            self.launcherBefore[app.id] = nil
+            if !self.apps.contains(where: { Self.sameLauncher($0.name, before.name) }) { try? FileManager.default.removeItem(at: bundle) }
         }
     }
 
     /// when each launcher still to report in was asked to start
-    private var launched: [UUID: ContinuousClock.Instant] = [:]
+    @ObservationIgnored private var launched: [UUID: Date] = [:]
 
-    /// asked to start and not yet heard from: a launcher opens its own bundle here once it is up
-    private func isLaunching(_ id: UUID) -> Bool { launched[id].map { $0.duration(to: .now) < .seconds(5) } == true }
+    /// asked to start and not yet heard from or gone: a launcher opens its own bundle here once it is up.
+    /// Bounded so one that never starts can't hold a remove or rename for good
+    private func isLaunching(_ id: UUID) -> Bool { launched[id].map { -$0.timeIntervalSinceNow < 30 } == true }
 
     /// returns once a launch in flight has landed. Until then its bundle stays whole and its launcher can't be quit:
     /// LaunchServices alerts when a bundle changes under a launch
     private func landing(_ id: UUID) async {
-        while isLaunching(id) { try? await Task.sleep(for: .milliseconds(50)) }
+        while isLaunching(id), !Task.isCancelled { try? await Task.sleep(for: .milliseconds(50)) }
     }
 
     /// quits `id`'s launcher, after any launch in flight lands and only if its window is still closed; then `finish`
@@ -296,11 +319,28 @@ final class WebApps {
         } else {
             ScoutWindow.open(app)
             window(of: app)?.level = app.floats ? .floating : .normal
-            if let launchers, !launchers.isRunning(app.id) {
-                launched[app.id] = .now
-                launchers.launch(launcher(of: app))
-            }
+            if launchers?.isRunning(app.id) == false { launch(app) }
         }
+    }
+
+    #if ARTEMIS_LAB
+    /// how long Launch Services sits on a launch, as on a loaded Mac
+    static var launchDelay = Duration.zero
+    #endif
+
+    private func launch(_ app: WebApp) {
+        launched[app.id] = .now
+        let bundle = launcher(of: launcherBefore[app.id] ?? app)
+        #if ARTEMIS_LAB
+        guard Self.launchDelay == .zero else {
+            Task { [delay = Self.launchDelay] in
+                try? await Task.sleep(for: delay)
+                launchers?.launch(bundle)
+            }
+            return
+        }
+        #endif
+        launchers?.launch(bundle)
     }
 
     /// opens the app `url` launches, once the add-on is ready; false when it is no launcher of ours.
@@ -349,6 +389,23 @@ final class WebApps {
 
     /// once at launch
     func start() {
+        // a launcher gone before it reports in ends its launch, a second on so a report-in it sent lands first.
+        // One started before the ask, quitting for a rename, doesn't
+        _ = NSWorkspace.shared.notificationCenter.addObserver(
+            forName: NSWorkspace.didTerminateApplicationNotification, object: nil, queue: .main
+        ) { note in
+            let gone = note.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication
+            guard let id = gone?.bundleIdentifier?.split(separator: ".").last.flatMap({ UUID(uuidString: String($0)) }),
+                let born = gone?.launchDate
+            else { return }
+            MainActor.assumeIsolated {
+                guard let asked = self.launched[id], born >= asked else { return }
+                Task {
+                    try? await Task.sleep(for: .seconds(1))
+                    if self.launched[id] == asked { self.launched[id] = nil }
+                }
+            }
+        }
         Addons.shared.onChange(.webApps) {
             guard Addons.shared.installed.contains(.webApps) else {
                 for app in self.apps { self.window(of: app)?.performClose(nil) }
@@ -367,6 +424,30 @@ final class WebApps {
         }
         for app in apps where !launchers.isCurrent(launcher(of: app)) {
             writeLauncher(for: app, fallback: launchers.icon(of: launcher(of: app)))
+        }
+        dropStaleLaunchers()
+    }
+
+    /// deletes what a rename or removal cut short by quitting left in the launchers folder: a bundle this build wrote
+    /// for a known app that is no app's own launcher, while nothing of that app runs, starts or waits on a rename
+    func dropStaleLaunchers() {
+        guard let launchers else { return }
+        let identity = { (url: URL) in (try? url.resourceValues(forKeys: [.fileResourceIdentifierKey]))?.fileResourceIdentifier }
+        var own: [any NSObjectProtocol] = []
+        for app in apps where FileManager.default.fileExists(atPath: launcher(of: app).path) {
+            guard let mine = identity(launcher(of: app).resolvingSymlinksInPath()) else { return }
+            own.append(mine)
+        }
+        for bundle in (try? FileManager.default.contentsOfDirectory(at: Self.launchers, includingPropertiesForKeys: [.isSymbolicLinkKey])) ?? []
+        where bundle.pathExtension == "app" {
+            guard (try? bundle.resourceValues(forKeys: [.isSymbolicLinkKey]))?.isSymbolicLink == false,
+                let info = NSDictionary(contentsOf: bundle.appending(path: "Contents/Info.plist")),
+                info["ArtemisHost"] as? String == Bundle.main.bundleIdentifier,
+                let id = (info["ArtemisAppID"] as? String).flatMap(UUID.init),
+                app(id) != nil, launcherBefore[id] == nil, !isLaunching(id), !launchers.isRunning(id),
+                let this = identity(bundle), !own.contains(where: { $0.isEqual(this) })
+            else { continue }
+            try? FileManager.default.removeItem(at: bundle)
         }
     }
 

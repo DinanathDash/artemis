@@ -581,7 +581,7 @@ private struct AppPill: View {
     @State private var showing = false
 
     var body: some View {
-        let away = app.isAway(tab)
+        let away = app.isAway(tab), plain = UrlField.warnsNotSecure(tab)
         Button { showing.toggle() } label: {
             HStack(spacing: 8) {
                 if let icon = tab.favicon {
@@ -591,12 +591,12 @@ private struct AppPill: View {
                         .frame(width: 16, height: 16)
                         .clipShape(RoundedRectangle(cornerRadius: Radius.glyph))
                 }
-                // a title is the page's to choose, so another origin is named by its host
-                Text(away ? UrlField.displayText(for: tab) : tab.displayTitle)
-                    .font(.body.weight(.medium))
-                    .foregroundStyle(ink.opacity(isHovering ? 1 : 0.9))
-                    .lineLimit(1)
-                    .truncationMode(away ? .head : .tail)
+                // a title is the page's to choose, so another origin, or one sent in the clear, is named by its host
+                Group {
+                    if away || plain { AddressText(tab: tab) } else { Text(tab.displayTitle).lineLimit(1).truncationMode(.tail) }
+                }
+                .font(.body.weight(.medium))
+                .foregroundStyle(ink.opacity(isHovering ? 1 : 0.9))
                 Image(systemName: "chevron.down")
                     .font(.system(size: 9, weight: .bold))
                     .foregroundStyle(ink.opacity(isHovering || showing ? 0.7 : 0.35))
@@ -608,6 +608,7 @@ private struct AppPill: View {
             .animation(Motion.hover, value: isHovering)
         }
         .buttonStyle(.plain)
+        .accessibilityValue((plain ? "Not Secure, " : "") + (away || plain ? UrlField.displayText(for: tab) : tab.displayTitle))
         .onHover { isHovering = $0 }
         .chromeGlass(in: .capsule)
         .tooltip("\(app.name) settings")
@@ -726,8 +727,7 @@ private struct ScoutUrlField: View {
                     .disableAutocorrection(true)
                     .textContentType(.URL)
                 } else {
-                    Text(UrlField.displayText(for: tab))
-                        .truncationMode(.head)
+                    AddressText(tab: tab)
                         .foregroundStyle(ink.opacity(tab.url == nil ? 0.45 : 0.9))
                 }
             }

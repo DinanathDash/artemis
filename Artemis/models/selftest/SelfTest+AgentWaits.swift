@@ -163,5 +163,68 @@ extension SelfTest {
                 && otherTeam.asked && otherTeam.text.contains(waiting) && unsigned.asked && unsigned.text.contains(waiting),
             "\(ours) | \(same.text.prefix(60)) \(same.asked) | \(otherTeam.text.prefix(60)) \(otherTeam.asked) | \(unsigned.text.prefix(60)) \(unsigned.asked)")
     }
+
+    /// an approval lasts as long as the prompt's picker says, 30 days unless changed, and the window says who is connected
+    static func testAgentExpiry() async {
+        let bridge = AgentBridge.shared
+        let enabled = bridge.isEnabled, approved = bridge.approved, patience = AgentBridge.approvalPatience
+        let identity = "Expiry test — /selftest-expiry"
+        defer {
+            bridge.forget(identity)
+            bridge.isEnabled = false
+            bridge.isEnabled = enabled
+            bridge.approved = approved
+            AgentBridge.approvalPatience = patience
+        }
+        bridge.isEnabled = true
+        AgentBridge.approvalPatience = .seconds(1)
+        func views<V: NSView>(_ type: V.Type, in view: NSView?) -> [V] {
+            (view?.subviews ?? []).flatMap { [$0 as? V].compactMap { $0 } + views(type, in: $0) }
+        }
+        /// a connection's first call, and whether it raised the prompt, which `answer` then sees
+        func connect(_ answer: (NSWindow) -> Void) async -> (fd: Int32, text: String, asked: Bool)? {
+            guard let fd = AgentSocket.connect() else { return nil }
+            var wait = timeval(tv_sec: 10, tv_usec: 0)
+            setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &wait, socklen_t(MemoryLayout<timeval>.size))
+            AgentSocket.writeAll(fd, AgentSocket.line(["attach": ["version": 1, "client": ["name": "Expiry test", "parentPath": "/selftest-expiry"]]]))
+            let text = await agentCall(fd, "list_tabs").text
+            let alert = NSApp.modalWindow
+            if let alert {
+                answer(alert)
+                // a click's stop takes a turn of the modal loop
+                try? await Task.sleep(for: .milliseconds(300))
+                if NSApp.modalWindow != nil { NSApp.abortModal() }
+                try? await Task.sleep(for: .milliseconds(300))
+            }
+            return (fd, text, alert != nil)
+        }
+        var offered = "no picker"
+        guard let first = await connect({ alert in
+            offered = views(NSPopUpButton.self, in: alert.contentView).first?.titleOfSelectedItem ?? offered
+            views(NSButton.self, in: alert.contentView).first { $0.title == "Allow" }?.performClick(nil)
+        }) else { return record("agent expiry: a new agent connects", false) }
+        await settle(.seconds(3)) { bridge.connectedTitle != nil }
+        let shown = bridge.connectedTitle
+        let days = bridge.approvedUntil[identity].map { $0.timeIntervalSinceNow / 86400 } ?? -1
+        record(
+            "agent expiry: the prompt offers 30 days, and allowing it stores that",
+            first.asked && offered == "30 days" && bridge.approved.contains(identity) && (29.9...31.1).contains(days),
+            "asked \(first.asked), offered \(offered), \(days) days")
+        close(first.fd)
+        await settle(.seconds(3)) { bridge.connectedTitle == nil }
+        record(
+            "agent expiry: the window names a connected agent while it is connected, and not after",
+            shown == "Expiry test Connected" && bridge.connectedTitle == nil, "\(shown ?? "nil") then \(bridge.connectedTitle ?? "nil")")
+        let again = await connect { _ in }
+        if let again { close(again.fd) }
+        bridge.lapse(identity)
+        let late = await connect { _ in }
+        if let late { close(late.fd) }
+        record(
+            "agent expiry: an approval in date lets its agent back in unasked, and one past its date asks again",
+            again?.asked == false && late?.asked == true && late?.text.contains("asking the user whether to allow") == true
+                && !bridge.approved.contains(identity),
+            "\(again?.asked ?? true) | \(late?.asked ?? false) \(late?.text.prefix(60) ?? "")")
+    }
 }
 #endif

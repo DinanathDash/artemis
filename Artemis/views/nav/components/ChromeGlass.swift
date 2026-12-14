@@ -6,15 +6,17 @@ import SwiftUI
 
 /// the face every sidebar icon button wears: hit box, glyph tint and highlight.
 /// a `standalone` button is its own glass circle; one inside a pill or a row
-/// keeps a flat round highlight, so glass never stacks on glass
+/// keeps a flat highlight, so glass never stacks on glass
 struct ChromeButtonFace: ViewModifier {
     @Environment(\.chromeInk) private var ink
     var isHovering: Bool
     var enabled = true
     var standalone = false
     var boxSize: CGFloat = 28
-    /// sits in the url bar: highlights with `UrlBarHighlight`
+    /// sits in the url bar: drawn and hit across the bar's whole circle, for a button laid out by `urlBarButton()`
     var inUrlBar = false
+    /// sits at a sidebar row's end: a rounded square, its corners the row's less the gap between them
+    var inRow = false
     /// colours the glyph in place of the ink
     var tint: Color?
 
@@ -30,26 +32,27 @@ struct ChromeButtonFace: ViewModifier {
                 .contentShape(.circle)
                 .animation(Motion.hover, value: isHovering)
         } else {
+            let inset = (SidebarMetrics.standard.rowHeight - boxSize) / 2
+            let side = inUrlBar ? SidebarMetrics.standard.rowHeight : boxSize
+            let face =
+                inUrlBar ? AnyShape(.circle)
+                : inRow ? AnyShape(RoundedRectangle(cornerRadius: Radius.inner(Radius.row, padding: inset), style: .continuous))
+                : AnyShape(.capsule)
             content
                 .foregroundStyle(glyph)
-                .frame(width: boxSize, height: boxSize)
-                .background {
-                    if inUrlBar { UrlBarHighlight(fill: fill) } else { Capsule().fill(fill) }
-                }
-                .contentShape(.capsule)
+                .frame(width: side, height: side)
+                .background(face.fill(fill))
+                .contentShape(face)
                 .animation(Motion.hover, value: isHovering)
         }
     }
 }
 
-/// a url-bar button's highlight: a circle as tall as the bar, centred on the
-/// button without widening it
-struct UrlBarHighlight: View {
-    private let metrics = SidebarMetrics.standard
-    let fill: Color
-
-    var body: some View {
-        Circle().fill(fill).frame(width: metrics.rowHeight, height: metrics.rowHeight)
+extension View {
+    /// a url-bar button whose label is the bar's whole circle, laid out as the 22 pt box it sits in; applied after
+    /// the button's hover and tooltip, so they, its clicks, presses and focus all take the circle
+    func urlBarButton(_ inUrlBar: Bool = true) -> some View {
+        buttonStyle(.plain).padding(inUrlBar ? (22 - SidebarMetrics.standard.rowHeight) / 2 : 0)
     }
 }
 

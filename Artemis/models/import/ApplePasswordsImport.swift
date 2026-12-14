@@ -14,7 +14,7 @@ nonisolated enum ApplePasswordsImport {
     static let maxCards = 100
 
     enum Failure: Error, Equatable {
-        case tooLarge, noColumns, unrecognised, denied, storeUnavailable
+        case tooLarge, noColumns, unrecognised, encrypted, denied, storeUnavailable
         case unreadable(String)
 
         var message: String {
@@ -22,6 +22,7 @@ nonisolated enum ApplePasswordsImport {
             case .tooLarge: "That file is over the 50 MB import limit, so nothing was imported."
             case .noColumns: "That file has no url and password columns, so nothing was imported."
             case .unrecognised: "That file isn't a password or credential export, so nothing was imported."
+            case .encrypted: "That export is encrypted. Export it again without a password, as .json or .csv."
             case .denied:
                 "macOS won't let Artemis read files in that folder. Move the export into Downloads and import it from there."
             case .storeUnavailable: "Artemis couldn't open its keychain items, so nothing was imported."
@@ -59,9 +60,9 @@ nonisolated enum ApplePasswordsImport {
 
     struct Report: Sendable {
         var counts = PasswordStore.ImportSummary()
-        var passkeys = 0
+        var passkeys: [SavedPasskey] = []
         var keptPasskeys: [PasswordStore.ImportedPasskey] = []
-        var cards = 0
+        var cards: [SavedCard] = []
         var wrongSite = 0
 
         var text: String {
@@ -74,10 +75,10 @@ nonisolated enum ApplePasswordsImport {
                 clauses.append(
                     clause(n(counts.added, "password") + " imported", [(counts.updated, "updated"), (counts.kept.count, "kept as is")]))
             }
-            if passkeys + keptPasskeys.count > 0 {
-                clauses.append(clause(n(passkeys, "passkey") + " imported", [(keptPasskeys.count, "kept as is")]))
+            if passkeys.count + keptPasskeys.count > 0 {
+                clauses.append(clause(n(passkeys.count, "passkey") + " imported", [(keptPasskeys.count, "kept as is")]))
             }
-            if cards > 0 { clauses.append(n(cards, "card") + " imported") }
+            if !cards.isEmpty { clauses.append(n(cards.count, "card") + " imported") }
             let left = [
                 counts.skipped > 0 ? "\(counts.skipped) skipped" : nil,
                 counts.appOnly > 0 ? n(counts.appOnly, "app login") + " left out" : nil,
@@ -96,7 +97,7 @@ nonisolated enum ApplePasswordsImport {
     /// Reads and parses `file` off the main actor. A ZIP unpacks into a private folder that is gone
     /// before this returns, whatever it returns.
     @concurrent static func read(_ file: URL, into profile: UUID) async throws -> Parsed {
-        if file.pathExtension.lowercased() == "zip" { return try await unzip(file, into: profile) }
+        if ["zip", "1pux"].contains(file.pathExtension.lowercased()) { return try await unzip(file, into: profile) }
         return try parse(load(file), into: profile)
     }
 
@@ -163,28 +164,34 @@ nonisolated enum ApplePasswordsImport {
             guard members <= maxMembers, bytes <= maxBytes else { throw Failure.tooLarge }
             let name = url.lastPathComponent
             if values?.isRegularFile == true, !name.hasPrefix("._"), !url.path.contains("/__MACOSX/"),
-                ["csv", "json"].contains(url.pathExtension.lowercased())
+                ["csv", "json"].contains(url.pathExtension.lowercased()) || name == "export.data"
             {
                 found.append(url)
             }
         }
         var parsed = Parsed()
         var any = false
+        var encrypted = false
         for url in found.sorted(by: { $0.path < $1.path }) {
-            guard let data = try? Data(contentsOf: url), let part = try? parse(data, into: profile) else { continue }
-            parsed.merge(part)
-            any = true
+            guard let data = try? Data(contentsOf: url) else { continue }
+            do {
+                parsed.merge(try parse(data, into: profile))
+                any = true
+            } catch Failure.encrypted {
+                encrypted = true
+            } catch {}
         }
-        guard any else { throw Failure.unrecognised }
+        guard any else { throw encrypted ? Failure.encrypted : Failure.unrecognised }
         return parsed
     }
 
     // MARK: - CXF
 
     private static func cxf(_ data: Data, into profile: UUID) throws -> Parsed {
-        guard let root = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
-            ["accounts", "items", "collections"].contains(where: { root[$0] is [Any] })
-        else { throw Failure.unrecognised }
+        guard var root = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] else { throw Failure.unrecognised }
+        if root["encrypted"] as? Bool == true { throw Failure.encrypted }
+        guard ["accounts", "items", "collections"].contains(where: { root[$0] is [Any] }) else { throw Failure.unrecognised }
+        if let items = foreign(root) { root = ["items": items] }
         var items: [[String: Any]] = []
         var ids = Set<String>()
         func gather(_ holder: [String: Any], depth: Int) {
@@ -267,6 +274,77 @@ nonisolated enum ApplePasswordsImport {
             if !used { parsed.counted.skipped += 1 }
         }
         return parsed
+    }
+
+    /// Bitwarden, Enpass and 1Password (1PUX) items as CXF items; nil for CXF itself
+    private static func foreign(_ root: [String: Any]) -> [[String: Any]]? {
+        func link(_ uri: Any?) -> [String: Any] { ["uri": uri as Any] }
+        func login(_ username: Any?, _ password: Any?) -> [String: Any] {
+            ["type": "basic-auth", "username": username as Any, "password": password as Any]
+        }
+        func code(_ text: String?) -> [[String: Any]] {
+            guard let text else { return [] }
+            guard let link = URLComponents(string: text), link.scheme == "otpauth" else { return [["type": "totp", "secret": text]] }
+            return [(link.queryItems ?? []).reduce(into: ["type": "totp"]) { $0[$1.name.lowercased()] = $1.value }]
+        }
+        let items = root["items"] as? [[String: Any]] ?? []
+        if root["encrypted"] is Bool {
+            return items.map { item in
+                var credentials: [[String: Any]] = []
+                var urls: [Any] = []
+                if let entry = item["login"] as? [String: Any] {
+                    urls = (entry["uris"] as? [[String: Any]] ?? []).compactMap { $0["uri"] }
+                    credentials.append(login(entry["username"], entry["password"]))
+                    credentials += code(string(entry["totp"]))
+                    for passkey in entry["fido2Credentials"] as? [[String: Any]] ?? [] {
+                        var id = string(passkey["credentialId"]) ?? ""
+                        let hex = Array(id.filter(\.isHexDigit))
+                        // Bitwarden keeps ids it made as a GUID, any other as "b64." and base64url
+                        if id.count == 36, hex.count == 32 {
+                            id = Data(stride(from: 0, to: 32, by: 2).compactMap { UInt8(String(hex[$0...$0 + 1]), radix: 16) })
+                                .base64EncodedString()
+                        } else if id.hasPrefix("b64.") {
+                            id.removeFirst(4)
+                        }
+                        credentials.append(
+                            passkey.merging(["type": "passkey", "credentialId": id, "key": passkey["keyValue"] as Any]) { $1 })
+                    }
+                }
+                if let card = item["card"] as? [String: Any], let month = int(card["expMonth"]), let year = int(card["expYear"]) {
+                    let expiry = String(format: "%04d-%02d", year < 100 ? 2000 + year : year, month)
+                    credentials.append(
+                        ["type": "credit-card", "number": card["number"] as Any, "fullName": card["cardholderName"] as Any,
+                         "expiryDate": expiry])
+                }
+                return ["id": item["id"] as Any, "title": item["name"] as Any, "notes": item["notes"] as Any,
+                        "scope": ["urls": urls], "credentials": credentials]
+            }
+        }
+        if items.contains(where: { $0["fields"] is [Any] && $0["credentials"] == nil }) {
+            return items.filter { $0["trashed"] as? Int != 1 }.map { item in
+                let fields = (item["fields"] as? [[String: Any]] ?? []).filter { $0["deleted"] as? Int != 1 }
+                func value(_ type: String) -> String? { fields.lazy.filter { $0["type"] as? String == type }.compactMap { string($0["value"]) }.first }
+                let urls = fields.filter { $0["type"] as? String == "url" }.compactMap { string($0["value"]) }
+                return ["id": item["uuid"] as Any, "title": item["title"] as Any, "notes": item["note"] as Any,
+                        "scope": ["urls": urls],
+                        "credentials": [login(value("username") ?? value("email"), value("password"))] + code(value("totp"))]
+            }
+        }
+        let accounts = root["accounts"] as? [[String: Any]] ?? []
+        guard accounts.contains(where: { $0["vaults"] != nil }) else { return nil }
+        let entries = accounts.flatMap { ($0["vaults"] as? [[String: Any]] ?? []).flatMap { $0["items"] as? [[String: Any]] ?? [] } }
+        return entries.filter { $0["state"] as? String != "archived" }.map { item in
+            let overview = item["overview"] as? [String: Any] ?? [:]
+            let details = item["details"] as? [String: Any] ?? [:]
+            let fields = details["loginFields"] as? [[String: Any]] ?? []
+            func designated(_ name: String) -> Any? { fields.first { $0["designation"] as? String == name }?["value"] }
+            let sections = (details["sections"] as? [[String: Any]] ?? []).flatMap { $0["fields"] as? [[String: Any]] ?? [] }
+            let totp = sections.lazy.compactMap { ($0["value"] as? [String: Any])?["totp"] as? String }.first
+            let urls = [overview["url"]].compactMap { $0 } + (overview["urls"] as? [[String: Any]] ?? []).compactMap { $0["url"] }
+            return ["id": item["uuid"] as Any, "title": overview["title"] as Any, "notes": details["notesPlain"] as Any,
+                    "scope": ["urls": urls],
+                    "credentials": [login(designated("username"), designated("password") ?? details["password"])] + code(totp)]
+        }
     }
 
     private static func kind(_ credential: [String: Any]) -> String {
@@ -378,15 +456,12 @@ nonisolated enum ApplePasswordsImport {
         }
         progress?(1)
         for card in parsed.cards {
-            if !autofill.isUnreadable, autofill.card(numbered: card.number, in: profile) == nil,
-                autofill.save(
-                    SavedCard(
-                        holder: card.holder, expiryMonth: card.month, expiryYear: card.year,
-                        brand: CardBrand(number: card.number), last4: String(card.number.suffix(4)),
-                        profileID: PasswordStore.stored(profile)),
-                    number: card.number)
-            {
-                report.cards += 1
+            let saved = SavedCard(
+                holder: card.holder, expiryMonth: card.month, expiryYear: card.year,
+                brand: CardBrand(number: card.number), last4: String(card.number.suffix(4)),
+                profileID: PasswordStore.stored(profile))
+            if !autofill.isUnreadable, autofill.card(numbered: card.number, in: profile) == nil, autofill.save(saved, number: card.number) {
+                report.cards.append(saved)
             } else {
                 report.counts.skipped += 1
             }

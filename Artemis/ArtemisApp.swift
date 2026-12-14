@@ -54,10 +54,15 @@ struct ArtemisApp: App {
         return windows.browserOrSeed ?? seedManager
     }
 
-    /// `manager`, once a window is on its way to show it: with every browser
-    /// window closed the next one takes it
+    /// `manager`, its browser window brought forward: with every browser window
+    /// closed the next one takes it
     private func shown(_ manager: TabManager) -> TabManager {
-        if manager.kind == .main, windows.window(of: manager) == nil { openWindow(id: Self.browserWindowID) }
+        guard manager.kind == .main else { return manager }
+        if let window = windows.window(of: manager) {
+            window.makeKeyAndOrderFront(nil)
+        } else {
+            openWindow(id: Self.browserWindowID)
+        }
         return manager
     }
 
@@ -73,7 +78,7 @@ struct ArtemisApp: App {
         #endif
         // before anything saves a session, which would read as an existing install
         _ = Onboarding.isDue
-        Intelligence.adoptSwitches()
+        UserDefaults.standard.register(defaults: [IntelligenceKeys.sortTabs: true])
         SpaceHeaderStyle.adoptSwitch()
         FaviconStore.adoptGoogleSwitch()
         WindowChrome.clampStoredEdgeInset()
@@ -160,25 +165,32 @@ struct ArtemisApp: App {
                     shown(browser).reopenLastClosedTab()
                 }
                 .keyboardShortcut(shortcuts[.reopenClosed])
-                .disabled(browser.closedTabs.isEmpty && browser.closedFolders.isEmpty)
+                // incognito keeps no closed tabs, and never reopens the browser's
+                .disabled(windows.current?.kind == .incognito || !browser.canReopenClosed)
 
-                Button((strip?.selectedTab?.isPinned ?? false) ? "Unpin Tab" : "Pin Tab") {
-                    if let strip, let tab = strip.selectedTab { strip.togglePin(tab) }
+                Button((strip?.unlockedContentTab?.isPinned ?? false) ? "Unpin Tab" : "Pin Tab") {
+                    if let strip, let tab = strip.unlockedContentTab { strip.togglePin(tab) }
                 }
                 .keyboardShortcut(shortcuts[.pin])
-                .disabled(strip?.selectedTab == nil)
+                .disabled(strip?.unlockedContentTab == nil)
 
                 Button("Duplicate Tab") {
-                    if let strip, let tab = strip.selectedTab { strip.duplicateTab(tab) }
+                    if let strip, let tab = strip.unlockedContentTab { strip.duplicateTab(tab) }
                 }
                 .keyboardShortcut(shortcuts[.duplicate])
-                .disabled(strip?.selectedTab?.url == nil)
+                .disabled(strip?.unlockedContentTab?.url == nil)
 
                 Button("Clear Today's Tabs") {
                     strip?.clearTodayTabs()
                 }
                 .keyboardShortcut(shortcuts[.clearToday])
                 .disabled((strip?.currentSpace.todayTabs.count ?? 0) < 2)
+
+                Button("Tidy Tabs") {
+                    strip?.tidyTabs()
+                }
+                .keyboardShortcut(shortcuts[.sortTabs])
+                .disabled(strip?.kind != .main || (strip?.currentSpace.todayTabs.count ?? 0) < 2)
 
                 Button("Open Anything…") {
                     GlobalHotkey.shared.fire()
@@ -237,7 +249,7 @@ struct ArtemisApp: App {
                 .keyboardShortcut(shortcuts[.askPage])
                 .disabled(
                     addons.installed.contains(.intelligence)
-                        && (tabManager.unlockedContentTab?.url == nil || !Intelligence.canRun(Intelligence.askPageKey)))
+                        && (tabManager.unlockedContentTab?.url == nil || !Addons.canRun(IntelligenceKeys.askPage)))
 
                 Button(tabManager.isAgentPanelVisible ? "Hide Agent" : "Ask Agent…") {
                     guard addons.installed.contains(.agent) else { return tabManager.card = .addon(.agent) }
@@ -248,15 +260,14 @@ struct ArtemisApp: App {
 
                 Divider()
 
-                Button("Export Backup…") { BackupIO.export(from: browser) }
+                Button("Export Backup…") { Task { await BackupIO.export(from: browser) } }
                     .keyboardShortcut(shortcuts[.exportBackup])
                 Button("Restore from Backup…") { BackupIO.chooseAndRestore(into: browser) }
                     .keyboardShortcut(shortcuts[.restoreBackup])
-                Button("Import Bookmarks…") { importBookmarks() }
-                    .keyboardShortcut(shortcuts[.importBookmarks])
-                Button("Import from Arc…") { ArcMigration.run(into: browser) }
-                    .keyboardShortcut(shortcuts[.importArc])
-                    .disabled(browser.importer != nil)
+                if Addons.ID.offered.contains(.easels), addons.arcEaselImport {
+                    Button("Import Arc Easels…") { tabManager.chooseArcEasels() }
+                        .disabled(tabManager.kind != .main)
+                }
                 Button("Import from Browser…") { ImportModel.open(in: browser) }
                     .keyboardShortcut(shortcuts[.importBrowser])
                     .disabled(browser.importer != nil)
@@ -322,22 +333,22 @@ struct ArtemisApp: App {
 
             CommandGroup(before: .toolbar) {
                 Button("Zoom In") {
-                    tabManager.selectedTab?.zoomIn()
+                    tabManager.unlockedContentTab?.zoomIn()
                 }
                 .keyboardShortcut(shortcuts[.zoomIn])
-                .disabled(tabManager.selectedTab?.url == nil)
+                .disabled(tabManager.unlockedContentTab?.url == nil)
 
                 Button("Zoom Out") {
-                    tabManager.selectedTab?.zoomOut()
+                    tabManager.unlockedContentTab?.zoomOut()
                 }
                 .keyboardShortcut(shortcuts[.zoomOut])
-                .disabled(tabManager.selectedTab?.url == nil)
+                .disabled(tabManager.unlockedContentTab?.url == nil)
 
                 Button("Actual Size") {
-                    tabManager.selectedTab?.resetZoom()
+                    tabManager.unlockedContentTab?.resetZoom()
                 }
                 .keyboardShortcut(shortcuts[.zoomReset])
-                .disabled(tabManager.selectedTab?.url == nil)
+                .disabled(tabManager.unlockedContentTab?.url == nil)
 
                 Divider()
 
@@ -364,13 +375,20 @@ struct ArtemisApp: App {
                 .keyboardShortcut(shortcuts[.translatePage])
                 .disabled(tabManager.unlockedContentTab?.url == nil)
 
+                Button("Watch for Changes…") { strip?.watchForChanges() }
+                    .disabled(strip?.watchableSpace(for: strip?.unlockedContentTab) == nil)
+                if Addons.ID.offered.contains(.easels) {
+                    Button("Capture to Easel…") { strip?.captureToEasel() }
+                        .disabled(strip?.canCaptureToEasel(strip?.unlockedContentTab) != true)
+                }
+
                 Divider()
 
-                Button((tabManager.selectedTab?.isMuted ?? false) ? "Unmute Tab" : "Mute Tab") {
-                    tabManager.selectedTab?.toggleMuted()
+                Button((tabManager.unlockedContentTab?.isMuted ?? false) ? "Unmute Tab" : "Mute Tab") {
+                    tabManager.unlockedContentTab?.toggleMuted()
                 }
                 .keyboardShortcut(shortcuts[.mute])
-                .disabled(tabManager.selectedTab?.url == nil)
+                .disabled(tabManager.unlockedContentTab?.url == nil)
 
                 Divider()
 
@@ -402,11 +420,11 @@ struct ArtemisApp: App {
 
                 Divider()
 
-                Button(strip?.displayedSplitGroup == nil ? "Split View" : "Unsplit") {
+                Button(strip?.unlockedSplitGroup == nil ? "Split View" : "Unsplit") {
                     strip?.toggleSplit()
                 }
                 .keyboardShortcut(shortcuts[.split])
-                .disabled(strip?.selectedTab == nil)
+                .disabled(strip?.unlockedContentTab == nil)
 
                 Button("Add Split Pane") {
                     guard let strip else { return }
@@ -417,28 +435,33 @@ struct ArtemisApp: App {
                 }
                 .keyboardShortcut(shortcuts[.addPane])
                 .disabled(
-                    strip?.selectedTab == nil
-                        || (strip?.displayedSplitGroup?.leafCount ?? 0) >= SplitGroup.maxPanes)
+                    strip?.unlockedContentTab == nil
+                        || (strip?.unlockedSplitGroup?.leafCount ?? 0) >= SplitGroup.maxPanes)
 
                 Button("Close Split Pane") {
-                    if let strip, let tab = strip.selectedTab, strip.displayedSplitGroup != nil {
+                    if let strip, let tab = strip.unlockedContentTab, strip.unlockedSplitGroup != nil {
                         strip.removeFromSplit(tab)
                     }
                 }
                 .keyboardShortcut(shortcuts[.closePane])
-                .disabled(strip?.displayedSplitGroup == nil)
+                .disabled(strip?.unlockedSplitGroup == nil)
+
+                Button(strip?.unlockedSplitGroup?.isLinked == true ? "Unlink Panes" : "Open Links in Other Pane") {
+                    if let strip, let group = strip.unlockedSplitGroup { strip.toggleSplitLinked(group) }
+                }
+                .disabled(strip?.unlockedSplitGroup == nil)
 
                 Button("Focus Next Pane") {
                     strip?.focusAdjacentPane(1)
                 }
                 .keyboardShortcut(shortcuts[.nextPane])
-                .disabled(strip?.displayedSplitGroup == nil)
+                .disabled(strip?.unlockedSplitGroup == nil)
 
                 Button("Focus Previous Pane") {
                     strip?.focusAdjacentPane(-1)
                 }
                 .keyboardShortcut(shortcuts[.previousPane])
-                .disabled(strip?.displayedSplitGroup == nil)
+                .disabled(strip?.unlockedSplitGroup == nil)
 
                 // ⌃⇧1…4: focus a pane by number, as Arc does
                 ForEach(0..<SplitGroup.maxPanes, id: \.self) { index in
@@ -447,7 +470,7 @@ struct ArtemisApp: App {
                     }
                     .keyboardShortcut(
                         KeyEquivalent(Character("\(index + 1)")), modifiers: [.control, .shift])
-                    .disabled(strip?.displayedSplitGroup == nil)
+                    .disabled(strip?.unlockedSplitGroup == nil)
                 }
 
                 Divider()
@@ -596,7 +619,9 @@ struct ArtemisApp: App {
                 .keyboardShortcut(shortcuts[.downloads])
 
                 Button("Library") {
-                    shown(browser).isLibraryOpen.toggle()
+                    // from another window, or with the sidebar out of sight, it opens, never closes unseen
+                    let hidden = windows.window(of: browser)?.isKeyWindow != true || !browser.isSidebarInSight
+                    shown(browser).isLibraryOpen = hidden || !browser.isLibraryOpen
                 }
                 .keyboardShortcut(shortcuts[.library])
 
@@ -685,41 +710,6 @@ struct ArtemisApp: App {
         }
     }
 
-    /// another browser's bookmarks, turned into spaces of pinned tabs
-    private func importBookmarks() {
-        let panel = NSOpenPanel()
-        panel.message =
-            "Choose a bookmarks file. Any browser can export one (Bookmarks ▸ Export), "
-            + "or pick Chrome's own “Bookmarks” file from its profile folder."
-        panel.allowsMultipleSelection = false
-        panel.canChooseDirectories = false
-        panel.showsHiddenFiles = true
-        panel.directoryURL = FileManager.default.urls(for: .downloadsDirectory, in: .userDomainMask)[0].resolvingSymlinksInPath()
-        guard panel.runModal() == .OK, let url = panel.urls.first else { return }
-
-        guard let data = try? Data(contentsOf: url), let parsed = BookmarkImport.parse(data) else {
-            let alert = NSAlert()
-            alert.messageText = "Artemis couldn't read that file."
-            alert.informativeText =
-                "It reads bookmark files exported from any browser, and Chrome's own "
-                + "“Bookmarks” file. Safari: File ▸ Export ▸ Bookmarks."
-            alert.runModal()
-            return
-        }
-
-        let alert = NSAlert()
-        alert.messageText = "Import \(parsed.linkCount) bookmarks?"
-        alert.informativeText =
-            "\(parsed.folders.count) folders will become spaces, with their links pinned. "
-            + (parsed.loose.isEmpty
-                ? "" : "\(parsed.loose.count) loose links go into a space called Imported. ")
-            + "Nothing you already have is touched, and no page loads but the one you land on."
-        alert.addButton(withTitle: "Import")
-        alert.addButton(withTitle: "Cancel")
-        guard alert.runModal() == .alertFirstButtonReturn else { return }
-        browser.importBookmarks(parsed)
-    }
-
     /// ⌘O: each picked file opens in a tab
     private func openLocalFile() {
         let panel = NSOpenPanel()
@@ -761,8 +751,11 @@ struct ArtemisApp: App {
     private func capture(_ area: CaptureArea?) {
         guard addons.installed.contains(.capture) else { return tabManager.card = .addon(.capture) }
         guard let tab = tabManager.unlockedContentTab else { return }
-        guard let area else { return PageCaptureFlow.pick(on: tab) }
-        Task { await PageCaptureFlow.take(area, of: tab) }
+        guard let area else {
+            Addons.capture?.pick(on: tab.webView)
+            return
+        }
+        Task { await Addons.capture?.take(area, of: tab.webView) }
     }
 
     /// ⌘E: step through the pinned extensions, running each one's action
@@ -790,10 +783,19 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         Self.shared = self
     }
 
+    /// a quit first lands the rule writes extension backgrounds hold while they start, waiting up to 5 s
+    func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
+        ExtensionManager.shared.landHeldWrites { NSApp.reply(toApplicationShouldTerminate: true) } ? .terminateLater : .terminateNow
+    }
+
     /// every debounced or queued store write, made synchronously: a quit from
     /// the front never leaves `.active`, so `scenePhase` alone misses it
     func applicationWillTerminate(_ notification: Notification) {
-        for manager in BrowserWindows.shared.mainManagers { manager.endAgent() }
+        BrowserWindows.shared.quitting = true
+        for manager in BrowserWindows.shared.mainManagers {
+            manager.endAgent()
+            manager.touchOnScreen()
+        }
         AgentBridge.shared.closeRepls()
         BrowserWindows.shared.browserOrSeed?.saveNow()
         TabNameStore.shared.saveNow()
@@ -803,7 +805,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         WebApps.shared.saveNow()
         AutofillStore.shared.saveNow()
         PasswordStore.saveNow()
-        CaptureEditor.flushAllNow()
+        Addons.capture?.flushAll()
+        Addons.easels?.flushAll()
         AppStorageLocation.retryUnsavedNow()
         // a page's notifications die with its document
         UNUserNotificationCenter.current().removeAllDeliveredNotifications()
@@ -850,12 +853,25 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         iconAppearance = NSApp.observe(\.effectiveAppearance) { _, _ in
             Task { @MainActor in AppIconChoice.apply() }
         }
+        BrowserWindows.shared.launchFinished = true
         #if ARTEMIS_LAB
             Bench.mark("didFinishLaunching end")
+            SelfTest.openAtLaunch(isDefault: notification.userInfo?[NSApplication.launchIsDefaultUserInfoKey] as? Bool ?? false)
         #endif
         DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) {
-            if !BrowserWindows.shared.hasMainWindow, !ScoutWindow.isShowing { self.openBrowserWindow() }
+            let windows = BrowserWindows.shared
+            if !windows.hasMainWindow, !windows.browserWindowAsked, !ScoutWindow.isShowing { self.openBrowserWindow() }
+            windows.restoredSpaces = [:]
         }
+    }
+
+    func application(_ app: NSApplication, willEncodeRestorableState coder: NSCoder) {
+        coder.encode(BrowserWindows.shared.spacesByWindow as NSDictionary, forKey: "windowSpaces")
+    }
+
+    func application(_ app: NSApplication, didDecodeRestorableState coder: NSCoder) {
+        let saved = coder.decodeObject(of: [NSDictionary.self, NSString.self], forKey: "windowSpaces") as? [String: String]
+        BrowserWindows.shared.restoreSpaces((saved ?? [:]).compactMapValues(UUID.init(uuidString:)))
     }
 
     /// clicking the Dock icon with no browser window open brings one back. Returning
@@ -866,7 +882,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         return false
     }
 
-    private func openBrowserWindow() { IncognitoWindow.chooseNewWindowItem(.command) }
+    private func openBrowserWindow() { IncognitoWindow.chooseNewWindowItem(.newWindow) }
 
     /// what opening `menu` does: SwiftUI writes its items' enabled state only then, so a shortcut
     /// refreshes first or finds an item as it was when its menu was last open

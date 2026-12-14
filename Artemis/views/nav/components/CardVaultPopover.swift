@@ -22,10 +22,10 @@ struct CardVaultButton: View {
                     .modifier(ChromeButtonFace(
                         isHovering: isHovering, boxSize: 22, inUrlBar: true, tint: tab.hasCardForm ? .accentColor : nil))
             }
-            .buttonStyle(.plain)
             .accessibilityLabel("Payment Card Vault")
             .onHover { isHovering = $0 }
             .tooltip("Payment Card Vault", keys: Shortcuts.shared.combo(.cardVault)?.caps ?? [])
+            .urlBarButton()
             .holdsSidebar(while: tabManager.isCardVaultOpen)
             // presents only once the button is in place; the command bar grows out of this pill, so it waits for that too
             .task(id: isOnScreen && !tabManager.isCommandBarVisible && tabManager.isCardVaultOpen) {

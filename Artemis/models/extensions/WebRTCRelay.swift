@@ -12,11 +12,14 @@ final class WebRTCRelay: NSObject, WKScriptMessageHandlerWithReply {
 
     /// unguessable per launch, so a page can't read "VPN on" off the handler's presence
     private let handlerName = "r" + UUID().uuidString.replacingOccurrences(of: "-", with: "")
-    private var active: Set<UUID> = []
+    /// profiles under a proxy; true when their incognito pages are under it too
+    private var active: [UUID: Bool] = [:]
     private var tunnels: [UUID: [String: Tunnel]] = [:]
     /// pages that asked for a profile's tunnels; with none left alive the tunnels close
     private var requesters: [UUID: NSHashTable<WKWebView>] = [:]
     private var sweeping = false
+    /// extension pages' controllers, per profile: a site framed in one runs its scripts there
+    private var extensionPages: [UUID: WKUserContentController] = [:]
     private static let tunnelsPerProfile = 32
     private static let idleLimit = Duration.seconds(180)
     private static let io = DispatchQueue(label: "WebRTCRelay")
@@ -34,30 +37,42 @@ final class WebRTCRelay: NSObject, WKScriptMessageHandlerWithReply {
     }
 
     /// the hook goes into every controller; it stays inert unless its handler is there at document start
-    func install(into controller: WKUserContentController) {
+    func install(into controller: WKUserContentController, extensionPagesOf profile: UUID? = nil) {
+        if let profile { extensionPages[profile] = controller }
         controller.addUserScript(
             WKUserScript(source: script, injectionTime: .atDocumentStart, forMainFrameOnly: false, in: .page))
-        if let owner = SharedWebContent.owner(of: controller), active.contains(owner.profile) {
+        // an extension's own pages load on the profile's persistent store, so they count as not private
+        let owner: (profile: UUID, isPrivate: Bool)? = profile.map { ($0, false) } ?? SharedWebContent.owner(of: controller)
+        if let owner, serves(owner.profile, isPrivate: owner.isPrivate) {
             controller.addScriptMessageHandler(self, contentWorld: .page, name: handlerName)
         }
     }
 
+    func forget(_ profile: UUID) {
+        extensionPages[profile] = nil
+    }
+
     /// a profile's pages and its incognito ones pick this up from their next load
-    func setActive(_ on: Bool, in profile: UUID) {
-        guard on != active.contains(profile) else { return }
-        if on {
-            active.insert(profile)
-        } else {
-            active.remove(profile)
-            close(profile)
+    func setActive(_ on: Bool, incognito: Bool, in profile: UUID) {
+        let next = on ? incognito : nil
+        guard next != active[profile] else { return }
+        active[profile] = next
+        if !on { close(profile) }
+        var controllers: [(WKUserContentController, isPrivate: Bool)] = SharedWebContent.all.compactMap { controller in
+            guard let owner = SharedWebContent.owner(of: controller), owner.profile == profile else { return nil }
+            return (controller, owner.isPrivate)
         }
-        for controller in SharedWebContent.all where SharedWebContent.owner(of: controller)?.profile == profile {
-            if on {
+        if let pages = extensionPages[profile] { controllers.append((pages, false)) }
+        for (controller, isPrivate) in controllers {
+            controller.removeScriptMessageHandler(forName: handlerName, contentWorld: .page)
+            if serves(profile, isPrivate: isPrivate) {
                 controller.addScriptMessageHandler(self, contentWorld: .page, name: handlerName)
-            } else {
-                controller.removeScriptMessageHandler(forName: handlerName, contentWorld: .page)
             }
         }
+    }
+
+    private func serves(_ profile: UUID, isPrivate: Bool) -> Bool {
+        active[profile].map { $0 || !isPrivate } ?? false
     }
 
     /// body: TURN targets as "host:port", "tls:" first for turns; reply: target → loopback port
@@ -66,8 +81,9 @@ final class WebRTCRelay: NSObject, WKScriptMessageHandlerWithReply {
         replyHandler: @escaping (Any?, String?) -> Void
     ) {
         guard let webView = message.webView, let targets = message.body as? [String] else { return replyHandler(nil, "off") }
-        let profile = ProfileStore.proxyProfile(of: webView.configuration.websiteDataStore)
-        guard active.contains(profile) else { return replyHandler(nil, "off") }
+        let store = webView.configuration.websiteDataStore
+        let profile = ProfileStore.proxyProfile(of: store)
+        guard serves(profile, isPrivate: !store.isPersistent) else { return replyHandler(nil, "off") }
         let pages = requesters[profile] ?? .weakObjects()
         pages.add(webView)
         requesters[profile] = pages
@@ -113,7 +129,7 @@ final class WebRTCRelay: NSObject, WKScriptMessageHandlerWithReply {
     /// never direct: without the profile's proxy, or a live page that asked, the connection is dropped.
     /// the first bytes must be a STUN header, so a tunnel carries TURN and nothing else
     private func accept(_ inbound: NWConnection, to target: String, in profile: UUID) {
-        guard active.contains(profile), let tunnel = tunnels[profile]?[target], let parsed = Self.parse(target),
+        guard active[profile] != nil, let tunnel = tunnels[profile]?[target], let parsed = Self.parse(target),
             requesters[profile]?.allObjects.isEmpty == false,
             let proxy = ExtensionProxyBridge.shared.activeProxy(in: profile)
         else { return inbound.cancel() }

@@ -230,13 +230,11 @@ enum Feeds {
     nonisolated private static let commonPaths = ["/feed", "/feed.xml", "/rss.xml", "/atom.xml", "/index.xml"]
 
     /// `page` itself when it is a feed, else the feeds it declares, else those at the common paths,
-    /// keeping only the ones that read as feeds. no cookies are sent
-    static func discover(from page: URL, in space: Space) async -> [(url: URL, title: String)] {
-        guard let profile = LiveSource.admittedProfile(of: space),
-            let response = try? await ProfileFetch.send(
-                page, accept: "text/html, " + accept, withCookies: false, in: profile),
-            (200..<300).contains(response.status)
-        else { return [] }
+    /// keeping only the ones that read as feeds. no cookies are sent; throws when `page` itself won't load
+    static func discover(from page: URL, in space: Space) async throws -> [(url: URL, title: String)] {
+        guard let profile = LiveSource.admittedProfile(of: space) else { return [] }
+        let response = try await ProfileFetch.send(page, accept: "text/html, " + accept, withCookies: false, in: profile)
+        guard (200..<300).contains(response.status) else { throw URLError(.badServerResponse) }
         if let feed = await parsed(response.body, base: response.url) { return [(response.url, feed.title)] }
         let declared = await links(inHTML: response.body, base: response.url)
         let candidates =

@@ -105,10 +105,12 @@ nonisolated struct TabRecord: Codable, Identifiable, Equatable {
     var keepsLoaded = false
     /// the name you gave the tab
     var name: String?
+    /// the page's title as last saved, shown until the tab loads
+    var title: String?
 
     init(
         id: UUID = UUID(), url: String, pinnedURL: String? = nil, landing: String? = nil, isPinned: Bool = false,
-        lastAccessed: Date = Date(), keepsLoaded: Bool = false, name: String? = nil
+        lastAccessed: Date = Date(), keepsLoaded: Bool = false, name: String? = nil, title: String? = nil
     ) {
         self.id = id
         self.url = url
@@ -118,6 +120,7 @@ nonisolated struct TabRecord: Codable, Identifiable, Equatable {
         self.lastAccessed = lastAccessed
         self.keepsLoaded = keepsLoaded
         self.name = name
+        self.title = title
     }
 
     init(from decoder: Decoder) throws {
@@ -130,10 +133,11 @@ nonisolated struct TabRecord: Codable, Identifiable, Equatable {
         lastAccessed = try c.decodeIfPresent(Date.self, forKey: .lastAccessed) ?? Date()
         keepsLoaded = try c.decodeIfPresent(Bool.self, forKey: .keepsLoaded) ?? false
         name = try? c.decodeIfPresent(String.self, forKey: .name)
+        title = try? c.decodeIfPresent(String.self, forKey: .title)
     }
 
     private enum CodingKeys: String, CodingKey {
-        case id, url, pinnedURL, landing, isPinned, lastAccessed, keepsLoaded, name
+        case id, url, pinnedURL, landing, isPinned, lastAccessed, keepsLoaded, name, title
     }
 }
 

@@ -15,15 +15,15 @@ exe="${PWD:A}/$app/Contents/MacOS/Artemis $id"
 out=/private/tmp/artemis-coverage-$id
 log=~/Library/Logs/Artemis/artemis-selftest-$id.log
 sha=$(git rev-parse HEAD)
-[[ -z $(git status --porcelain -- Artemis Vendor) ]] || { echo "commit first: the map records HEAD's lines"; exit 2; }
+[[ -z $(git status --porcelain -- Artemis ArtemisCapture ArtemisDevTools ArtemisIntelligence ArtemisWebApps Vendor) ]] || { echo "commit first: the map records HEAD's lines"; exit 2; }
 export DEVELOPER_DIR=/Applications/Xcode.app/Contents/Developer
 heavy-job "test-scope: coverage build $id" env PERF_ID=$id PERF_CONFIG=Debug PERF_COVERAGE=1 tools/perflab.sh >/dev/null || { echo "BUILD FAILED"; exit 1; }
 rm -rf $out && mkdir -p $out/suite
 
-# waits for the app to quit, or for the self-test's done line; the 2400 s leave out what $3's pause lines total.
+# waits for the app to quit, or for the self-test's done line; the 3600 s leave out what $3's pause lines total.
 # a paused suite leaves $4; moving it away holds the pause while the slots are lent
 wait_app='exe=$1 log=$2; seen=0 SECONDS=0
-	while (( SECONDS < 2400 )) || (( SECONDS - $(fin-away --paused ${3:-$log}) < 2400 )); do
+	while (( SECONDS < 3600 )) || (( SECONDS - $(fin-away --paused ${3:-$log}) < 3600 )); do
 		[[ -e $4 ]] && ! fin-away && mv $4 $4.lent 2>/dev/null && { heavy-job --lend fin-away --wait; mv $4.lent $4; }
 		[[ -n $log ]] && grep -q "^done" $log 2>/dev/null && { sleep 3; pkill -f "^$exe"; break; }
 		if pgrep -qf "^$exe"; then seen=1; elif (( seen || SECONDS > 60 )); then break; fi
@@ -44,7 +44,7 @@ bench='id=$1 fg=$2 out=$3 exe=$4 wait_app=$5; shift 5
 		PERF_ID=$id zsh $fg --run ARTEMIS_BENCH=1 ARTEMIS_BENCH_LOOP=$loop ARTEMIS_BENCH_LABEL=coverage-$id-$loop \
 			ARTEMIS_COVERAGE_DIR=$out/$loop LLVM_PROFILE_FILE=$out/exit-%p.profraw
 		zsh -c $wait_app _ $exe "" /private/tmp/artemis-perf/artemis-bench-coverage-$id-$loop.log
-		mv $out/$loop/loop-$loop.profraw $out/suite/
+		mv $out/$loop/loop-$loop*.profraw $out/suite/
 	done'
 # the suite, then the loops, each a ticket that takes the screen (and the self-test lock) only if free
 # and Fin is away: a 75 hands the slots back and retries
@@ -55,7 +55,7 @@ until fin-away --wait; heavy-job --both "lab $id: bench loop coverage" lockf -t 
 rm -f $fg
 grep -E '^FAIL|passed, ' $log
 dylib=("$app"/Contents/MacOS/*.debug.dylib(N))
-python3 tools/test-impact.py build-map $out/suite "${dylib[1]:-$exe}" $sha
+python3 tools/test-impact.py build-map $out/suite $sha "${dylib[1]:-$exe}" .build/Build/Products/Debug/Artemis{Capture,DevTools,Intelligence,WebApps}.bundle/Contents/MacOS/*
 [[ -n ${KEEP-} ]] && { cp $log $out/; log=; out=; }
 bid=dev.findles.Artemis.$id
 defaults delete $bid 2>/dev/null

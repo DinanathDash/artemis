@@ -43,7 +43,7 @@ nonisolated struct HistoryEntry: Codable, Identifiable {
     }
 
     /// true while every space the page was visited in is one of `locked`
-    func isHidden(by locked: Set<UUID>) -> Bool { !spaces.isEmpty && spaces.isSubset(of: locked) }
+    func isHidden(by locked: Set<UUID>) -> Bool { !locked.isEmpty && !spaces.isEmpty && spaces.isSubset(of: locked) }
 
     mutating func update(title: String) {
         self.title = title
@@ -166,6 +166,21 @@ final class HistoryStore {
         return entries.count { fresh.contains($0.url) }
     }
 
+    /// undoes a `merge` for pages not visited since: `fresh` go, `was` get their counts back
+    func takeBack(_ fresh: Set<URL>, restoring was: [HistoryEntry]) {
+        guard !fresh.isEmpty || !was.isEmpty else { return }
+        let old = Dictionary(was.map { ($0.url, $0) }, uniquingKeysWith: { first, _ in first })
+        entries.removeAll { fresh.contains($0.url) }
+        for i in entries.indices {
+            guard let then = old[entries[i].url] else { continue }
+            entries[i].visitCount = then.visitCount
+            entries[i].typedCount = then.typedCount
+            entries[i].lastVisited = then.lastVisited
+        }
+        entries.sort { $0.lastVisited > $1.lastVisited }
+        scheduleSave()
+    }
+
     /// best matches for a query across `stores` — ranked by relevance then recency/frequency
     static func search(
         _ query: String, in stores: [HistoryStore], limit: Int = 6, hiding locked: Set<UUID> = []
@@ -175,11 +190,11 @@ final class HistoryStore {
         // a page whose mask lacks one of the query's letters can't match
         let mask = CommandMatcher.mask(q.utf8)
         let needle = Array(q.utf8)
-        let trails = stores.map { $0.entries(hiding: locked) }
+        let trails = stores.map(\.entries)
         var scored: [(trail: Int, index: Int, score: Int)] = []
         for (trail, entries) in trails.enumerated() {
             for (index, entry) in entries.enumerated()
-            where (mask & ~entry.searchMask) == 0
+            where (mask & ~entry.searchMask) == 0 && !entry.isHidden(by: locked)
                 && CommandMatcher.contains(needle, entry.searchKey) {
                 scored.append((trail, index, score(entry, query: q)))
             }
@@ -191,9 +206,20 @@ final class HistoryStore {
         return scored.prefix(limit).map { trails[$0.trail][$0.index] }
     }
 
-    /// note that this page was reached by typing it, not by following a link
+    /// give a recorded page the title it settled on, counting no visit
+    func retitle(_ url: URL, _ title: String) {
+        guard let index = entries.firstIndex(where: { $0.url == url }), entries[index].title != title else { return }
+        entries[index].update(title: title)
+        scheduleSave()
+    }
+
+    /// note that this page was reached by typing it, not by following a link.
+    /// a bare host typed as `host` is committed by WebKit as `host/`
     func markTyped(_ url: URL) {
-        guard let index = entries.firstIndex(where: { $0.url == url }) else { return }
+        let committed =
+            url.path().isEmpty && url.query == nil && url.fragment == nil
+            ? URL(string: url.absoluteString + "/") ?? url : url
+        guard let index = entries.firstIndex(where: { $0.url == url || $0.url == committed }) else { return }
         entries[index].typedCount += 1
         scheduleSave()
     }
@@ -204,10 +230,10 @@ final class HistoryStore {
         _ needle: [UInt8], mask: UInt64, limit: Int, now: Date = Date(), hiding locked: Set<UUID> = []
     ) -> [HistoryMatch] {
         guard !needle.isEmpty else { return [] }
-        let entries = entries(hiding: locked)
+        let entries = self.entries
         // rank indices and scores alone; only the `limit` survivors become matches
         var ranked: [(index: Int, score: Int, preferTitle: Bool)] = []
-        for (index, entry) in entries.enumerated() where (mask & ~entry.searchMask) == 0 {
+        for (index, entry) in entries.enumerated() where (mask & ~entry.searchMask) == 0 && !entry.isHidden(by: locked) {
             let title = CommandMatcher.match(needle, entry.searchTitle)?.score
             let address = CommandMatcher.match(needle, entry.searchKey)?.score
             guard let best = [title, address].compactMap({ $0 }).max() else { continue }
@@ -234,8 +260,8 @@ final class HistoryStore {
     ) -> [(entry: HistoryEntry, frecency: Double)] {
         guard !prefix.isEmpty else { return [] }
         return
-            entries(hiding: locked)
-            .filter { $0.autofillHost.hasPrefix(prefix) }
+            entries
+            .filter { $0.autofillHost.hasPrefix(prefix) && !$0.isHidden(by: locked) }
             .map { ($0, $0.frecency(now: now)) }
             .sorted { $0.frecency > $1.frecency }
     }

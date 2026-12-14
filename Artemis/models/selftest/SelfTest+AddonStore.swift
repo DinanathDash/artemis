@@ -75,7 +75,7 @@ extension SelfTest {
             (Addons.catalogueURL, Addons.catalogueKey, Addons.base, Addons.screenshotPins) = (saved.0, saved.1, saved.2, saved.3)
             Addons.resetSerial(saved.4)
             defaults.set(saved.5, forKey: Addons.seenKey)
-            if !hadStored { for file in [stored, stored.appendingPathExtension("sig")] { try? FileManager.default.removeItem(at: file) } }
+            if !hadStored { for file in [stored, stored.appendingPathExtension(Addons.signatureExtension)] { try? FileManager.default.removeItem(at: file) } }
         }
         let bitmap = NSBitmapImageRep(
             bitmapDataPlanes: nil, pixelsWide: 32, pixelsHigh: 20, bitsPerSample: 8, samplesPerPixel: 3, hasAlpha: false, isPlanar: false,
@@ -86,10 +86,10 @@ extension SelfTest {
         let sha = SHA256.hash(data: picture).map { String(format: "%02x", $0) }.joined()
         let entry = AddonDownload.Entry(sha256: sha, size: picture.count)
         let key = Curve25519.Signing.PrivateKey()
-        let catalogue = Data(#"{"serial":\#(max(Addons.serial, defaults.integer(forKey: Addons.seenKey)) + 1),"addons":{},"screenshots":{"devtools":{"sha256":"\#(sha)","size":\#(picture.count)}}}"#.utf8)
+        let catalogue = Data(#"{"serial":\#(max(Addons.serial, defaults.integer(forKey: Addons.seenKey)) + 1),"expires":\#(Int(Date().timeIntervalSince1970) + 86400),"addons":{},"screenshots":{"devtools":{"sha256":"\#(sha)","size":\#(picture.count)}}}"#.utf8)
         let signature = Data(try! key.signature(for: catalogue).base64EncodedString().utf8)
         let path = "/devtools/screenshot-\(sha.prefix(8)).jpg"
-        guard let wrong = serveFiles(["/c.json": catalogue, "/c.json.sig": signature, path: forged]), let right = serveFiles([path: picture])
+        guard let wrong = serveFiles(["/c.json": catalogue, "/c.json.\(Addons.signatureExtension)": signature, path: forged]), let right = serveFiles([path: picture])
         else { return record("add-on store: the loopback servers start", false) }
         defer { for server in [wrong, right] { close(server.socket) } }
         Addons.catalogueKey = key.publicKey.rawRepresentation.base64EncodedString()

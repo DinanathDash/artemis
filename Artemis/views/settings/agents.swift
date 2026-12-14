@@ -4,7 +4,7 @@
 import AppKit
 import SwiftUI
 
-/// the Intelligence pane's cards for coding agents: which may drive Artemis over MCP, and where
+/// the Agent page's cards for coding agents: which may drive Artemis over MCP, and where
 struct AgentSections: View {
     private var bridge = AgentBridge.shared
     @State private var copied: String?
@@ -124,6 +124,9 @@ struct AgentSections: View {
                     }
                     ForEach(bridge.approved, id: \.self) { identity in
                         SettingsPlainRow(title: identity) {
+                            if let until = bridge.approvedUntil[identity] {
+                                Text("Until \(until.formatted(date: .abbreviated, time: .omitted))").foregroundStyle(.secondary)
+                            }
                             Button("Forget") { bridge.forget(identity) }
                                 .controlSize(.small)
                         }

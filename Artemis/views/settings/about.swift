@@ -155,7 +155,7 @@ struct AboutSettings: View {
                     title: "Export",
                     info: "Spaces, tabs, favourites\(BoostInjection.offered ? ", Boosts" : "") and settings in one file."
                 ) {
-                    Button("Export Backup…") { BackupIO.export(from: tabManager) }
+                    Button("Export Backup…") { Task { await BackupIO.export(from: tabManager) } }
                 }
                 .settingsAnchor(.exportBackup)
                 SettingsPlainRow(title: "Restore", info: "Replaces your spaces and tabs with a backup's.") {

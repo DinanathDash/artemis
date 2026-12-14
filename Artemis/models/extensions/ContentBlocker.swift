@@ -256,6 +256,11 @@ final class ContentBlocker {
             forKey: Self.siteChoicesKey)
     }
 
+    /// for a short-lived web view outside `SharedWebContent`; its navigations still go through `gate`
+    func addRules(to controller: WKUserContentController) {
+        for list in installed { controller.add(list) }
+    }
+
     /// switches off, for this main-frame navigation, the installed lists of every kind its site turned off.
     /// every request and hide the page makes follows the navigation's choice
     func gate(_ preferences: WKWebpagePreferences, for url: URL?, ephemeral: Bool) {

@@ -10,12 +10,12 @@ import SQLite3
 /// `StorableProfileContainers.json`. Nil when `tabs.db` exists and `key` is nil or doesn't open it.
 nonisolated enum DiaTabs {
     /// `namespace` is "<bundleID>/<profile folder>"; space ids hang off it
-    static func read(profile: URL, key: Data?, namespace: String) -> (spaces: [ImportedSpace], favourites: [ImportedTab])? {
+    static func read(profile: URL, key: Data?, namespace: String, unread: inout [String]) -> (spaces: [ImportedSpace], favourites: [ImportedTab])? {
         let folder = profile.lastPathComponent
         let database = profile.appending(path: "tabs.db")
         guard FileManager.default.fileExists(atPath: database.path) else {
             let dia = profile.deletingLastPathComponent().deletingLastPathComponent()
-            return legacy(dia.appending(path: "StorableProfileContainers.json"), folder: folder, namespace: namespace)
+            return legacy(dia.appending(path: "StorableProfileContainers.json"), folder: folder, namespace: namespace, unread: &unread)
         }
         guard let key else { return nil }
 
@@ -250,9 +250,10 @@ nonisolated enum DiaTabs {
 
     /// Dia 1.54 and earlier: one file for every profile, holding `window` and `favorites`
     /// containers whose `tabs[].contents[].variant` is `webContent{_0:{title,url}}` or `newTabPage`.
-    private static func legacy(_ file: URL, folder: String, namespace: String) -> (spaces: [ImportedSpace], favourites: [ImportedTab]) {
-        guard let data = try? Data(contentsOf: file),
-            let json = try? JSONSerialization.jsonObject(with: data, options: [.fragmentsAllowed]),
+    private static func legacy(_ file: URL, folder: String, namespace: String, unread: inout [String])
+        -> (spaces: [ImportedSpace], favourites: [ImportedTab])
+    {
+        guard let json = Importers.read(file, as: "tabs", unread: &unread, { try? JSONSerialization.jsonObject(with: $0, options: [.fragmentsAllowed]) }),
             let scope = scope(json, folder: folder)
         else { return ([], []) }
 

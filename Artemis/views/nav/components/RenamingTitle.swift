@@ -19,7 +19,7 @@ struct RenamingTitle: View {
 
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
-    @State private var shown = ""
+    @State private var shown: String
     /// the name currently crumbling, and how far along it is
     @State private var dust: String?
     @State private var progress: CGFloat = 0
@@ -30,6 +30,12 @@ struct RenamingTitle: View {
     /// dust to settle — the "Click to rename" hint — times off this
     static let duration = 0.85
 
+    /// the first frame draws the title, so the fade measures it as it lands
+    init(title: String, renameToken: String, identity: String, fontSize: CGFloat, ink: Color) {
+        (self.title, self.renameToken, self.identity, self.fontSize, self.ink) = (title, renameToken, identity, fontSize, ink)
+        _shown = State(initialValue: title)
+    }
+
     /// where the wave has got to, 0…1 across the name: it crumbles the old name
     /// and uncovers the new one, so the two halves can't drift apart
     private var wave: CGFloat {
@@ -37,55 +43,53 @@ struct RenamingTitle: View {
     }
 
     var body: some View {
-        Group {
-            if dust == nil {
-                // at rest: plain text, with no mask left to dim the name's end
-                text(shown)
-            } else {
-                text(shown).mask(alignment: .leading) { revealMask }
+        // one branch, so the title's fade keeps its measure through a rename
+        text(shown)
+            .mask(alignment: .leading) {
+                // at rest: no reveal left to dim the name's end
+                if dust == nil { Rectangle().padding(.vertical, -20) } else { revealMask }
             }
-        }
-        .overlay(alignment: .leading) {
-            if let dust {
-                DustCloud(text: dust, progress: progress, fontSize: fontSize, ink: ink)
-                    // room to fly: an overlay takes no layout space, so the
-                    // canvas can be bigger than the text it came from
-                    .frame(width: 260, height: fontSize * 3, alignment: .leading)
-                    .allowsHitTesting(false)
+            .overlay(alignment: .leading) {
+                if let dust {
+                    DustCloud(text: dust, progress: progress, fontSize: fontSize, ink: ink)
+                        // room to fly: an overlay takes no layout space, so the
+                        // canvas can be bigger than the text it came from
+                        .frame(width: 260, height: fontSize * 3, alignment: .leading)
+                        .allowsHitTesting(false)
+                }
             }
-        }
-        .onAppear {
-            shown = title
-            lastToken = renameToken
-            lastIdentity = identity
-        }
-        .onChange(of: identity) { _, new in
-            // a different page: whatever it's called now isn't a rename
-            lastIdentity = new
-            lastToken = renameToken
-            dust = nil
-            shown = title
-        }
-        .onChange(of: title) { _, new in
-            // a rename changes title and token in one pass, and these
-            // handlers run in declaration order: once the token has moved,
-            // leave the old name for the handler below to animate
-            guard renameToken == lastToken else { return }
-            if dust == nil { shown = new }
-        }
-        .onChange(of: renameToken) { _, new in
-            let previous = shown
-            lastToken = new
-            guard identity == lastIdentity, !previous.isEmpty, previous != title else {
+            .onAppear {
                 shown = title
-                return
+                lastToken = renameToken
+                lastIdentity = identity
             }
-            guard !reduceMotion else {
-                withAnimation(Motion.fade) { shown = title }
-                return
+            .onChange(of: identity) { _, new in
+                // a different page: whatever it's called now isn't a rename
+                lastIdentity = new
+                lastToken = renameToken
+                dust = nil
+                shown = title
             }
-            blowAway(previous)
-        }
+            .onChange(of: title) { _, new in
+                // a rename changes title and token in one pass, and these
+                // handlers run in declaration order: once the token has moved,
+                // leave the old name for the handler below to animate
+                guard renameToken == lastToken else { return }
+                if dust == nil { shown = new }
+            }
+            .onChange(of: renameToken) { _, new in
+                let previous = shown
+                lastToken = new
+                guard identity == lastIdentity, !previous.isEmpty, previous != title else {
+                    shown = title
+                    return
+                }
+                guard !reduceMotion else {
+                    withAnimation(Motion.fade) { shown = title }
+                    return
+                }
+                blowAway(previous)
+            }
     }
 
     /// the new name, uncovered from the left as the wave passes over it
@@ -117,8 +121,8 @@ struct RenamingTitle: View {
         Text(value.replacingOccurrences(of: " ", with: "\u{00A0}"))
             .font(.system(size: fontSize))
             .lineLimit(1)
-            .truncationMode(.tail)
             .foregroundStyle(ink)
+            .fadesWhenTooLong(value)
     }
 }
 

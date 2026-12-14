@@ -12,7 +12,7 @@ struct ExtensionsSettings: View {
     @State private var addError: String?
     @State private var isAdding = false
     @State private var storeURL = ""
-    @State private var pendingRemoval: InstalledExtension?
+    @State private var pendingRemoval: (name: String, remove: () -> Void)?
 
     var body: some View {
         @Bindable var extensions = extensions
@@ -26,17 +26,19 @@ struct ExtensionsSettings: View {
                 }
             }
 
-            if BoostInjection.isAvailable { BoostsSection() }
-
             SettingsCard(title: "Installed") {
-                if extensions.installed.isEmpty {
+                if extensions.installed.isEmpty, extensions.notLoaded.isEmpty {
                     Text("No extensions installed yet.")
                         .font(.body)
                         .foregroundStyle(.secondary)
                         .frame(maxWidth: .infinity, alignment: .leading)
                         .settingsAnchor(.installedExtensions)
-                } else {
-                    ExtensionRows(installed: extensions.installed) { pendingRemoval = $0 }
+                } else if !extensions.installed.isEmpty {
+                    ExtensionRows(installed: extensions.installed) { ext in pendingRemoval = (ext.name, { extensions.remove(ext) }) }
+                }
+                ForEach(extensions.notLoaded) { lost in
+                    NotLoadedRow(lost: lost) { pendingRemoval = (lost.name, { extensions.remove(lost) }) }
+                        .settingsAnchor(extensions.installed.isEmpty && lost.id == extensions.notLoaded.first?.id ? .installedExtensions : nil)
                 }
             }
 
@@ -102,7 +104,7 @@ struct ExtensionsSettings: View {
         ) {
             Button("Cancel", role: .cancel) { pendingRemoval = nil }
             Button("Remove", role: .destructive) {
-                if let ext = pendingRemoval { extensions.remove(ext) }
+                pendingRemoval?.remove()
                 pendingRemoval = nil
             }
         } message: {
@@ -188,7 +190,7 @@ enum BoostFile {
 }
 
 /// off until the owner reads it here and approves it
-private struct BoostsSection: View {
+struct BoostsSection: View {
     @State private var removing: UUID?
     @State private var store = BoostStore.shared
     @AppStorage(BoostInjection.enabledKey) private var isEnabled = true
@@ -291,7 +293,6 @@ private struct BoostsSection: View {
         .sheet(item: $editing) { boost in
             BoostEditor(boost: boost) { edited in
                 store.save(edited)
-                if let saved = store.boosts.first(where: { $0.id == edited.id }) { BoostInjection.trust(saved) }
                 editing = nil
             } onCancel: {
                 editing = nil
@@ -623,10 +624,67 @@ struct ExtensionRow: View {
                 .frame(width: 32, height: 32)
                 .clipShape(RoundedRectangle(cornerRadius: Radius.field, style: .continuous))
         } else {
-            RoundedRectangle(cornerRadius: Radius.field, style: .continuous)
-                .fill(.quaternary)
-                .frame(width: 32, height: 32)
-                .overlay(Image(systemName: "puzzlepiece.extension.fill").foregroundStyle(.secondary))
+            Self.placeholder
+        }
+    }
+
+    static var placeholder: some View {
+        RoundedRectangle(cornerRadius: Radius.field, style: .continuous)
+            .fill(.quaternary)
+            .frame(width: 32, height: 32)
+            .overlay(Image(systemName: "puzzlepiece.extension.fill").foregroundStyle(.secondary))
+    }
+}
+
+/// a saved extension that didn't load: what it was, why, and Reinstall where its store can send it again
+struct NotLoadedRow: View {
+    @Environment(ExtensionManager.self) private var extensions
+    let lost: NotLoadedExtension
+    let onRemove: () -> Void
+    @State private var failure: String?
+    private var isReinstalling: Bool { extensions.reinstalling.contains(lost.id) }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            HStack(spacing: 10) {
+                ExtensionRow.placeholder
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(lost.name).font(.body.weight(.semibold)).lineLimit(1)
+                    HStack(spacing: 4) {
+                        Text("Not loaded · \(lost.record.source.label)")
+                        InfoButton(lost.cause + " Nothing of it runs.")
+                    }
+                    .font(.subheadline)
+                    .foregroundStyle(.secondary)
+                }
+            }
+
+            if let failure {
+                Text(failure).font(.caption).foregroundStyle(.error)
+            }
+
+            HStack(spacing: 12) {
+                Spacer()
+                if lost.storeID != nil {
+                    Button("Reinstall") {
+                        Task {
+                            do {
+                                failure = nil
+                                _ = try await extensions.reinstall(lost, confirm: ExtensionConsent.confirm(for:))
+                            } catch {
+                                failure = error.localizedDescription
+                            }
+                        }
+                    }
+                    .controlSize(.small)
+                    .disabled(isReinstalling)
+                    .tooltip("Download \(lost.name) again from its store")
+                }
+                Button("Remove", role: .destructive, action: onRemove)
+                    .controlSize(.small)
+                    .disabled(isReinstalling)
+                    .accessibilityLabel("Remove \(lost.name)")
+            }
         }
     }
 }

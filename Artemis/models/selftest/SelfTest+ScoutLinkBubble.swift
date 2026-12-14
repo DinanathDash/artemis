@@ -77,6 +77,31 @@ extension SelfTest {
         let scout = BrowserWindows.shared.manager(for: window)
         var shown: String?
         if let scout, let tab = scout.selectedTab { shown = await bubble(scout, tab) }
+        if let scout, let held = scout.selectedTab {
+            await held.settle()
+            await load(held, html: "<p id=w>artemis</p>", at: "https://scout.selftest.example/")
+            _ = try? await held.webView.evaluateJavaScript("getSelection().selectAllChildren(document.getElementById('w')); 0")
+            let front = BrowserWindows.shared.browserScope
+            let before: Set<BrowserTab.ID> = Set(front?.allTabs.map(\.id) ?? [])
+            // a test engine, so the opened tab loads nothing off the machine
+            let profiles = [scout.currentProfile, front?.currentProfile].compactMap { $0 }
+            let (engines, custom) = (profiles.map(\.searchEngine), Bangs.custom)
+            Bangs.setCustom(custom + [Bang(trigger: "scouttest", name: "Test", template: "https://search.selftest.example/?q={q}")])
+            for profile in profiles { profile.searchEngine = .bang("scouttest") }
+            let want = URLInput.searchURL(for: "artemis")
+            _ = held.webView.perform(Selector(("searchSelection")))
+            await settle {
+                scout.selectedTab !== held || front?.allTabs.contains { !before.contains($0.id) && $0.lastAttemptedURL == want } == true
+            }
+            let opened = front?.allTabs.first { !before.contains($0.id) }
+            record(
+                "scout: Search with… opens in the browser and leaves the Scout's page",
+                scout.selectedTab === held && opened?.lastAttemptedURL == want,
+                "scout shows \(scout.selectedTab?.lastAttemptedURL?.absoluteString ?? "nil"), browser opened \(opened?.lastAttemptedURL?.absoluteString ?? "nil")")
+            if let opened { front?.close(opened) }
+            for (profile, engine) in zip(profiles, engines) { profile.searchEngine = engine }
+            Bangs.setCustom(custom)
+        }
         window.close()
         BrowserWindows.shared.window(of: manager).map(becomeKey)
         record(

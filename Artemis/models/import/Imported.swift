@@ -22,6 +22,17 @@ nonisolated indirect enum ImportedItem: Sendable, Equatable {
     case tab(ImportedTab)
     case folder(name: String, expanded: Bool, [ImportedItem])
     case split([ImportedTab], SplitOrientation)
+
+    /// a bookmarks file's node; `named` keeps each link's filed name over the page's own title
+    init(_ node: BookmarkImport.Node, named: Bool) {
+        switch node {
+        case .link(let link):
+            let filed = link.title.isEmpty ? nil : link.title
+            self = .tab(ImportedTab(url: link.url.absoluteString, title: named ? nil : filed, name: named ? filed : nil))
+        case .folder(let name, let children):
+            self = .folder(name: name, expanded: false, children.map { ImportedItem($0, named: named) })
+        }
+    }
 }
 
 nonisolated struct ImportedSpace: Sendable, Equatable {
@@ -60,6 +71,7 @@ nonisolated struct ImportedLogin: Sendable {
     var url: String
     var username: String
     var password: String
+    var notes = ""
 }
 
 /// `rows` counts every cookie row read and `unsealed` those that needed the key:
@@ -87,12 +99,38 @@ nonisolated struct ImportedProfile: Sendable {
     var history: HistorySource? = nil
     var cookies: [CookieSource] = []
     var logins: LoginSource? = nil
+    var searches: [ImportedSearch] = []
+    /// `profileID` is set where they land
+    var addresses: [SavedAddress] = []
+    /// cards an export file holds in plain text; sealed ones stay in `Web Data` until the key opens them
+    var cards: [(card: SavedCard, number: String, code: String?)] = []
+    /// the user's own answers for single sites: origin → kind → allowed
+    var permissions: [String: [SitePermission: Bool]] = [:]
+    /// answers for patterns wider than one site, left behind
+    var widePermissions = 0
+    /// hosts where the user turned Brave Shields down
+    var unblocked: [String] = []
+    var wideUnblocked = 0
+    /// its Chrome Web Store extensions, as their store pages
+    var extensions: [ImportedTab] = []
     /// counted without the key, so the sheet can hide what is empty
     var historyCount = 0
     var cookieCount = 0
     var loginCount = 0
+    var cardCount = 0
     /// read by `Importers.unlock` once the key is in hand
     var locked: Set<Locked> = []
+    /// what was there but couldn't be read, as the sheet names it
+    var unreadable: [String] = []
+    /// sidebar rows with no web page, such as Arc's easels and notes, which stay behind
+    var pageless = 0
+}
+
+/// a site search the user made: its keyword, then ⇥, searches `template`, `{q}` standing for the query
+nonisolated struct ImportedSearch: Sendable, Hashable {
+    var name: String
+    var keyword: String
+    var template: String
 }
 
 nonisolated struct ImportedBrowser: Sendable, Identifiable {
@@ -121,9 +159,10 @@ nonisolated struct KeychainItem: Sendable, Equatable {
     var account: String?
 }
 
-nonisolated enum Family: Sendable { case arc, chromium, dia, gecko, nook, refrax, safari, orion, yab }
+nonisolated enum Family: Sendable { case arc, chromium, dia, duckDuckGo, gecko, nook, refrax, safari, orion, yab }
 
-nonisolated enum Wall: Sendable { case fullDiskAccess, notRunning, automationDenied, noWindow, noReply }
+/// `exportOnly`: nothing is readable in place, only the files the browser's own Export menu writes
+nonisolated enum Wall: Sendable { case fullDiskAccess, notRunning, automationDenied, noWindow, noReply, exportOnly }
 
 nonisolated enum Locked: Sendable { case spaces, favourites, bookmarks, archive }
 
@@ -155,6 +194,21 @@ nonisolated enum Importers {
     /// newest first, per profile
     static let historyLimit = 4000
 
+    /// `file` as `decode` reads it; nil when missing, and also when it won't read, which adds `name` to `unread`
+    static func read<T>(_ file: URL, as name: String, unread: inout [String], _ decode: (Data) -> T?) -> T? {
+        if let data = try? Data(contentsOf: file), let out = decode(data) { return out }
+        if FileManager.default.fileExists(atPath: file.path) { unread.append(name) }
+        return nil
+    }
+
+    /// app bundles in ~/Applications, then /Applications
+    static func apps(home: URL) -> [URL] {
+        [home.appending(path: "Applications"), URL(filePath: "/Applications")].flatMap { folder in
+            ((try? FileManager.default.contentsOfDirectory(atPath: folder.path)) ?? []).filter { $0.hasSuffix(".app") }
+                .map { folder.appending(path: $0) }
+        }
+    }
+
     /// a version 8 UUID over SHA-256 of `namespace`, so a re-import finds what the last one made
     static func stableID(_ namespace: String) -> UUID {
         var bytes = Array(SHA256.hash(data: Data(namespace.utf8)).prefix(16))
@@ -168,14 +222,29 @@ nonisolated enum Importers {
         ArcImport.detect(home: home) + ChromiumImport.detect(home: home) + GeckoImport.detect(home: home)
             + SafariImport.detect(home: home)
             + OrionImport.detect(home: home) + NookImport.detect(home: home) + RefraxImport.detect(home: home)
-            + YabImport.detect(home: home)
+            + YabImport.detect(home: home) + duckDuckGo(home: home)
+    }
+
+    /// DuckDuckGo, found by its app alone: its data sits sealed in its container
+    private static func duckDuckGo(home: URL) -> [ImportedBrowser] {
+        let ids: Set<String> = ["com.duckduckgo.macos.browser", "com.duckduckgo.mobile.ios"]
+        guard let app = apps(home: home).first(where: { Bundle(url: $0)?.bundleIdentifier.map(ids.contains) == true })
+        else { return [] }
+        let profile = ImportedProfile(
+            id: stableID("com.duckduckgo.macos.browser/default"), key: "default", name: "DuckDuckGo", folder: app,
+            logins: .csvOnly(hint: "In DuckDuckGo, choose File > Export > Passwords."))
+        return [
+            ImportedBrowser(
+                name: "DuckDuckGo", bundleID: "com.duckduckgo.macos.browser", family: .duckDuckGo, root: app,
+                profiles: [profile], wall: .exportOnly, aliases: ["com.duckduckgo.mobile.ios"])
+        ]
     }
 
     /// re-reads each profile's `locked` parts with the browser key
     static func unlock(_ browser: ImportedBrowser, key: Data) -> ImportedBrowser {
         switch browser.family {
         case .chromium, .dia: ChromiumImport.unlock(browser, key: key)
-        case .arc, .gecko, .nook, .refrax, .safari, .orion, .yab: browser
+        case .arc, .duckDuckGo, .gecko, .nook, .refrax, .safari, .orion, .yab: browser
         }
     }
 
@@ -189,7 +258,7 @@ nonisolated enum Importers {
         case .nook(let store, let profile, let unowned):
             NookImport.history(store, profile: profile, includeUnowned: unowned)
         case .refrax(let store, let spaces): RefraxImport.history(store, spaces: spaces)
-        case .yab(let file): YabImport.history(file)
+        case .yab(let file): YabImport.history(file) ?? []
         }
     }
 

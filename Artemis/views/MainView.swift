@@ -51,6 +51,9 @@ struct MainView: View {
     @State private var isLibraryWide = false
     /// the Library's panel is mounted: from its open until its slide out comes to rest
     @State private var isLibraryPanelUp = false
+    /// a request for the Library owns this peek: it holds until the Library has slid shut,
+    /// unless a peek or glance asked for with the Library shut takes it over first
+    @State private var isLibraryPeek = false
     @State private var librarySlides = 0
     /// the shell's mask draws the Library's page-side edge from its open or close until rest, with the
     /// frame held at the Library's width; never set for a floating glass lens, which slides in SwiftUI
@@ -216,6 +219,7 @@ struct MainView: View {
                 }
             } else {
                 overlayEntering = false
+                isLibraryPeek = false
             }
         }
         .onChange(of: tabManager.isLibraryOpen, initial: true) { _, open in
@@ -223,11 +227,20 @@ struct MainView: View {
             isLibraryEdgeInLayer = open != isLibraryWide && !(isSidebarCollapsed && glassShare(tabManager) > 0)
             DispatchQueue.main.async(execute: slideLibrary)
         }
+        // the Library lives only in the sidebar, so a collapsed one peeks to show it
+        .onChange(of: tabManager.libraryRequests, initial: true) {
+            guard tabManager.isLibraryOpen, isSidebarCollapsed else { return }
+            if !(isSidebarOverlayVisible && overlayHeld) { isLibraryPeek = true }
+            isSidebarOverlayVisible = true
+        }
         .onChange(of: tabManager.sidebarPeekRequest) {
-            if isSidebarCollapsed { isSidebarOverlayVisible = true }
+            guard isSidebarCollapsed else { return }
+            if !tabManager.isLibraryOpen { isLibraryPeek = false }
+            isSidebarOverlayVisible = true
         }
         .onChange(of: tabManager.sidebarGlanceRequest) {
             guard isSidebarCollapsed else { return }
+            if !tabManager.isLibraryOpen { isLibraryPeek = false }
             isSidebarOverlayVisible = true
             collapseDismissTask?.cancel()
             collapseDismissTask = Task {
@@ -245,6 +258,7 @@ struct MainView: View {
         }
         // hidden, the panel mounts once the slide has gone, so a first peek finds its frost ready
         .onChange(of: isSidebarRevealed, initial: true) { _, revealed in
+            tabManager.isSidebarInSight = revealed
             overlayPanelMount?.cancel()
             guard !revealed else { return }
             overlayPanelMount = Task {
@@ -300,6 +314,19 @@ struct MainView: View {
                 .animation(Motion.fade, value: tabManager.liveFolderDraft == nil)
         }
         .overlay {
+            PageWatchOverlay()
+                .animation(Motion.fade, value: tabManager.watchDraft == nil)
+                .animation(Motion.fade, value: tabManager.watchDraft?.isPicking)
+        }
+        .overlay {
+            EaselCaptureOverlay()
+                .animation(Motion.fade, value: tabManager.easelCaptureDraft == nil)
+                .animation(Motion.fade, value: tabManager.easelCaptureDraft?.isPicking)
+        }
+        .onChange(of: tabManager.unlockedContentTab?.id) { _, id in
+            if let draft = tabManager.easelCaptureDraft, draft.tab.id != id { tabManager.endEaselCapture() }
+        }
+        .overlay {
             cardOverlay
                 .animation(Motion.pop, value: tabManager.card)
         }
@@ -342,8 +369,8 @@ struct MainView: View {
             // everything below runs once per app, not per window
             guard BrowserWindows.shared.claimLaunchWork() else { return }
 
-            if Intelligence.isOn(Intelligence.tidyTitlesKey) {
-                Task { await Intelligence.shared.prewarmChores() }
+            if UserDefaults.standard.bool(forKey: IntelligenceKeys.tidyTitles) {
+                Task { await Addons.intelligence?.prewarmChores() }
             }
             #if ARTEMIS_LAB
                 // dev hook: ARTEMIS_DIAG=ext dumps extension runtime state
@@ -519,7 +546,9 @@ struct MainView: View {
         DispatchQueue.main.asyncAfter(deadline: .now() + Motion.panelSpring.settlingDuration) {
             guard slide == librarySlides else { return }
             isLibraryEdgeInLayer = false
-            if !tabManager.isLibraryOpen { isLibraryPanelUp = false }
+            guard !tabManager.isLibraryOpen else { return }
+            isLibraryPanelUp = false
+            if isLibraryPeek, !overlayHeld, !isMenuOpen, !tabManager.isSidebarPopoverOpen { isSidebarOverlayVisible = false }
         }
     }
 
@@ -570,7 +599,9 @@ struct MainView: View {
     }
 
     /// what every dismiss path asks before letting the overlay go
-    private var overlayHeld: Bool { isOverlayHovered || pointerInsideRig || isEditingPillAddress }
+    private var overlayHeld: Bool {
+        isOverlayHovered || pointerInsideRig || isEditingPillAddress || (isLibraryPeek && isLibraryPanelUp)
+    }
     /// the address bar grown out of the overlay's pill keeps the overlay up until it closes
     private var isEditingPillAddress: Bool { tabManager.addressBarOrigin.map { !$0.isEmpty } ?? false }
 
@@ -710,6 +741,7 @@ struct MainView: View {
         tabManager.peekTab != nil || tabManager.isSpaceCreatorVisible
             || tabManager.importer != nil
             || tabManager.feedback != nil || tabManager.liveFolderDraft != nil || tabManager.card != nil
+            || tabManager.watchDraft?.isPicking == false || tabManager.easelCaptureDraft?.isPicking == false
     }
 
     /// a hosted region gets none of the window root's environment on its own
@@ -960,7 +992,7 @@ private struct AgentPanelHost: View {
     }
 }
 
-/// the collapsed sidebar's download pill over the page's corner, as the pill is off-screen with the sidebar;
+/// the collapsed sidebar's download and agent pills over the page's corner, as they are off-screen with the sidebar;
 /// a view of its own so tint and shelf changes re-run this rather than the window body
 private struct CollapsedDownloadOverlay: View {
     @Environment(TabManager.self) private var tabManager
@@ -971,14 +1003,18 @@ private struct CollapsedDownloadOverlay: View {
     var body: some View {
         ZStack {
             if collapsed, !peeking {
-                DownloadPill(isLanding: true)
-                    .frame(width: 240)
-                    .padding(.leading, max(edgeInset, 0) + 12)
-                    .padding(.bottom, max(edgeInset, 0) + 12)
-                    .environment(\.chromeInk, tabManager.blendedInk)
+                VStack(spacing: 8) {
+                    DownloadPill(isLanding: true)
+                    AgentPill()
+                }
+                .frame(width: 240)
+                .padding(.leading, max(edgeInset, 0) + 12)
+                .padding(.bottom, max(edgeInset, 0) + 12)
+                .environment(\.chromeInk, tabManager.blendedInk)
             }
         }
         .animation(Motion.pop, value: collapsed && DownloadManager.shared.shelf.isEmpty)
+        .animation(Motion.pop, value: AgentBridge.shared.connectedTitle)
     }
 }
 
@@ -1360,7 +1396,8 @@ private struct CardCornerControls: View {
 
     var body: some View {
         VStack(alignment: .trailing, spacing: 0) {
-            if tabManager.isFindBarVisible, let tab = tabManager.unlockedContentTab {
+            // with a Peek open the bar is the Peek's
+            if tabManager.isFindBarVisible, tabManager.peekTab == nil, let tab = tabManager.unlockedContentTab {
                 FindBar(tab: tab)
                     .id(tab.id)
             }
@@ -1520,7 +1557,7 @@ private struct CardStack: View {
 
 /// the panel's page-side look, shared with the shell's mask and shadow that draw its edge mid-slide
 enum OverlayPanel {
-    static let corner = Radius.card
+    static let corner = Radius.window
     static let shadowOpacity = 0.45
     static let shadowRadius: CGFloat = 18
     static let shadowX: CGFloat = 6

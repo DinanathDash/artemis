@@ -1,0 +1,9 @@
+{
+  "manifest_version": 3,
+  "name": "Import Lab Filler",
+  "version": "1.0",
+  "description": "Fills a test profile for tools/importlab",
+  "permissions": ["bookmarks", "tabs", "tabGroups", "history"],
+  "host_permissions": ["http://127.0.0.1/*"],
+  "background": { "service_worker": "fill.js" }
+}

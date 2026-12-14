@@ -2,6 +2,7 @@
 // Copyright (c) 2026 Fin. Additional terms under GPL section 7 apply: see LICENSE-ADDITIONAL-TERMS.
 
 import AppKit
+import SQLite3
 import UniformTypeIdentifiers
 import WebKit
 
@@ -76,6 +77,7 @@ enum WebExtensionRuntime {
         #endif
         FingerprintNoise.hideInstalledFonts(from: webViews.preferences)
         webViews.setURLSchemeHandler(SandboxPages.shared, forURLScheme: SandboxPages.scheme)
+        WebRTCRelay.shared.install(into: webViews.userContentController, extensionPagesOf: profile)
         configuration.webViewConfiguration = webViews
         let controller = WKWebExtensionController(configuration: configuration)
         controller.delegate = ExtensionManager.shared
@@ -126,10 +128,16 @@ enum WebExtensionRuntime {
 /// errors surfaced from the install pipeline
 enum ExtensionError: LocalizedError {
     case alreadyInstalled(String)
+    case notOffered(String)
+    case notTheSame(String)
+    case reinstalling(String)
 
     var errorDescription: String? {
         switch self {
         case .alreadyInstalled(let name): "“\(name)” is already installed."
+        case .notOffered(let name): "Its store doesn't offer “\(name)”."
+        case .notTheSame(let name): "The store's copy isn't signed as “\(name)”."
+        case .reinstalling(let name): "“\(name)” is already being reinstalled."
         }
     }
 }
@@ -157,6 +165,11 @@ final class ExtensionManager: NSObject, WKWebExtensionControllerDelegate {
 
     private(set) var installed: [InstalledExtension] = []
 
+    /// saved extensions that didn't load: listed, and kept on record, while nothing of them runs
+    private(set) var notLoaded: [NotLoadedExtension] = []
+    /// not-loaded extensions a Reinstall has under way: neither Remove nor another Reinstall takes them meanwhile
+    private(set) var reinstalling: Set<String> = []
+
     /// master "compatibility mode" switch — when off, every context is unloaded
     /// but each extension's own enabled state is remembered for when it flips on
     var isMasterEnabled: Bool {
@@ -180,8 +193,17 @@ final class ExtensionManager: NSObject, WKWebExtensionControllerDelegate {
     @ObservationIgnored private var window: ExtensionWindow?
     /// each incognito window, presented to its parent profile's controller as a private one
     @ObservationIgnored private var privateWindows: [ObjectIdentifier: ExtensionWindow] = [:]
+    @ObservationIgnored private var createdWindows: [CreatedExtensionWindow] = []
     /// the window WebKit last heard had focus: every focus event reaches every extension
     @ObservationIgnored private var focusedWindow: ExtensionWindow?
+    /// rules databases whose context was unloaded with a rule update still in flight
+    @ObservationIgnored private var cutRuleWrites: Set<String> = []
+    /// the background process of each id's last unloaded context in a profile and when it started, keyed "id profile"
+    @ObservationIgnored private var lastBackgroundProcess: [String: (pid: pid_t, start: UInt64)] = [:]
+    /// "id profile" keys whose next load waits for a relaunch to see the old background process end
+    @ObservationIgnored private var relaunching: Set<String> = []
+    /// ids whose update is between unloading the old package and installing the new one
+    @ObservationIgnored private var updating: Set<String> = []
 
     private static let recordsKey = "extensionRecordsV1"
     private static let masterKey = "extensionsMasterEnabledV1"
@@ -207,6 +229,11 @@ final class ExtensionManager: NSObject, WKWebExtensionControllerDelegate {
         // before any tab loads: a VPN extension restores "connected" from its own storage and
         // may never set its proxy again
         ExtensionProxyBridge.shared.restorePersisted()
+        _ = NotificationCenter.default.addObserver(
+            forName: WKWebExtensionContext.errorsDidUpdateNotification, object: nil, queue: .main
+        ) { [weak self] note in
+            MainActor.assumeIsolated { (note.object as? WKWebExtensionContext).map { self?.relaunchIfStranded($0) } }
+        }
         Task { @MainActor in await loadPersisted() }
     }
 
@@ -233,6 +260,7 @@ final class ExtensionManager: NSObject, WKWebExtensionControllerDelegate {
     @MainActor
     func setAllowsIncognito(_ ext: InstalledExtension, _ allowed: Bool) {
         ext.allowsIncognito = allowed && !ext.refusesIncognito
+        ExtensionProxyBridge.shared.incognitoAccessChanged()
         for (profile, context) in ext.contexts {
             gatePageNamespace(in: profile)
             UserScriptWorld.sync(context, in: profile)
@@ -266,13 +294,7 @@ final class ExtensionManager: NSObject, WKWebExtensionControllerDelegate {
             }
             let ext = try await WKWebExtension(resourceBaseURL: resourceURL)
 
-            // a second copy is matched by name, the one id shared by every store and disk
-            let name = ext.displayName ?? ext.displayShortName ?? ""
-            if let existing = installed.first(where: {
-                $0.name.caseInsensitiveCompare(name) == .orderedSame
-            }) {
-                throw ExtensionError.alreadyInstalled(existing.name)
-            }
+            try refuseSecondCopy(of: ext, storedAs: id)
 
             let installedExt = InstalledExtension(
                 id: id, source: source, webExtension: ext, profiles: [], isPinned: false)
@@ -287,6 +309,17 @@ final class ExtensionManager: NSObject, WKWebExtensionControllerDelegate {
                 Diagnostics.record(area: "extensions", message: "install failed: \(error.localizedDescription)")
             }
             throw error
+        }
+    }
+
+    /// a second copy is matched by id or name, the one id shared by every store and disk; a not-loaded
+    /// extension other than `lost` counts as installed
+    @MainActor
+    private func refuseSecondCopy(of ext: WKWebExtension, storedAs id: String, besides lost: String? = nil) throws {
+        let name = ext.displayName ?? ext.displayShortName ?? ""
+        let copies = installed.map { ($0.id, $0.name) } + notLoaded.filter { $0.id != lost }.map { ($0.id, $0.name) }
+        if let copy = copies.first(where: { $0.0 == id || $0.1.caseInsensitiveCompare(name) == .orderedSame }) {
+            throw ExtensionError.alreadyInstalled(copy.1)
         }
     }
 
@@ -315,7 +348,7 @@ final class ExtensionManager: NSObject, WKWebExtensionControllerDelegate {
     /// about them once, for every profile; until then their pages are refused without a prompt
     @MainActor
     func askAboutScriptSites(_ ext: InstalledExtension) {
-        let unlisted = ext.scriptMatchPatterns.subtracting(ext.webExtension.requestedPermissionMatchPatterns)
+        let unlisted = ext.scriptMatchPatterns.subtracting(ext.hostMatchPatterns)
         guard ext.scriptSitesAllowed == nil, !unlisted.isEmpty, askingAboutScriptSites.insert(ext.id).inserted
         else { return }
         Task {
@@ -335,13 +368,17 @@ final class ExtensionManager: NSObject, WKWebExtensionControllerDelegate {
     /// a sender, and announced after the load they would arrive as tabs.onCreated
     @MainActor
     private func load(_ ext: InstalledExtension, in profile: UUID) {
-        guard isMasterEnabled, hasRehydrated, let controller = WebExtensionRuntime.controllers[profile]
+        guard isMasterEnabled, hasRehydrated, !relaunching.contains("\(ext.id) \(profile)"), !updating.contains(ext.id),
+            let controller = WebExtensionRuntime.controllers[profile]
         else { return }
         grantRequestedAccess(for: ext, in: profile)
         let context = ext.context(in: profile)
         guard !context.isLoaded else { return }
         prepareStorage(for: ext, in: profile, context: context)
         for tab in openTabs(in: profile) { context.didOpenTab(tab) }
+        if let rules = rulesDatabase(of: ext, in: controller), cutRuleWrites.remove(rules) != nil {
+            reloadOnceWritten(ext, in: profile, rules: rules)
+        }
         try? controller.load(context)
         gatePageNamespace(in: profile)
         UserScriptWorld.sync(context, in: profile)
@@ -366,9 +403,9 @@ final class ExtensionManager: NSObject, WKWebExtensionControllerDelegate {
     /// taken for a new install); any other first instance is a real install
     @MainActor
     private func prepareStorage(for ext: InstalledExtension, in profile: UUID, context: WKWebExtensionContext) {
-        let target = storageFolder(of: ext, in: profile)
+        let target = storageFolder(of: ext.id, in: profile)
         guard !FileManager.default.fileExists(atPath: target.path) else { return }
-        let source = storageFolder(of: ext, in: Profile.defaultID)
+        let source = storageFolder(of: ext.id, in: Profile.defaultID)
         if ext.seedsFromDefault, profile != Profile.defaultID,
             FileManager.default.fileExists(atPath: source.path)
         {
@@ -383,7 +420,7 @@ final class ExtensionManager: NSObject, WKWebExtensionControllerDelegate {
     /// WebKit's storage and registered scripts for one extension in one profile, whether or not
     /// that profile has a controller. WebKit nests its data under the bundle ID unless it runs in
     /// a container
-    private func storageFolder(of ext: InstalledExtension, in profile: UUID) -> URL {
+    private func storageFolder(of id: String, in profile: UUID) -> URL {
         let webKit = FileManager.default.urls(for: .libraryDirectory, in: .userDomainMask)[0]
             .appendingPathComponent("WebKit", isDirectory: true)
         return (AppStorageLocation.isContainerised
@@ -391,7 +428,7 @@ final class ExtensionManager: NSObject, WKWebExtensionControllerDelegate {
             .appendingPathComponent("WebExtensions", isDirectory: true)
             .appendingPathComponent(
                 profile == Profile.defaultID ? "Default" : profile.uuidString.uppercased(), isDirectory: true)
-            .appendingPathComponent(ext.id, isDirectory: true)
+            .appendingPathComponent(id, isDirectory: true)
     }
 
     /// a context unloaded mid rule update has the write land after its next load, which then drops rules
@@ -400,8 +437,8 @@ final class ExtensionManager: NSObject, WKWebExtensionControllerDelegate {
         guard let context = ext.contexts[profile], context.isLoaded, ExtensionAPIBridge.shared.writesRules(context)
         else { return unload(ext, in: profile) }
         Task {
-            await ExtensionAPIBridge.shared.rulesWritten(context)
-            if !ext.profiles.contains(profile) { unload(ext, in: profile) }
+            await ExtensionAPIBridge.shared.rulesWritten([context])
+            if !isMasterEnabled || !ext.profiles.contains(profile) { unload(ext, in: profile) }
         }
     }
 
@@ -410,10 +447,92 @@ final class ExtensionManager: NSObject, WKWebExtensionControllerDelegate {
         guard let context = ext.contexts[profile], context.isLoaded,
             let controller = WebExtensionRuntime.controllers[profile]
         else { return }
+        if ExtensionAPIBridge.shared.writesRules(context), let rules = rulesDatabase(of: ext, in: controller) {
+            cutRuleWrites.insert(rules)
+        }
+        if let background = context.spiValue(forKey: "_backgroundWebView") as? WKWebView,
+            let process = background.spiValue(forKey: "_webProcessIdentifier") as? pid_t, process > 0,
+            let start = processStart(process)
+        {
+            lastBackgroundProcess["\(ext.id) \(profile)"] = (process, start)
+        }
         // keyed by the controller, which an unloaded context no longer has
         ExtensionAPIBridge.shared.tearDown(context)
         try? controller.unload(context)
         gatePageNamespace(in: profile)
+    }
+
+    /// WebKit can hand a reloaded worker to the process that served the previous context, where it runs
+    /// without the extension's API and fails; loaded once more after that process ends (20 s at most)
+    @MainActor
+    private func relaunchIfStranded(_ context: WKWebExtensionContext) {
+        guard context.isLoaded,
+            context.errors.contains(where: {
+                let error = $0 as NSError
+                return error.domain == WKWebExtensionContext.errorDomain
+                    && error.code == WKWebExtensionContext.Error.Code.backgroundContentFailedToLoad.rawValue
+            }),
+            let ext = installed.first(where: { $0.contexts.values.contains(context) }),
+            let profile = ext.contexts.first(where: { $0.value === context })?.key,
+            case let key = "\(ext.id) \(profile)",
+            let old = lastBackgroundProcess.removeValue(forKey: key), processStart(old.pid) == old.start
+        else { return }
+        unload(ext, in: profile)
+        lastBackgroundProcess[key] = nil  // once: a second failure is left to stand
+        relaunching.insert(key)
+        Task {
+            for _ in 0..<200 where processStart(old.pid) == old.start { try? await Task.sleep(for: .milliseconds(100)) }
+            relaunching.remove(key)
+            guard let current = installed.first(where: { $0.id == ext.id }), current.profiles.contains(profile)
+            else { return }
+            load(current, in: profile)
+        }
+    }
+
+    /// when process `pid` started, nil once it has ended; a reused pid starts later
+    private func processStart(_ pid: pid_t) -> UInt64? {
+        var info = proc_bsdinfo()
+        guard proc_pidinfo(pid, PROC_PIDTBSDINFO, 0, &info, Int32(MemoryLayout<proc_bsdinfo>.size)) > 0 else { return nil }
+        return info.pbi_start_tvsec * 1_000_000 + info.pbi_start_tvusec
+    }
+
+    /// a context loaded while an update its unload cut short is still being written reads the rules from before
+    /// that write, and its own writes are refused until it ends: loaded again once the database has had no write
+    /// transaction for a second, it reads what the store holds. call before the load
+    @MainActor
+    private func reloadOnceWritten(_ ext: InstalledExtension, in profile: UUID, rules path: String) {
+        // opened before the context's store opens and closed before it reopens: WebKit, which deletes a database
+        // it cannot open, never meets this connection recovering or checkpointing the log
+        var opened: OpaquePointer?
+        guard sqlite3_open_v2(path, &opened, SQLITE_OPEN_READWRITE, nil) == SQLITE_OK, let rules = opened,
+            sqlite3_exec(rules, "SELECT 1 FROM sqlite_master LIMIT 1", nil, nil, nil) == SQLITE_OK
+        else { sqlite3_close(opened); return }
+        let context = ext.context(in: profile), bridge = ExtensionAPIBridge.shared
+        Task {
+            var free = 0
+            // the last probe and the reload share one main-actor turn, so no write starts between them
+            for _ in 0..<3000 where free < 10 {
+                try? await Task.sleep(for: .milliseconds(100))
+                // the context's writes start on the main actor, so none of them meets a probe
+                if bridge.writesRules(context) {
+                    free = 0
+                } else {
+                    free = sqlite3_exec(rules, "BEGIN IMMEDIATE", nil, nil, nil) == SQLITE_BUSY ? 0 : free + 1
+                    sqlite3_exec(rules, "ROLLBACK", nil, nil, nil)
+                }
+            }
+            sqlite3_close(rules)
+            guard free == 10, context.isLoaded, ext.profiles.contains(profile), installed.contains(where: { $0 === ext })
+            else { return }
+            unload(ext, in: profile)
+            load(ext, in: profile)
+        }
+    }
+
+    /// a context's rules database, shared by every context of the extension in that profile
+    private func rulesDatabase(of ext: InstalledExtension, in controller: WKWebExtensionController) -> String? {
+        (controller.configuration.spiValue(forKey: "_storageDirectoryPath") as? String)
+            .map { "\($0)/\(ext.id)/DeclarativeNetRequestRules.db" }
     }
 
     /// every window's tabs live in the shared core, so one manager lists them all
@@ -438,6 +557,7 @@ final class ExtensionManager: NSObject, WKWebExtensionControllerDelegate {
             try? FileManager.default.removeItem(atPath: storage)
         }
         SharedWebContent.remove(profile)
+        WebRTCRelay.shared.forget(profile)
         ExtensionProxyBridge.shared.forget(profile)
         persist()
     }
@@ -452,6 +572,7 @@ final class ExtensionManager: NSObject, WKWebExtensionControllerDelegate {
         ExtensionProxyBridge.shared.releaseUnless(in: profile) { owner in
             installed.contains { $0.id == owner && $0.contexts[profile]?.isLoaded == true }
         }
+        ExtensionProxyBridge.shared.incognitoAccessChanged()
     }
 
     /// the extension a context belongs to, whichever profile it runs in
@@ -495,11 +616,25 @@ final class ExtensionManager: NSObject, WKWebExtensionControllerDelegate {
     func remove(_ ext: InstalledExtension) {
         for profile in ext.contexts.keys { unload(ext, in: profile) }
         installed.removeAll { $0.id == ext.id }
-        ExtensionInstaller.removeStorage(forID: ext.id)
+        forget(ext.id)
+    }
+
+    @MainActor
+    func remove(_ lost: NotLoadedExtension) {
+        guard !reinstalling.contains(lost.id) else { return }
+        notLoaded.removeAll { $0.id == lost.id }
+        forget(lost.id)
+    }
+
+    private func forget(_ id: String) {
+        ExtensionInstaller.removeStorage(forID: id)
         // Chrome's uninstall drops every profile's data, run this session or not
-        for profile in allProfiles { try? FileManager.default.removeItem(at: storageFolder(of: ext, in: profile)) }
-        ExtensionAPIBridge.shared.forgetPanelSettings(of: ext.id)
-        ExtensionAPIBridge.shared.forgetContentSettings(of: ext.id)
+        for profile in allProfiles { try? FileManager.default.removeItem(at: storageFolder(of: id, in: profile)) }
+        ExtensionAPIBridge.shared.forgetPanelSettings(of: id)
+        ExtensionAPIBridge.shared.forgetContentSettings(of: id)
+        for profile in allProfiles {
+            UserDefaults.standard.removeObject(forKey: "extensionPageRules." + id + "@" + profile.uuidString)
+        }
         persist()
     }
 
@@ -593,21 +728,28 @@ final class ExtensionManager: NSObject, WKWebExtensionControllerDelegate {
         openTab(url, for: nil)
     }
 
-    /// a tab in the front browser window, in `context`'s profile: that window's space when it is
-    /// the profile's, else the profile's first, selected only on screen. an extension's own page
-    /// needs the loaded context's configuration, or WebKit refuses it (-1008)
+    /// a tab in the front window's space, else the profile's first, never a locked one: none while all
+    /// are, and the window leaves the profile's locked space to show it. an extension's own page needs the loaded
+    /// context's configuration, or WebKit refuses it (-1008)
     @MainActor
     @discardableResult
-    private func openTab(_ url: URL?, for context: WKWebExtensionContext?, select: Bool = true) -> BrowserTab? {
+    func openTab(
+        _ url: URL?, for context: WKWebExtensionContext?, configuration given: WKWebViewConfiguration? = nil,
+        select: Bool = true
+    ) -> BrowserTab? {
         guard let manager = BrowserWindows.shared.browserOrSeed ?? tabManager
         else { return nil }
-        let profile = context?.webExtensionController.flatMap(WebExtensionRuntime.profile(of:))
-        let home = profile.flatMap { id in
-            manager.currentSpace.profileID == id ? nil : manager.spaces.first { $0.profileID == id }
-        } ?? manager.currentSpace
+        let controller = given?.webExtensionController ?? context?.webExtensionController
+        let profile = controller.flatMap(WebExtensionRuntime.profile(of:)) ?? manager.currentSpace.profileID
+        let open = { (space: Space) in space.profileID == profile && !SpaceLock.shared.isLocked(space) }
+        guard let home = open(manager.currentSpace) ? manager.currentSpace : manager.spaces.first(where: open)
+        else { return nil }
         let ownPage = url != nil && url?.scheme == context?.baseURL.scheme
-        let configuration = ownPage ? context?.pageConfiguration : nil
+        let configuration = ownPage ? context?.pageConfiguration : given
         if ownPage, configuration == nil { return nil }
+        if select, manager.currentSpace.profileID == profile, SpaceLock.shared.isLocked(manager.currentSpace) {
+            manager.selectSpace(home)
+        }
         return manager.newTab(
             url: url, configuration: configuration, select: select && home === manager.currentSpace, in: home)
     }
@@ -701,12 +843,18 @@ final class ExtensionManager: NSObject, WKWebExtensionControllerDelegate {
 
     func tabDidClose(_ tab: BrowserTab, windowIsClosing: Bool = false) {
         controller(of: tab)?.didCloseTab(tab, windowIsClosing: windowIsClosing)
+        for created in createdWindows where created.pages.contains(where: { $0 === tab }) {
+            created.pages.removeAll { $0 === tab }
+            guard created.pages.isEmpty else { continue }
+            createdWindows.removeAll { $0 === created }
+            created.controller?.didCloseWindow(created)
+        }
     }
 
-    /// a previous tab of another profile is that profile's business, not this one's
+    /// a previous tab of another profile is that profile's business, not this one's; one a lock hides is no one's
     func tabDidActivate(_ tab: BrowserTab, previous: BrowserTab?) {
         guard let controller = controller(of: tab) else { return }
-        let previous = previous.flatMap { controller === self.controller(of: $0) ? $0 : nil }
+        let previous = previous.flatMap { controller === self.controller(of: $0) && !$0.isLockedAway ? $0 : nil }
         controller.didActivateTab(tab, previousActiveTab: previous)
     }
 
@@ -728,13 +876,32 @@ final class ExtensionManager: NSObject, WKWebExtensionControllerDelegate {
         return reloaded
     }
 
+    /// asks every background holding rule writes as it starts to land them, then calls `done` once none holds or
+    /// after 5 s; false, without calling it, when none holds. a run-loop timer: a quit asked from a main-queue job
+    /// runs no task until it is answered
+    @MainActor
+    func landHeldWrites(then done: @escaping @MainActor () -> Void) -> Bool {
+        let held = { ExtensionAPIBridge.shared.landHeld(self.installed.flatMap { $0.contexts.values }) }
+        guard held() else { return false }
+        let end = Date.now.addingTimeInterval(5)
+        let timer = Timer(timeInterval: 0.05, repeats: true) { timer in
+            MainActor.assumeIsolated {
+                guard !held() || Date.now > end else { return }
+                timer.invalidate()
+                done()
+            }
+        }
+        RunLoop.main.add(timer, forMode: .common)
+        return true
+    }
+
     // MARK: - Master switch
 
     @MainActor
     private func applyMasterState() {
         for ext in installed {
             for profile in ext.profiles {
-                if isMasterEnabled { load(ext, in: profile) } else { unload(ext, in: profile) }
+                if isMasterEnabled { load(ext, in: profile) } else { unloadWhenWritten(ext, in: profile) }
             }
         }
     }
@@ -747,8 +914,9 @@ final class ExtensionManager: NSObject, WKWebExtensionControllerDelegate {
                 id: $0.id, source: $0.source, isEnabled: $0.isEnabled, isPinned: $0.isPinned,
                 profiles: Array($0.profiles), allowsIncognito: $0.allowsIncognito,
                 scriptSitesAllowed: $0.scriptSitesAllowed, extraPermissions: $0.extraPermissions,
-                extraSites: $0.extraSites, refusesMoreSites: $0.refusesMoreSites)
-        } + unrestored
+                extraSites: $0.extraSites, refusesMoreSites: $0.refusesMoreSites, name: $0.name,
+                geckoID: $0.source == .firefox ? ExtensionStores.geckoID(of: $0.webExtension.manifest) : nil)
+        } + unrestored + notLoaded.map(\.record)
         if let data = try? JSONEncoder().encode(records) {
             UserDefaults.standard.set(data, forKey: Self.recordsKey)
         }
@@ -766,21 +934,16 @@ final class ExtensionManager: NSObject, WKWebExtensionControllerDelegate {
         else { return }
 
         unrestored = records
-        for record in records {
-            ExtensionInstaller.promoteStaged(for: record.id)
-            guard let resourceURL = await ExtensionCompat.prepare(storedID: record.id) else {
-                // a package still on disk was refused: its record stays, as for one that fails to load
-                if FileManager.default.fileExists(
-                    atPath: ExtensionInstaller.storageRoot.appendingPathComponent(record.id).path)
-                {
-                    Diagnostics.record(
-                        area: "extensions", message: "a stored extension holds a symbolic link or can't be unpacked, and wasn't loaded")
-                } else {
-                    debugLog("extension \(record.id): resources missing, skipping")
-                    unrestored.removeAll { $0.id == record.id }
-                }
-                continue
-            }
+        for record in records { await restore(record) }
+    }
+
+    /// a saved extension back as it was, or listed as not loaded with why: nothing of it runs, and the site
+    /// settings it made are forgotten. its record stays until it is removed
+    @MainActor
+    private func restore(_ record: ExtensionRecord) async {
+        ExtensionInstaller.promoteStaged(for: record.id)
+        let cause: String
+        if let resourceURL = await ExtensionCompat.prepare(storedID: record.id) {
             do {
                 let ext = try await WKWebExtension(resourceBaseURL: resourceURL)
                 let profiles = record.profiles.map(Set.init) ?? (record.isEnabled ? allProfiles : [])
@@ -795,13 +958,112 @@ final class ExtensionManager: NSObject, WKWebExtensionControllerDelegate {
                 installedExt.refusesMoreSites = record.refusesMoreSites ?? false
                 installed.append(installedExt)
                 unrestored.removeAll { $0.id == record.id }
+                // saved before its gecko id was: Reinstall finds its store copy by it
+                if record.source == .firefox, record.geckoID == nil { persist() }
+                return
             } catch {
-                debugLog("extension \(record.id): failed to load — \(error.localizedDescription)")
-                Diagnostics.record(
-                    area: "extensions", message: "a stored extension failed to load: \(error.localizedDescription)")
+                cause = "Artemis couldn't read it: \(error.localizedDescription)"
             }
+        } else if FileManager.default.fileExists(atPath: ExtensionInstaller.storageRoot.appendingPathComponent(record.id).path) {
+            cause = "Its files link outside its folder or can't be unpacked."
+        } else {
+            cause = "Its files are missing."
         }
+        Diagnostics.record(area: "extensions", message: "a stored extension wasn't loaded: \(cause)")
+        notLoaded.append(NotLoadedExtension(record: record, cause: cause))
+        unrestored.removeAll { $0.id == record.id }
+        ExtensionAPIBridge.shared.forgetContentSettings(of: record.id)
     }
+
+    /// a not-loaded store extension fetched again, checked as an update is and asked for as a first install
+    /// is; false when the user declines. it takes back its id, and with it its data, only once agreed.
+    /// `feed` stands in for the Chrome Web Store's update service
+    @MainActor
+    func reinstall(_ lost: NotLoadedExtension, feed: URL? = nil, confirm: @MainActor (InstalledExtension) -> Bool) async throws -> Bool {
+        guard reinstalling.insert(lost.id).inserted else { throw ExtensionError.reinstalling(lost.name) }
+        defer { reinstalling.remove(lost.id) }
+        guard let storeID = lost.storeID,
+            let release = try await ExtensionStores.release(of: storeID, from: lost.record.source, feed: feed)
+        else { throw ExtensionError.notOffered(lost.name) }
+        let file = try await ExtensionStores.download(release)
+        defer { try? FileManager.default.removeItem(at: file) }
+        // an empty folder holds `lost.id`, so the store's copy can't land there before the user agrees
+        let holder = ExtensionInstaller.storageRoot.appendingPathComponent(lost.id, isDirectory: true)
+        let held = !FileManager.default.fileExists(atPath: holder.path)
+            && (try? FileManager.default.createDirectory(at: holder, withIntermediateDirectories: true)) != nil
+        let id: String
+        do {
+            defer { if held { try? FileManager.default.removeItem(at: holder) } }
+            id = try await ExtensionInstaller.install(from: file, fromStore: true)
+        }
+        do {
+            guard let root = await ExtensionCompat.prepare(storedID: id) else { throw ExtensionInstaller.InstallError.holdsLink }
+            let package = try await WKWebExtension(resourceBaseURL: root)
+            try refuseSecondCopy(of: package, storedAs: id, besides: lost.id)
+            let proven = lost.record.source == .firefox
+                ? ExtensionStores.geckoID(of: package.manifest) : ExtensionInstaller.packageOrigin(forStoredID: id)
+            guard proven == storeID else { throw ExtensionError.notTheSame(lost.name) }
+            guard confirm(InstalledExtension(id: id, source: lost.record.source, webExtension: package, profiles: [], isPinned: false)),
+                let index = notLoaded.firstIndex(where: { $0.id == lost.id })
+            else {
+                ExtensionInstaller.removeStorage(forID: id)
+                return false
+            }
+            var consented = lost.record
+            consented.allowsIncognito = false
+            consented.scriptSitesAllowed = true
+            consented.extraPermissions = nil
+            consented.extraSites = nil
+            notLoaded[index] = NotLoadedExtension(record: consented, cause: lost.cause)
+            persist()
+            try ExtensionInstaller.stage(id, for: lost.id)
+        } catch {
+            ExtensionInstaller.removeStorage(forID: id)
+            throw error
+        }
+        guard ExtensionInstaller.promoteStaged(for: lost.id),
+            let root = await ExtensionCompat.prepare(storedID: lost.id)
+        else { throw ExtensionInstaller.InstallError.notReadable }
+        let webExtension = try await WKWebExtension(resourceBaseURL: root)
+        let ext = InstalledExtension(
+            id: lost.id, source: lost.record.source, webExtension: webExtension, profiles: [], isPinned: lost.record.isPinned)
+        // the consent listed its content scripts' sites
+        ext.scriptSitesAllowed = true
+        ext.seedsFromDefault = lost.record.profiles == nil
+        notLoaded.removeAll { $0.id == lost.id }
+        installed.append(ext)
+        let profiles = lost.record.profiles.map(Set.init) ?? (lost.record.isEnabled ? allProfiles : [])
+        for profile in profiles.intersection(allProfiles) { setEnabled(ext, true, in: profile) }
+        persist()
+        return true
+    }
+
+    #if ARTEMIS_LAB
+        /// the extension saved as `id` as the next launch finds it: its record as `edit` leaves it, its package
+        /// as it now is
+        @MainActor
+        func relaunchForTesting(_ id: String, edit: (inout ExtensionRecord) -> Void = { _ in }) async {
+            guard let data = UserDefaults.standard.data(forKey: Self.recordsKey),
+                var record = (try? JSONDecoder().decode([ExtensionRecord].self, from: data))?.first(where: { $0.id == id })
+            else { return }
+            edit(&record)
+            if let ext = installed.first(where: { $0.id == id }) {
+                // the quit's own wait, unloading in the turn it ends as the quit terminates in it
+                await withCheckedContinuation { landed in
+                    let off: @MainActor () -> Void = {
+                        for profile in ext.contexts.keys { self.unload(ext, in: profile) }
+                        landed.resume()
+                    }
+                    if !landHeldWrites(then: off) { off() }
+                }
+            }
+            installed.removeAll { $0.id == id }
+            notLoaded.removeAll { $0.id == id }
+            unrestored.append(record)
+            persist()
+            await restore(record)
+        }
+    #endif
 
     // MARK: - Updates
 
@@ -901,12 +1163,21 @@ final class ExtensionManager: NSObject, WKWebExtensionControllerDelegate {
             }
         }
         guard !isInUse(ext) else { return .deferred }
+        await ExtensionAPIBridge.shared.rulesWritten(Array(ext.contexts.values))
+        // a held write dies with its context, and a profile that loaded during the wait may hold one
+        guard !isInUse(ext), !ext.contexts.values.contains(where: { $0.isLoaded && ExtensionAPIBridge.shared.holds($0) })
+        else { return .deferred }
+        updating.insert(ext.id)
         for profile in ext.contexts.keys { unload(ext, in: profile) }
+        #if ARTEMIS_LAB
+            await updateHoldForTesting?()
+        #endif
         guard ExtensionInstaller.promoteStaged(for: ext.id),
             let root = await ExtensionCompat.prepare(storedID: ext.id),
             let webExtension = try? await WKWebExtension(resourceBaseURL: root),
             let index = installed.firstIndex(where: { $0 === ext })
         else {
+            updating.remove(ext.id)
             if installed.contains(where: { $0 === ext }) { for profile in ext.profiles { load(ext, in: profile) } }
             return .refused("the update couldn't replace the installed package")
         }
@@ -918,6 +1189,7 @@ final class ExtensionManager: NSObject, WKWebExtensionControllerDelegate {
         next.extraPermissions = ext.extraPermissions
         next.extraSites = ext.extraSites
         next.refusesMoreSites = ext.refusesMoreSites
+        updating.remove(ext.id)
         installed[index] = next
         for profile in next.profiles { load(next, in: profile) }
         return .updated
@@ -981,7 +1253,7 @@ final class ExtensionManager: NSObject, WKWebExtensionControllerDelegate {
             }
         case PasswordManagerBridge.bitwardenAppID:
             Task { @MainActor in
-                guard let reply = PasswordManagerBridge.handle(dict, from: extensionContext) else {
+                guard let reply = await PasswordManagerBridge.handle(dict, from: extensionContext) else {
                     return replyHandler(nil, Self.hostNotFound)
                 }
                 replyHandler(reply, nil)
@@ -1011,6 +1283,7 @@ final class ExtensionManager: NSObject, WKWebExtensionControllerDelegate {
         _ controller: WKWebExtensionController, openWindowsFor context: WKWebExtensionContext
     ) -> [any WKWebExtensionWindow] {
         (window.map { [$0] } ?? []) + privateWindows.values.filter { $0.controller === controller }
+            + createdWindows.filter { $0.controller === controller }
     }
 
     func webExtensionController(
@@ -1027,13 +1300,51 @@ final class ExtensionManager: NSObject, WKWebExtensionControllerDelegate {
         for context: WKWebExtensionContext
     ) async throws -> (any WKWebExtensionTab)? {
         if configuration.url?.isFileURL == true { throw Self.fileURLRefused }
+        await ExtensionAPIBridge.shared.landHeld(before: context)
+        guard context.isLoaded else { throw Self.noOpenSpace }
         // an incognito window's request stays in it; an extension's own pages need a normal one
         if let window = configuration.window as? ExtensionWindow, window.isPrivate(for: context),
             configuration.url?.scheme != context.baseURL.scheme
         {
-            return window.tabManager?.newTab(url: configuration.url, select: configuration.shouldBeActive)
+            guard let manager = window.tabManager, !SpaceLock.shared.isLocked(manager.currentSpace)
+            else { throw Self.noOpenSpace }
+            return manager.newTab(url: configuration.url, select: configuration.shouldBeActive)
         }
-        return openTab(configuration.url, for: context, select: configuration.shouldBeActive)
+        guard let tab = openTab(configuration.url, for: context, select: configuration.shouldBeActive)
+        else { throw Self.noOpenSpace }
+        return tab
+    }
+
+    /// `windows.create`: the pages open as tabs, behind a window the extension can focus and close
+    @MainActor
+    func webExtensionController(
+        _ controller: WKWebExtensionController,
+        openNewWindowUsing configuration: WKWebExtension.WindowConfiguration,
+        for context: WKWebExtensionContext
+    ) async throws -> (any WKWebExtensionWindow)? {
+        if configuration.tabURLs.contains(where: \.isFileURL) { throw Self.fileURLRefused }
+        let moved = configuration.tabs.compactMap { $0 as? BrowserTab }
+        if configuration.shouldBePrivate || moved.contains(where: \.isPrivate) { throw Self.noPrivateWindow }
+        let waited = await ExtensionAPIBridge.shared.landHeld(before: context)
+        guard context.isLoaded else { throw Self.noOpenSpace }
+        if waited, moved.contains(where: { tab in !context.openTabs.contains { ($0 as? BrowserTab) === tab } }) { throw Self.tabLocked }
+        if moved.contains(where: \.isLockedAway) { throw Self.tabLocked }
+        for created in createdWindows where created.pages.contains(where: { page in moved.contains { $0 === page } }) {
+            created.pages.removeAll { page in moved.contains { $0 === page } }
+            guard created.pages.isEmpty else { continue }
+            createdWindows.removeAll { $0 === created }
+            controller.didCloseWindow(created)
+        }
+        let urls: [URL?] = configuration.tabURLs.isEmpty && moved.isEmpty ? [nil] : configuration.tabURLs
+        let pages = moved + urls.enumerated().compactMap { index, url in
+            openTab(url, for: context, select: index == 0 && moved.isEmpty && configuration.shouldBeFocused)
+        }
+        guard !pages.isEmpty else { throw Self.noOpenSpace }
+        if configuration.shouldBeFocused, let first = moved.first { first.manager?.selectedTabID = first.id }
+        let created = CreatedExtensionWindow(pages: pages, type: configuration.windowType, controller: controller)
+        createdWindows.append(created)
+        controller.didOpenWindow(created)
+        return created
     }
 
     @MainActor
@@ -1184,6 +1495,8 @@ final class ExtensionManager: NSObject, WKWebExtensionControllerDelegate {
     }
 
     #if ARTEMIS_LAB
+        /// awaited by update() once the old package is unloaded
+        @ObservationIgnored var updateHoldForTesting: (() async -> Void)?
         /// answers the escalation sheet in place of the user
         @ObservationIgnored var escalationAnswerForTesting: EscalationAnswer?
         /// how many times the escalation sheet would have shown
@@ -1220,6 +1533,18 @@ final class ExtensionManager: NSObject, WKWebExtensionControllerDelegate {
     static let fileURLRefused = NSError(
         domain: "ArtemisExtensions", code: 3,
         userInfo: [NSLocalizedDescriptionKey: "Cannot navigate to a file URL without local file access."])
+
+    /// what a call on a locked space's tab, or one closed while it waited, rejects with, as Chrome does for an id it doesn't know
+    static let tabLocked = NSError(
+        domain: "ArtemisExtensions", code: 5, userInfo: [NSLocalizedDescriptionKey: "No tab with this id."])
+
+    /// what tabs.create and windows.create reject with when every space they could use is locked
+    private static let noOpenSpace = NSError(
+        domain: "ArtemisExtensions", code: 6, userInfo: [NSLocalizedDescriptionKey: "Cannot open a tab right now."])
+
+    private static let noPrivateWindow = NSError(
+        domain: "ArtemisExtensions", code: 4,
+        userInfo: [NSLocalizedDescriptionKey: "Extensions can't open an incognito window."])
 
     /// what a refused `action.openPopup()` rejects with
     private static let noPopupWindow = NSError(

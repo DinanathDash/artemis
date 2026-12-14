@@ -49,6 +49,8 @@ extension SelfTest {
             "popup.js": """
                 const api = globalThis.browser ?? globalThis.chrome;
                 window.grow = () => { box.style.cssText = "width:420px;height:300px"; };
+                // Secure Shell's connect dialog: an empty window the opener then points somewhere
+                window.steer = (url) => { const w = window.open(undefined, ""); w.opener = null; w.location = url; };
                 window.zap = async () => {
                   const [tab] = await api.tabs.query({ active: true, currentWindow: true });
                   api.scripting.executeScript({ target: { tabId: tab.id }, func: () => { document.documentElement.dataset.zapped = "1"; } });
@@ -114,14 +116,29 @@ extension SelfTest {
             "\(hosting.fittingSize)")
 
         ext.context.userGesturePerformed(in: site)
-        _ = try? await popup?.evaluateJavaScript("zap(); 0")
+        _ = try? await popup?.evaluateJavaScript("history.pushState({}, '', '#routed'); zap(); 0")
         var zapped: String?
         for _ in 0..<50 where zapped != "1" || !closed {
             try? await Task.sleep(for: .milliseconds(100))
             zapped = try? await site.webView.evaluateJavaScript("document.documentElement.dataset.zapped ?? ''") as? String
         }
         record("extension popup: a script it sends the page as it closes still runs there", zapped == "1", zapped ?? "nil")
-        record("extension popup: its own window.close() closes the popover", closed)
+        record("extension popup: its own window.close() closes the popover, after a pushState too", closed)
+
+        action.closePopup()
+        let again = NSHostingView(rootView: ExtensionPopupContainer(action: action) {})
+        window.contentView = again
+        for _ in 0..<60 where action.loadedPopupWebView?.window == nil { try? await Task.sleep(for: .milliseconds(100)) }
+        let target = ext.context.baseURL.appendingPathComponent("frame.html").absoluteString + "#steered"
+        _ = try? await action.loadedPopupWebView?.evaluateJavaScript("steer(\"\(target)\"); 0")
+        var steered: BrowserTab?
+        for _ in 0..<50 where steered == nil {
+            try? await Task.sleep(for: .milliseconds(100))
+            steered = tabs.allTabs.first { $0.webView.url?.absoluteString == target }
+        }
+        steered.map { tabs.close($0) }
+        record("extension popup: a window it opens empty then points somewhere gets there", steered != nil,
+               tabs.allTabs.compactMap { $0.webView.url?.absoluteString }.suffix(3).joined(separator: " "))
     }
 }
 #endif

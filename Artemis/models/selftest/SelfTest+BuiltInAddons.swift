@@ -28,7 +28,7 @@ extension SelfTest {
         let addons = Addons.shared
         let defaults = UserDefaults.standard
         let builtIns = Addons.ID.allCases.filter(\.isBuiltIn)
-        let (catalogue, keys) = (Addons.catalogueURL, [Intelligence.askPageKey, AgentTask.enabledKey])
+        let (catalogue, keys) = (Addons.catalogueURL, [IntelligenceKeys.askPage, AgentTask.enabledKey])
         let was = keys.map { defaults.object(forKey: $0) }
         defer {
             Addons.catalogueURL = catalogue
@@ -90,11 +90,11 @@ extension SelfTest {
 
         // Intelligence
         addons.uninstall(.intelligence)
-        let intelligenceRows: [SettingID] = [.onDeviceModel, .addEngine, .tidyTabNames, .askAboutPage, .iconIdeas, .askSettings, .rulesFromWords]
+        let intelligenceRows: [SettingID] = [.onDeviceModel, .addEngine, .tidyTabNames, .askAboutPage, .iconIdeas, .askSettings, .askHistory, .rulesFromWords, .sortTabs]
         record(
-            "built-in add-ons: without Intelligence no feature runs, its settings and index entries hide, and the pane stays for Agent",
-            !Intelligence.isAdded && !Intelligence.canRun(Intelligence.askPageKey) && !Addons.settled().contains(.intelligence)
-                && intelligenceRows.allSatisfy { !$0.isAvailable } && SettingsPane.intelligence.isListed)
+            "built-in add-ons: without Intelligence no feature runs, its settings and index entries hide, and its page is unlisted while Agent's stays",
+            Addons.intelligence == nil && !Addons.canRun(IntelligenceKeys.askPage) && !Addons.settled().contains(.intelligence)
+                && intelligenceRows.allSatisfy { !$0.isAvailable } && !SettingsPane.addon(.intelligence).isListed && SettingsPane.addon(.agent).isListed)
         let askOffers = await offers(.intelligence, "Ask About This Page…")
         record(
             "built-in add-ons: ⌥⌘F without Intelligence offers it over the window", askOffers,
@@ -102,8 +102,8 @@ extension SelfTest {
         await addons.install(.intelligence)
         record(
             "built-in add-ons: Intelligence added again turns its entries and features back on",
-            Intelligence.isAdded && intelligenceRows.prefix(2).allSatisfy(\.isAvailable)
-                && Intelligence.canRun(Intelligence.askPageKey) == (Intelligence.engine(for: Intelligence.askPageKey) != nil || Intelligence.isReady))
+            Addons.intelligence != nil && intelligenceRows.prefix(2).allSatisfy(\.isAvailable)
+                && Addons.canRun(IntelligenceKeys.askPage) == (UserDefaults.standard.string(forKey: IntelligenceKeys.engine(IntelligenceKeys.askPage)) != nil || (Addons.intelligence?.isReady ?? false)))
 
         // Agent
         let bridge = AgentBridge.shared
@@ -124,8 +124,8 @@ extension SelfTest {
         record("built-in add-ons: ⌃⌘A without Agent offers it over the window", agentOffers && !manager.isAgentPanelVisible)
         addons.uninstall(.intelligence)
         record(
-            "built-in add-ons: with Intelligence and Agent both away, Settings lists no Intelligence pane",
-            !SettingsPane.intelligence.isListed && SettingsPane.addons.isListed)
+            "built-in add-ons: with Intelligence and Agent both away, Settings lists neither page, only the store",
+            !SettingsPane.addon(.intelligence).isListed && !SettingsPane.addon(.agent).isListed && SettingsPane.addons.isListed)
         await addons.install(.intelligence)
         await addons.install(.agent)
         record(
@@ -207,6 +207,20 @@ extension SelfTest {
         func shim(_ app: WebApp) -> Bool {
             !NSRunningApplication.runningApplications(withBundleIdentifier: "\(Bundle.main.bundleIdentifier ?? "").app.\(app.id.uuidString)").isEmpty
         }
+        let slow = apps.install(URL(string: "http://127.0.0.1:9/slow")!, name: "Self-Test Slow App", from: manager.currentSpace, icon: nil)
+        let slowBundle = apps.launcher(of: slow)
+        WebApps.launchDelay = .seconds(6)
+        apps.open(slow)
+        apps.remove(slow)
+        WebApps.launchDelay = .zero
+        try? await Task.sleep(for: .milliseconds(5500))
+        let held = FileManager.default.fileExists(atPath: slowBundle.path)
+        await settle(.seconds(15)) { !FileManager.default.fileExists(atPath: slowBundle.path) }
+        try? await Task.sleep(for: .seconds(3))
+        record(
+            "web apps add-on: an app removed while its launcher takes over 5 s to start keeps the bundle until the launch lands, then leaves none and no system alert",
+            held && alerts() == alertsBefore && !FileManager.default.fileExists(atPath: slowBundle.path) && !shim(slow),
+            "held \(held), alerts \(alertsBefore) → \(alerts()), launcher \(shim(slow))")
         let shut = apps.install(URL(string: "http://127.0.0.1:9/shut")!, name: "Self-Test Shut App", from: manager.currentSpace, icon: nil)
         apps.open(shut)
         apps.window(of: shut)?.performClose(nil)
@@ -215,6 +229,52 @@ extension SelfTest {
             "web apps add-on: a window closed while its launcher is still starting stays closed, and the launcher quits",
             apps.window(of: shut) == nil && !shim(shut) && alerts() == alertsBefore, "window \(apps.window(of: shut) != nil), launcher \(shim(shut))")
         record("web apps add-on: a window closed mid-launch opens no file in a tab", fileTabs() == filesBefore, "\(fileTabs())")
+        let lagging = apps.install(URL(string: "http://127.0.0.1:9/lagging")!, name: "Self-Test Lagging App", from: manager.currentSpace, icon: nil)
+        WebApps.launchDelay = .seconds(6)
+        apps.open(lagging)
+        WebApps.launchDelay = .zero
+        apps.window(of: lagging)?.performClose(nil)
+        try? await Task.sleep(for: .seconds(6))
+        var seen = false
+        await settle(.seconds(15)) {
+            seen = seen || shim(lagging)
+            return seen && !shim(lagging)
+        }
+        try? await Task.sleep(for: .seconds(1))
+        record(
+            "web apps add-on: a window closed while its launcher takes over 5 s to start stays closed, and the launcher quits",
+            apps.window(of: lagging) == nil && !shim(lagging) && alerts() == alertsBefore,
+            "window \(apps.window(of: lagging) != nil), launcher \(shim(lagging)), seen \(seen)")
+        apps.remove(lagging)
+        let dashed = apps.install(URL(string: "http://127.0.0.1:9/dashed")!, name: "Self-Test Mail-Work", from: manager.currentSpace, icon: nil)
+        var slashed = apps.install(URL(string: "http://127.0.0.1:9/slashed")!, name: "Self-Test mail/work", from: manager.currentSpace, icon: nil)
+        slashed.name = "Self-Test Moved"
+        apps.update(slashed)
+        try? await Task.sleep(for: .seconds(2))
+        let holder = NSDictionary(contentsOf: apps.launcher(of: dashed).appending(path: "Contents/Info.plist"))?["ArtemisAppID"] as? String
+        record(
+            "web apps add-on: an app named like another but for \"/\" and case gets its own launcher, and renaming it leaves the other's",
+            holder == dashed.id.uuidString,
+            "other's launcher \(holder == nil ? "gone" : holder == dashed.id.uuidString ? "kept" : "overwritten")")
+        apps.remove(dashed)
+        apps.remove(slashed)
+        let paired = apps.install(URL(string: "http://127.0.0.1:9/paired")!, name: "Self-Test Pair-One", from: manager.currentSpace, icon: nil)
+        var legacy = WebApp(
+            name: "Self-Test Pair/One", url: URL(string: "http://127.0.0.1:9/legacy")!, spaceID: manager.currentSpace.id,
+            profileID: manager.currentSpace.profileID)
+        apps.adopt(legacy)
+        legacy.floats = true
+        apps.update(legacy)
+        let nameKept = apps.app(legacy.id)?.name == legacy.name
+        legacy.name = "Self-Test Pair Moved"
+        apps.update(legacy)
+        try? await Task.sleep(for: .seconds(2))
+        let pairKept = FileManager.default.fileExists(atPath: apps.launcher(of: paired).path)
+        record(
+            "web apps add-on: an app an older build let share another's launcher keeps its name through other edits, and renaming it leaves the other's",
+            nameKept && pairKept, "name kept \(nameKept), other's launcher \(pairKept)")
+        apps.remove(paired)
+        apps.remove(legacy)
         var named = shut
         named.name = "Self-Test Renamed App"
         apps.open(shut)
@@ -238,25 +298,71 @@ extension SelfTest {
             "launcher \(shim(named)), card \(String(describing: manager.card)), alerts \(alerts())")
         record("web apps add-on: removed mid-launch, it opens no file in a tab", fileTabs() == filesBefore, "\(fileTabs())")
         manager.card = nil
+        let folder = apps.launcher(of: named).deletingLastPathComponent()
+        let stale = folder.appending(path: "Self-Test Stale Copy.app"), foreign = folder.appending(path: "Self-Test Foreign.app")
+        let other = folder.appending(path: "Self-Test Other Build.app"), link = folder.appending(path: "Self-Test Link.app")
+        try? FileManager.default.copyItem(at: apps.launcher(of: named), to: stale)
+        for (copy, key, value) in [(foreign, "ArtemisAppID", UUID().uuidString), (other, "ArtemisHost", "dev.example.other")] {
+            try? FileManager.default.copyItem(at: apps.launcher(of: named), to: copy)
+            let plist = copy.appending(path: "Contents/Info.plist"), info = NSMutableDictionary(contentsOf: plist)
+            info?[key] = value
+            info?.write(to: plist, atomically: true)
+        }
+        try? FileManager.default.createSymbolicLink(at: link, withDestinationURL: apps.launcher(of: named))
         await addons.install(.webApps)
+        let healed = !FileManager.default.fileExists(atPath: stale.path), ownKept = FileManager.default.fileExists(atPath: apps.launcher(of: named).path)
+        let keptOther = FileManager.default.fileExists(atPath: other.path)
+        let keptLink = (try? FileManager.default.destinationOfSymbolicLink(atPath: link.path)) != nil
+        let before = named
+        named.name = "Self-Test Moving App"
+        apps.update(named)
+        apps.dropStaleLaunchers()
+        let keptPending = FileManager.default.fileExists(atPath: apps.launcher(of: before).path)
+        let squatter = apps.install(URL(string: "http://127.0.0.1:9/squatter")!, name: before.name, from: manager.currentSpace, icon: nil)
+        let reserved = squatter.name != before.name
+        apps.remove(squatter)
+        try? await Task.sleep(for: .seconds(2))
+        WebApps.launchDelay = .seconds(3)
+        apps.open(named)
+        WebApps.launchDelay = .zero
+        try? FileManager.default.copyItem(at: apps.launcher(of: named), to: stale)
+        apps.dropStaleLaunchers()
+        let keptStarting = FileManager.default.fileExists(atPath: stale.path)
+        try? FileManager.default.removeItem(at: stale)
+        await settle(.seconds(10)) { shim(named) }
+        try? await Task.sleep(for: .seconds(3))
+        try? FileManager.default.copyItem(at: apps.launcher(of: named), to: stale)
+        apps.dropStaleLaunchers()
+        let keptRunning = FileManager.default.fileExists(atPath: stale.path)
         apps.remove(named)
         try? await Task.sleep(for: .seconds(6))
+        apps.dropStaleLaunchers()
+        let keptRemoved = FileManager.default.fileExists(atPath: stale.path)
+        let keptForeign = FileManager.default.fileExists(atPath: foreign.path)
+        record(
+            "web apps add-on: a launcher left behind under a known app's id goes when the add-on loads; the app's own, one waiting on a rename, "
+                + "one whose app starts, runs or is gone, one not ours, one from another build and a link stay",
+            healed && ownKept && keptPending && keptStarting && keptRunning && keptRemoved && keptForeign && keptOther && keptLink,
+            "healed \(healed), own \(ownKept), rename pending \(keptPending), starting \(keptStarting), running \(keptRunning), "
+                + "removed \(keptRemoved), not ours \(keptForeign), other build \(keptOther), link \(keptLink)")
+        record("web apps add-on: a name a rename is still moving away from gets a number", reserved, squatter.name)
+        for leftover in [stale, foreign, other, link] { try? FileManager.default.removeItem(at: leftover) }
         record("web apps add-on: after every launch race has settled, no file is open in a tab", fileTabs() == filesBefore, "\(fileTabs())")
 
         // someone who used a feature before it became an add-on keeps it; a new install starts basic
         let (added, migrated, builtInMigrated) = (Addons.added, defaults.object(forKey: Addons.migratedKey), defaults.object(forKey: Addons.builtInMigratedKey))
-        let features = Intelligence.featureKeys.map { defaults.object(forKey: $0) }
+        let features = IntelligenceKeys.all.map { defaults.object(forKey: $0) }
         let agents = (defaults.object(forKey: AgentBridge.enabledKey), defaults.object(forKey: IntelligenceEngine.storageKey))
         defer {
             Addons.added = added
             defaults.set(migrated, forKey: Addons.migratedKey)
             defaults.set(builtInMigrated, forKey: Addons.builtInMigratedKey)
-            for (key, value) in zip(Intelligence.featureKeys, features) { defaults.set(value, forKey: key) }
+            for (key, value) in zip(IntelligenceKeys.all, features) { defaults.set(value, forKey: key) }
             defaults.set(agents.0, forKey: AgentBridge.enabledKey)
             defaults.set(agents.1, forKey: IntelligenceEngine.storageKey)
         }
         func migrate(_ set: () -> Void) -> Set<Addons.ID> {
-            for key in Intelligence.featureKeys + [AgentTask.enabledKey, AgentBridge.enabledKey, IntelligenceEngine.storageKey] {
+            for key in IntelligenceKeys.all + [AgentTask.enabledKey, AgentBridge.enabledKey, IntelligenceEngine.storageKey] {
                 defaults.removeObject(forKey: key)
             }
             set()
@@ -265,13 +371,13 @@ extension SelfTest {
             defaults.removeObject(forKey: Addons.builtInMigratedKey)
             Addons.migrate(existing: true)
             let first = Addons.added
-            defaults.set(true, forKey: Intelligence.tidyTitlesKey)
+            defaults.set(true, forKey: IntelligenceKeys.tidyTitles)
             Addons.migrate(existing: true)
             return Addons.added == first ? first : []
         }
         let hasApps = apps.apps.isEmpty ? Set<Addons.ID>() : [.webApps]
         let fresh = migrate {}
-        let usedAsk = migrate { defaults.set(true, forKey: Intelligence.askPageKey) }
+        let usedAsk = migrate { defaults.set(true, forKey: IntelligenceKeys.askPage) }
         let usedAgent = migrate { defaults.set(true, forKey: AgentTask.enabledKey) }
         let usedBridge = migrate { defaults.set(true, forKey: AgentBridge.enabledKey) }
         record(

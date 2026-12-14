@@ -63,6 +63,7 @@ struct AddressBar: View {
             shape.fill(colorScheme == .dark ? .black.opacity(0.62) : .white.opacity(0.7))
                 .opacity(expanded ? 1 : 0))
         .shadow(color: .black.opacity(expanded ? 0.3 : 0), radius: 24, y: 10)
+        .onGeometryChange(for: CGRect.self, of: { $0.frame(in: .global) }) { tabManager.addressBarFrame = $0 }
         .offset(x: frame.minX, y: frame.minY)
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
         .onAppear {

@@ -14,7 +14,11 @@ final class BrowserWindows {
 
     /// the manager of the window that last had focus — what ⌘R, ⌘F and the rest
     /// act on
-    private(set) var current: TabManager?
+    private(set) var current: TabManager? {
+        didSet { if current?.kind == .main { lastBrowser = current } }
+    }
+
+    @ObservationIgnored private weak var lastBrowser: TabManager?
 
     private var registry: [ObjectIdentifier: (window: NSWindow, manager: TabManager)] = [:]
     @ObservationIgnored private var launchWorkClaimed = false
@@ -54,18 +58,25 @@ final class BrowserWindows {
 
     func register(_ manager: TabManager, for window: NSWindow) {
         registry[ObjectIdentifier(window)] = (window, manager)
+        showRestoredSpace(manager, in: window)
         UndoRoute.shared.watch(window)
         if window.isKeyWindow || current == nil { current = manager }
         NotificationCenter.default.post(name: Self.didRegisterNotification, object: window)
         LiveRefresh.shared.reschedule()
+        PageWatcher.shared.reschedule()
     }
 
     private func unregister(_ window: NSWindow) {
         guard let entry = registry.removeValue(forKey: ObjectIdentifier(window)) else { return }
         UndoRoute.shared.unwatch(window)
         entry.manager.windowWillClose()
-        if current === entry.manager { current = registry.values.first?.manager }
+        if current === entry.manager { current = openBrowser ?? registry.values.first?.manager }
         if entry.manager.kind == .main, mainManagers.isEmpty { seed = entry.manager }
+        if entry.manager.kind == .main {
+            if !quitting { browserScope?.claimSharedPicks() }
+            // the saved window spaces name only open windows
+            NSApp.invalidateRestorableState()
+        }
     }
 
     /// true once per launch: the first window to ask runs the app-wide warm-ups
@@ -93,6 +104,54 @@ final class BrowserWindows {
     /// a browser window is open, or one has taken the seed and not yet registered
     var hasMainWindow: Bool { seed == nil || !mainManagers.isEmpty }
 
+    /// set as didFinishLaunching ends, by which time windows the launch restores or opens by default exist
+    @ObservationIgnored var launchFinished = false
+    /// the New Window item has been chosen, so a browser window may be on its way without existing yet
+    @ObservationIgnored var browserWindowAsked = false
+
+    /// each restored window's space by window identifier, from the app state AppKit restores; read during launch
+    @ObservationIgnored var restoredSpaces: [String: Space.ID] = [:]
+
+    /// set once the app is quitting: the windows it closes then leave the saved pick as it was saved
+    @ObservationIgnored var quitting = false
+
+    /// the space each browser window shows, by window identifier, for the app state AppKit saves
+    var spacesByWindow: [String: String] {
+        Dictionary(
+            mainManagers.compactMap { manager in window(of: manager)?.identifier.map { ($0.rawValue, manager.selectedSpaceID.uuidString) } },
+            uniquingKeysWith: { first, _ in first })
+    }
+
+    /// `saved` shown in each window it names: now for windows already registered, else as each registers
+    func restoreSpaces(_ saved: [String: Space.ID]) {
+        restoredSpaces = saved
+        for manager in mainManagers { if let window = window(of: manager) { showRestoredSpace(manager, in: window) } }
+    }
+
+    private func showRestoredSpace(_ manager: TabManager, in window: NSWindow) {
+        let wakes = manager.wakesOnRegister
+        manager.wakesOnRegister = false
+        if let key = window.identifier?.rawValue, let id = restoredSpaces.removeValue(forKey: key),
+            id != manager.selectedSpaceID, manager.spaces.contains(where: { $0.id == id }) {
+            // the saved pick stays as it was; the page wakes behind the rule lists, as the launch page does
+            manager.selectedSpaceID = id
+            if let slot = manager.spaces.firstIndex(where: { $0.id == id }) {
+                // nothing animates this, so the carousel and the backdrop go to the slot by hand
+                manager.spacePagePosition = Double(slot)
+                manager.backdropPosition = Double(slot)
+            }
+        } else if !wakes {
+            return
+        }
+        Task { await ContentBlocker.shared.untilRulesSettled(); manager.prepareCurrentSpace() }
+    }
+
+    /// the launch has ended with no browser window made, restored, asked for or on its way
+    var launchMadeNoBrowserWindow: Bool {
+        launchFinished && !browserWindowAsked
+            && !NSApp.windows.contains { $0.identifier?.rawValue.hasPrefix("\(ArtemisApp.browserWindowID)-") == true }
+    }
+
     /// `browserScope`, after waiting up to 5 s for a browser window that has taken the seed to register
     func registeredBrowser() async -> TabManager? {
         let deadline = ContinuousClock.now + .seconds(5)
@@ -106,11 +165,17 @@ final class BrowserWindows {
     var allManagers: [TabManager] { registry.values.map(\.manager) }
 
     /// the window a command only the full browser can answer belongs to — a new
-    /// tab, the Library, the spaces. The focused window when it is one, else any
-    /// browser window
+    /// tab, the Library, the spaces. The focused window when it is one, else the
+    /// browser window focused last
     var browserScope: TabManager? {
         if let current, current.kind == .main { return current }
-        return mainManagers.first
+        return openBrowser
+    }
+
+    /// the browser window focused last while it is open, else any
+    private var openBrowser: TabManager? {
+        let browsers = mainManagers
+        return browsers.first { $0 === lastBrowser } ?? browsers.first
     }
 
     /// `browserScope`, or the seed while no browser window is open

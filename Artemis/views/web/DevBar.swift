@@ -43,7 +43,7 @@ struct DevBar: View {
                     console
                     button("network", "Network") { inspect("showResources") }
                     button("scope", "Inspect Element") { inspect("toggleElementSelection") }
-                    button("camera.viewfinder", "Capture Element or Area") { PageCaptureFlow.pick(on: tab) }
+                    button("camera.viewfinder", "Capture Element or Area", action: capture)
                 }
                 ActionCapsule {
                     HStack(spacing: 4) {
@@ -70,7 +70,7 @@ struct DevBar: View {
                 button("ellipsis", "More Developer Items") {
                     NativeMenu.popUp([
                         ("Network", { inspect("showResources") }), ("Inspect Element", { inspect("toggleElementSelection") }),
-                        ("Capture Element or Area", { PageCaptureFlow.pick(on: tab) }), nil,
+                        ("Capture Element or Area", capture), nil,
                         ("Viewport…", { tab.devOpen = .size }), ("Appearance…", { tab.devOpen = .scheme }),
                         ("Open on Phone…", { tab.devOpen = .phone }),
                     ])
@@ -120,6 +120,11 @@ struct DevBar: View {
         HoverIconButton(symbol, boxSize: Self.side, action: action)
             .tooltip(title, keys: keys)
             .accessibilityLabel(title)
+    }
+
+    private func capture() {
+        guard let capture = Addons.capture else { return tabManager.card = .addon(.capture) }
+        capture.pick(on: tab.webView)
     }
 
     /// the add-on's command opens the inspector docked under the page; `panel` is a `_WKInspector` selector

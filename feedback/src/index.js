@@ -3,8 +3,13 @@
 
 const MAX_BODY = 4 * 1024 * 1024;
 const MAX_IMAGE = 2 * 1024 * 1024;
-// Each signature costs up to three GitHub calls; the free plan allows 50 per request.
+// Each signature costs up to four GitHub calls; the free plan allows 50 per request.
 const MAX_SIGS = 12;
+// KV key: released build commits (first 8 hex digits), oldest first, one per line
+const RELEASED = "released";
+// opening a comment made since the close: the first released build with the fix
+const FIXED = /^Fixed in ([0-9a-f]{7,40})\b/i;
+const CLOSE_SLACK = 10 * 60 * 1000;
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const SIG = /^[0-9a-f]{1,64}$/i;
 const JSON_TYPE = /^application\/json\s*(;|$)/i;
@@ -350,28 +355,41 @@ async function fileSignatures(env, r) {
   const groups = Map.groupBy(label === "crash" ? r.crashes : r.events, (x) =>
     x.sig.toLowerCase(),
   );
+  let order;
+  const released = () => (order ??= env.SIGS.get(RELEASED));
   for (const [sig, items] of [...groups].slice(0, MAX_SIGS))
-    await track(env, r, label, sig, items);
+    await track(env, r, label, sig, items, released);
 }
 
 // One issue per signature, one comment per signature and build; a comment reopens
-// the issue unless it was closed as not planned. KV is written only when one of
-// those happens.
-async function track(env, r, label, sig, items) {
+// the issue unless it was closed as not planned or the build predates the fix.
+// KV is written only when one of those happens.
+async function track(env, r, label, sig, items, released) {
   const key = `${label}:${sig}`;
   const buildKey = `${key}@${r.app.build}`;
+  // a build placed before the fix keeps a key of its own, so a report naming
+  // another build's id can't mute that build
+  const olderKey = `${buildKey}@${r.app.commit?.toLowerCase().slice(0, 8)}`;
   const seen = await env.SIGS.get(key, "json");
-  if (seen && (await env.SIGS.get(buildKey))) return;
+  if (
+    seen &&
+    ((await env.SIGS.get(buildKey)) ||
+      (r.app.commit && (await env.SIGS.get(olderKey))))
+  )
+    return;
   const body = evidence(r, label, sig, items).filter(Boolean).join("\n\n");
+  let older = false;
   const current =
     seen && (await github(env, "GET", `/issues/${seen.issue}`).catch(gone));
   if (current) {
-    const reopen =
+    const closed =
       current.state === "closed" && current.state_reason !== "not_planned";
+    older = closed && (await predatesFix(env, r, current, released));
+    const reopen = closed && !older;
     if (reopen)
       await github(env, "PATCH", `/issues/${seen.issue}`, { state: "open" });
     const [tag] = channel(r);
-    const note = `Build ${code(r.app.build)}${tag ? ` (${tag})` : ""} hits this${reopen ? ", so it is open again" : ""}.`;
+    const note = `Build ${code(r.app.build)}${tag ? ` (${tag})` : ""} hits this${reopen ? ", so it is open again" : older ? ", from before the fix" : ""}.`;
     await github(env, "POST", `/issues/${seen.issue}/comments`, {
       body: `${note}\n\n${body}`,
     });
@@ -386,7 +404,29 @@ async function track(env, r, label, sig, items) {
     });
     await remember(env, key, JSON.stringify({ issue: issue.number }));
   }
-  await remember(env, buildKey, "1");
+  await remember(env, older ? olderKey : buildKey, "1");
+}
+
+// True only when the released list holds both the report's build and the fix's,
+// the report's first; anything it can't read or place counts as false.
+async function predatesFix(env, r, issue, released) {
+  try {
+    const order = ((await released()) ?? "").toLowerCase().split(/\s+/);
+    const at = order.indexOf(r.app.commit?.toLowerCase().slice(0, 8));
+    if (at < 0) return false;
+    const since = new Date(Date.parse(issue.closed_at) - CLOSE_SLACK)
+      .toISOString()
+      .replace(/\.\d+Z$/, "Z");
+    const comments = await github(
+      env,
+      "GET",
+      `/issues/${issue.number}/comments?since=${since}&per_page=100`,
+    );
+    const fix = comments.map((c) => FIXED.exec(c.body)?.[1]).findLast(Boolean);
+    return !!fix && at < order.indexOf(fix.toLowerCase().slice(0, 8));
+  } catch {
+    return false;
+  }
 }
 
 function gone(e) {

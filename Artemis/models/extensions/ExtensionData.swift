@@ -50,7 +50,7 @@ nonisolated enum ExtensionData {
     // MARK: - Browsing data
 
     /// passwords and form data stay: the vault is the user's, not an extension's to wipe
-    private static let dataTypes: [String: [String]] = [
+    static let dataTypes: [String: [String]] = [
         "appcache": [WKWebsiteDataTypeOfflineWebApplicationCache],
         "cache": [WKWebsiteDataTypeDiskCache, WKWebsiteDataTypeMemoryCache, WKWebsiteDataTypeFetchCache],
         "cacheStorage": [WKWebsiteDataTypeFetchCache],
@@ -68,13 +68,24 @@ nonisolated enum ExtensionData {
         _ requested: [String], _ message: [String: Any], from store: WKWebsiteDataStore
     ) async -> Bool {
         let since = Date(timeIntervalSince1970: (message["since"] as? Double ?? 0) / 1000)
+        // Firefox's hostnames name hosts exactly, finer than a site's records: only cookies, of any age
+        if let named = message["hostnames"] {
+            guard let hosts = (named as? [String]).map({ Set($0.map { $0.lowercased() }) }), requested == ["cookies"],
+                since.timeIntervalSince1970 <= 0, message["origins"] == nil, message["excludeOrigins"] == nil
+            else { return false }
+            let jar = store.httpCookieStore
+            for cookie in await jar.allCookies() where hosts.contains(String(cookie.domain.lowercased().trimmingPrefix("."))) {
+                await jar.deleteCookie(cookie)
+            }
+            return true
+        }
         let types = Set(requested.flatMap { dataTypes[$0] ?? [] })
         guard !types.isEmpty else { return true }
-        let hosts = { (key: String) in
-            Set(((message[key] as? [String]) ?? []).compactMap { URL(string: $0)?.host() })
-        }
-        let only = hosts("origins"), except = hosts("excludeOrigins")
-        guard !only.isEmpty || !except.isEmpty else {
+        let hosts = { (key: String) in (message[key] as? [String]).map { Set($0.compactMap { URLComponents(string: $0)?.encodedHost?.lowercased() }) } }
+        // an empty `origins` names no site, so removes nothing; an empty `excludeOrigins` spares none
+        let only = hosts("origins"), except = hosts("excludeOrigins") ?? []
+        guard only?.isEmpty != true else { return true }
+        guard only != nil || !except.isEmpty else {
             await store.removeData(ofTypes: types, modifiedSince: since)
             return true
         }
@@ -84,7 +95,7 @@ nonisolated enum ExtensionData {
             hosts.contains { $0 == domain || $0.hasSuffix("." + domain) }
         }
         let records = await store.dataRecords(ofTypes: types).filter { record in
-            only.isEmpty ? !covers(except, record.displayName) : covers(only, record.displayName)
+            only.map { covers($0, record.displayName) } ?? !covers(except, record.displayName)
         }
         await store.removeData(ofTypes: types, for: records)
         return true

@@ -45,13 +45,11 @@ struct UrlField: View {
                 if tab?.isDevPage == true {
                     DevAddress(tab: tab, showsScheme: inToolbar)
                 } else {
-                    Text(Self.displayText(for: tab, full: inToolbar && showsFullURL))
-                        .font(.body)
-                        .foregroundStyle(ink.opacity(tab?.url == nil ? 0.45 : 0.9))
-                        .lineLimit(1)
-                        // a host cut short loses its start, never the registrable domain at its end
-                        .truncationMode(inToolbar && showsFullURL ? .tail : .head)
-                        .contentTransition(.opacity)
+                    // a host cut short loses its start, never the registrable domain at its end
+                    AddressText(tab: tab, full: inToolbar && showsFullURL, truncation: inToolbar && showsFullURL ? .tail : .head)
+                    .font(.body)
+                    .foregroundStyle(ink.opacity(tab?.url == nil ? 0.45 : 0.9))
+                    .contentTransition(.opacity)
                 }
             }
                 .frame(maxWidth: inToolbar ? nil : .infinity, alignment: .leading)
@@ -64,12 +62,17 @@ struct UrlField: View {
                 CardVaultButton(tab: tab, isOnScreen: tabManager.isSidebarSettled)
             }
             PinnedExtensionsBar()
-            if !inToolbar {
+            if !inToolbar, tab?.easelID == nil {
                 if let tab { CopyURLButton(tab: tab) }
-                SiteSettingsButton(tab: tab)
+                // an accessibility element built with no page keeps the whole pill's frame
+                SiteSettingsButton(tab: tab).id(tab == nil)
             }
         }
-        .modifier(PillChrome(hugs: inToolbar, endsInButton: !inToolbar || pinned))
+        .background(alignment: .trailing) {
+            // an easel has no site button; this one stays only to present extensions' popups
+            if !inToolbar, tab?.easelID != nil { SiteSettingsButton(tab: tab).opacity(0).allowsHitTesting(false).accessibilityHidden(true) }
+        }
+        .modifier(PillChrome(hugs: inToolbar, endsInButton: (!inToolbar && tab?.easelID == nil) || pinned))
         .alignmentGuide(.address) { $0[HorizontalAlignment.center] }
         // the whole pill is tappable, not just the text
         .contentShape(Rectangle())
@@ -85,7 +88,7 @@ struct UrlField: View {
                 }
                 .accessibilityElement()
                 .accessibilityLabel("Address")
-                .accessibilityValue(tab?.url?.absoluteString ?? "")
+                .accessibilityValue((Self.warnsNotSecure(tab) ? "Not Secure, " : "") + (Self.pageOrOpener(tab)?.absoluteString ?? ""))
                 .accessibilityAddTraits(.isButton)
                 .accessibilityAction { tabManager.editAddress() }
         }
@@ -109,8 +112,10 @@ struct UrlField: View {
         }
         // moving between sidebar and toolbar, the outgoing pill may leave after the new one lands
         .onDisappear { if alone || inToolbar == showsToolbar { tabManager.urlPillFrame = nil } }
-        // the address bar draws this pill's stand-in while it grows and shrinks
-        .opacity(tabManager.addressBarOrigin == nil ? 1 : 0)
+        // the address bar draws this pill's stand-in while it grows and shrinks; a pill brought back from 0
+        // gives Site settings an accessibility element spanning the pill, with no name for its focus
+        .opacity(tabManager.addressBarOrigin == nil ? 1 : 0.001)
+        .allowsHitTesting(tabManager.addressBarOrigin == nil)
         .animation(Motion.fade, value: tabManager.addressBarOrigin == nil)
     }
 
@@ -121,13 +126,31 @@ struct UrlField: View {
         tab?.pendingDialog?.url ?? tab?.requestedURL ?? tab?.url ?? tab?.lastAttemptedURL
     }
 
-    static func displayText(for tab: BrowserTab?, full: Bool = false) -> String {
-        // a popup's blank first page belongs to, and may be written by, the page that opened it
+    /// plain http, or https through a certificate exception, off this machine and its local network,
+    /// judged on the origin the pill names
+    static func warnsNotSecure(_ tab: BrowserTab?) -> Bool {
+        guard let tab, let url = pageOrOpener(tab).map(origin),
+            !URLInput.isLocal(url.host()?.lowercased() ?? "")
+        else { return false }
+        return url.scheme == "http" || url.scheme == "https" && url == tab.url && !tab.isSecure
+    }
+
+    /// a popup's blank first page belongs to, and may be written by, the page that opened it
+    private static func pageOrOpener(_ tab: BrowserTab?) -> URL? {
         let page = shownURL(for: tab)
         let opener = (page.map { $0.scheme == "about" } ?? true) ? tab?.openerOrigin.flatMap(URL.init(string:)) : nil
-        guard let url = opener ?? page else { return "Search or enter URL" }
-        // a blob: address is named by the origin that made it
-        let named = url.scheme == "blob" ? URL(string: String(url.absoluteString.dropFirst(5))) ?? url : url
+        return opener ?? page
+    }
+
+    /// a blob: address is named by the origin that made it
+    private static func origin(_ url: URL) -> URL {
+        url.scheme == "blob" ? URL(string: String(url.absoluteString.dropFirst(5))) ?? url : url
+    }
+
+    static func displayText(for tab: BrowserTab?, full: Bool = false) -> String {
+        guard let url = pageOrOpener(tab) else { return "Search or enter URL" }
+        if let tab, EaselPages.id(of: url) != nil { return tab.displayTitle }
+        let named = origin(url)
         guard let host = named.host() else { return "Search or enter URL" }
         if full {
             var parts = URLComponents(url: url, resolvingAgainstBaseURL: false)
@@ -197,10 +220,14 @@ struct ActionCapsule<Content: View>: View {
     @ViewBuilder let content: Content
 
     var body: some View {
-        HStack(spacing: 14) { content }
-            .padding(.horizontal, (SidebarMetrics.glassSide - 22) / 2)
-            .frame(height: SidebarMetrics.glassSide)
-            .chromeGlass(in: .capsule, interactive: true)
+        Group(subviews: content) { buttons in
+            HStack(spacing: 14) { ForEach(buttons) { $0 } }
+                .padding(.horizontal, (SidebarMetrics.glassSide - 22) / 2)
+                .frame(height: SidebarMetrics.glassSide)
+                .chromeGlass(in: .capsule, interactive: true)
+                // a button alone under glass as it is built keeps the glass's accessibility frame once others join
+                .id(buttons.map(\.id))
+        }
     }
 }
 
@@ -218,12 +245,12 @@ private struct ReaderButton: View {
                 Image(systemName: "doc.plaintext.fill")
                     .font(.system(size: 13, weight: .bold))
                     .foregroundStyle(ink.opacity(0.95))
-                    .frame(width: 22, height: 22)
-                    .background(UrlBarHighlight(fill: ink.opacity(0.16)))
-                    .contentShape(.capsule)
+                    .frame(width: SidebarMetrics.standard.rowHeight, height: SidebarMetrics.standard.rowHeight)
+                    .background(Circle().fill(ink.opacity(0.16)))
+                    .contentShape(.circle)
             }
-            .buttonStyle(.plain)
             .tooltip("Hide Reader", keys: ["⌘", "⇧", "R"])
+            .urlBarButton()
             .transition(Motion.grow(from: 0.8))
         }
     }
@@ -274,14 +301,14 @@ private struct PageTranslationButton: View {
                             .foregroundStyle(ink.opacity(isHovering ? 0.9 : 0.7))
                     }
                 }
-                .frame(width: 22, height: 22)
-                .background(UrlBarHighlight(fill: ink.opacity(isHovering ? 0.13 : 0)))
-                .contentShape(RoundedRectangle(cornerRadius: Radius.control, style: .continuous))
+                .frame(width: SidebarMetrics.standard.rowHeight, height: SidebarMetrics.standard.rowHeight)
+                .background(Circle().fill(ink.opacity(isHovering ? 0.13 : 0)))
+                .contentShape(.circle)
                 .animation(Motion.hover, value: isHovering)
             }
-            .buttonStyle(.plain)
             .onHover { isHovering = $0 }
             .tooltip(status, keys: tab.pageTranslation.isActive ? ["⌥", "⌘", "T"] : [])
+            .urlBarButton()
             .holdsSidebar(while: isShowingPanel)
             .popover(isPresented: $isShowingPanel, arrowEdge: .bottom) { panel }
             .transition(Motion.grow(from: 0.8))
@@ -349,9 +376,9 @@ private struct PasswordKeyButton: View {
                     // a waiting save offer stays lit
                     .modifier(ChromeButtonFace(isHovering: isHovering || tab.loginOffer != nil, boxSize: 22, inUrlBar: true))
             }
-            .buttonStyle(.plain)
             .onHover { isHovering = $0 }
             .tooltip(tab.loginOffer == nil ? "Passwords for this site" : "Save password")
+            .urlBarButton()
             .task(id: isOnScreen ? tab.loginOffer?.id : nil) {
                 guard isOnScreen, tab.loginOffer?.shown == false else { return }
                 tab.loginOffer?.shown = true
@@ -385,8 +412,8 @@ private struct AutofillOfferButton: View {
                     // a waiting offer stays lit
                     .modifier(ChromeButtonFace(isHovering: true, boxSize: 22, inUrlBar: true))
             }
-            .buttonStyle(.plain)
             .tooltip(offer.card == nil ? "Save address" : "Save card")
+            .urlBarButton()
             .task(id: isOnScreen ? offer.id : nil) {
                 guard isOnScreen, tab.autofillOffer?.shown == false else { return }
                 tab.autofillOffer?.shown = true
@@ -593,11 +620,13 @@ struct CopyURLButton: View {
                     inUrlBar: !standalone))
                 .animation(Motion.pop, value: copied)
         }
-        .buttonStyle(.plain)
-        .onHover { isHovering = $0 }
+        // a hover responder keeps its handler past a change of tab; a copied `State` written there
+        // never reaches the view
+        .onHover { [hover = $isHovering] in hover.wrappedValue = $0 }
         .disabled(url == nil)
         .opacity(url == nil ? 0.4 : 1)
         .tooltip(copied ? "Copied!" : "Copy URL")
+        .urlBarButton(!standalone)
         .accessibilityLabel("Copy URL")
         .task(id: copied) {
             guard copied else { return }
@@ -640,9 +669,10 @@ private struct SiteSettingsButton: View {
         } label: {
             SiteSettingsGlyph(mark: mark, isHovering: isHovering)
         }
-        .buttonStyle(.plain)
-        .onHover { isHovering = $0 }
+        // SwiftUI keeps this handler past a change of tab, so it holds no page
+        .onHover { [hover = $isHovering] in hover.wrappedValue = $0 }
         .tooltip("Site settings")
+        .urlBarButton()
         .accessibilityLabel("Site settings")
         .accessibilityValue(mark == nil ? "" : "Boost on")
         .accessibilityIdentifier("site-settings" + (mark.map { "-boost-\($0.rawValue)" } ?? ""))
@@ -669,7 +699,10 @@ private struct SiteSettingsButton: View {
             showProgrammaticPopup = programmaticPopup?.presentsPopup == true
         }
         .onChange(of: showProgrammaticPopup) { _, shown in
-            if !shown { programmaticPopup?.closePopup() }
+            guard !shown else { return }
+            // closePopup dereferences the context, which is gone once the extension unloads
+            if programmaticPopup?.webExtensionContext?.isLoaded == true { programmaticPopup?.closePopup() }
+            programmaticPopup = nil
         }
     }
 }
@@ -829,6 +862,7 @@ struct SiteSettingsPanel: View {
             .buttonStyle(.plain)
             .onHover { menuHover = $0 }
             .tooltip("More actions")
+            .accessibilityLabel("More actions")
             .popover(isPresented: $showActions, arrowEdge: .bottom) {
                 VStack(alignment: .leading, spacing: 2) {
                     if let tab, let host = tab.url?.host(), isTrustedManually {
@@ -1112,4 +1146,25 @@ private struct SidebarHold: ViewModifier {
                 if holding { tabManager.isSidebarPopoverOpen = false }
             }
     }
+}
+
+/// the pill's address, marked where `UrlField.warnsNotSecure` says; on a narrow pill the words give way, the mark stays
+struct AddressText: View {
+    let tab: BrowserTab?
+    var full = false
+    var truncation: Text.TruncationMode = .head
+
+    var body: some View {
+        let address = Text(UrlField.displayText(for: tab, full: full)).lineLimit(1)
+        if UrlField.warnsNotSecure(tab) {
+            ViewThatFits(in: .horizontal) {
+                HStack(spacing: 4) { mark; Text("Not Secure ·").accessibilityHidden(true); address }
+                HStack(spacing: 4) { mark; address.truncationMode(truncation) }
+            }
+        } else {
+            address.truncationMode(truncation)
+        }
+    }
+
+    private var mark: some View { Image(systemName: "exclamationmark.triangle.fill").accessibilityLabel("Not Secure") }
 }

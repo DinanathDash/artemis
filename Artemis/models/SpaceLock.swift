@@ -18,33 +18,49 @@ final class SpaceLock {
     private var unlocked: Set<UUID> = []
     /// spaces another device stopped locking: the lock comes off here at the next unlock
     var lockOffElsewhere: Set<UUID> = []
-    /// the system prompt deactivates the app; that must not relock what it is unlocking
-    @ObservationIgnored private var isAuthenticating = false
-    @ObservationIgnored private var observer: NSObjectProtocol?
+    @ObservationIgnored private var observers: [NSObjectProtocol] = []
 
     private init() {
-        observer = NotificationCenter.default.addObserver(
-            forName: NSApplication.didResignActiveNotification, object: nil, queue: .main
-        ) { _ in
-            MainActor.assumeIsolated {
-                guard !SpaceLock.shared.isAuthenticating else { return }
-                SpaceLock.shared.unlocked.removeAll()
-                let player = BrowserCore.shared.miniPlayer
-                if let tab = player.tab, tab.manager?.space(of: tab).map(SpaceLock.shared.isLocked) == true {
-                    player.exitIfActive(for: tab)
+        observers = [
+            NotificationCenter.default.addObserver(
+                forName: NSApplication.didResignActiveNotification, object: nil, queue: .main
+            ) { _ in
+                MainActor.assumeIsolated {
+                    guard !OwnerUnlock.isPrompting else { return }
+                    SpaceLock.shared.relock()
                 }
-                for manager in BrowserWindows.shared.allManagers {
-                    if manager.currentSpace.requiresUnlock { manager.closePeek() }
-                    for space in manager.spaces + [manager.currentSpace] where space.requiresUnlock {
-                        for page in space.tabs.compactMap(\.madeWebView) {
-                            AddonPlugins.shared.locked(page)
-                            page.isInspectable = false
-                        }
-                    }
+            },
+            // under an owner sheet, another app with a Dock tile taking focus locks; the sheet's own agent has none
+            NSWorkspace.shared.notificationCenter.addObserver(
+                forName: NSWorkspace.didActivateApplicationNotification, object: nil, queue: .main
+            ) { note in
+                let app = note.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication
+                let other = app.map { $0.activationPolicy == .regular && $0.processIdentifier != getpid() } ?? false
+                MainActor.assumeIsolated {
+                    if other, OwnerUnlock.isPrompting { SpaceLock.shared.relock() }
                 }
-                BrowserWindows.shared.current?.offerHandoff()
+            },
+        ]
+    }
+
+    /// locks every space again, as when the app loses focus
+    func relock() {
+        unlocked.removeAll()
+        let player = BrowserCore.shared.miniPlayer
+        if let tab = player.tab, tab.manager?.space(of: tab).map(isLocked) == true {
+            player.exitIfActive(for: tab)
+        }
+        for manager in BrowserWindows.shared.allManagers {
+            if manager.currentSpace.requiresUnlock { manager.closePeek() }
+            if manager.easelCaptureDraft?.space.requiresUnlock == true { manager.endEaselCapture() }
+            for space in manager.spaces + [manager.currentSpace] where space.requiresUnlock {
+                for page in space.tabs.compactMap(\.madeWebView) {
+                    AddonPlugins.shared.locked(page)
+                    page.isInspectable = false
+                }
             }
         }
+        BrowserWindows.shared.current?.offerHandoff()
     }
 
     func isLocked(_ space: Space) -> Bool { space.requiresUnlock && !unlocked.contains(space.id) }
@@ -61,6 +77,8 @@ final class SpaceLock {
     func requireUnlock(for space: Space) {
         space.requiresUnlock = true
         unlocked.insert(space.id)
+        UserScriptWorld.reopen()
+        Task { await BrowserCore.shared.profile(of: space).forgetPageText(visitedIn: [space.id]) }
     }
 
     /// a space locked right now keeps its lock unless the owner passes the check
@@ -81,23 +99,24 @@ final class SpaceLock {
         for space in incognitoSpaces {
             if on { requireUnlock(for: space) } else { space.requiresUnlock = false }
         }
+        if !on { UserScriptWorld.reopen() }
     }
 
-    /// true once `space` is open, asking the owner only while it is locked
+    /// true once `space` is open, asking the owner while it is locked, or `again` while open too
     @discardableResult
-    func unlock(_ space: Space, to reason: String? = nil) async -> Bool {
-        guard isLocked(space) else { return true }
-        guard !isAuthenticating else { return false }
-        isAuthenticating = true
-        defer { isAuthenticating = false }
+    func unlock(_ space: Space, to reason: String? = nil, again: Bool = false) async -> Bool {
+        guard again || isLocked(space) else { return true }
         let isIncognito = incognitoSpaces.contains { $0 === space }
         let reason = reason ?? (isIncognito ? "open your incognito window" : "open the \u{201C}\(space.name)\u{201D} space")
-        guard await OwnerUnlock.check(reason) else { return false }
+        guard !OwnerUnlock.isPrompting, await OwnerUnlock.check(reason) else { return false }
+        guard isLocked(space) else { return true }
         unlocked.insert(space.id)
+        UserScriptWorld.reopen()
         if lockOffElsewhere.remove(space.id) != nil {
             space.requiresUnlock = false
             BrowserWindows.shared.mainManagers.first?.scheduleSave()
         }
+        for manager in BrowserWindows.shared.allManagers where manager.currentSpace === space { manager.prepareCurrentSpace() }
         BrowserWindows.shared.current?.offerHandoff()
         LiveRefresh.shared.reschedule()
         return true

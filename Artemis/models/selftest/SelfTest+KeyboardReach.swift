@@ -11,6 +11,10 @@ extension SelfTest {
     /// click does; with it off Tab passes them by. The setting is switched for this process only
     static func testKeyboardReach(manager: TabManager) async {
         manager.isSidebarCollapsed = false
+        // the address pill these records read sits in the sidebar only while the toolbar is off
+        let toolbar = UserDefaults.standard.object(forKey: BrowserToolbar.shownKey)
+        UserDefaults.standard.set(false, forKey: BrowserToolbar.shownKey)
+        defer { UserDefaults.standard.set(toolbar, forKey: BrowserToolbar.shownKey) }
         let run = UUID().uuidString.prefix(4)
         func open(_ title: String) async -> BrowserTab {
             let tab = manager.newTab(url: nil, select: false)
@@ -24,6 +28,9 @@ extension SelfTest {
         let row = await open("KB Row \(run)")
         let filed = await open("KB Filed \(run)")
         let pinned = await open("KB Pinned \(run)")
+        // the url bar's buttons are live only for a page with an address
+        let shown = await open("KB Shown \(run)")
+        manager.selectedTabID = shown.id
         manager.togglePin(pinned)
         pinned.pinnedURL = URL(string: "data:text/html,%3Ctitle%3EKB%20Home%20\(run)%3C/title%3E")
         let folder = manager.newFolder(with: [filed])
@@ -33,7 +40,7 @@ extension SelfTest {
             if manager.essentials.contains(where: { $0.id == favourite.id }) { manager.removeEssential(favourite) }
             if let folder { manager.closeFolder(folder) }
             if pinned.isPinned { manager.togglePin(pinned) }
-            for tab in [row, favourite, pinned] where manager.currentSpace.tabs.contains(where: { $0.id == tab.id }) {
+            for tab in [row, favourite, pinned, shown] where manager.currentSpace.tabs.contains(where: { $0.id == tab.id }) {
                 manager.close(tab)
             }
         }
@@ -103,6 +110,63 @@ extension SelfTest {
         record("keyboard reach: Tab reaches a pinned row", on.contains(pinned.badgedTitle), trail)
         record("keyboard reach: Tab reaches a favourite tile", on.contains(favourite.badgedTitle), trail)
         record("keyboard reach: Tab reaches a folder row", on.contains(folder?.name ?? "-"), trail)
+        record(
+            "keyboard reach: Tab reaches the url bar's Copy URL and Site settings",
+            on.contains("Copy URL") && on.contains("Site settings"), trail)
+        func frames(_ label: String, in node: NSObject, _ depth: Int = 0) -> [NSRect] {
+            guard depth < 40, !(node is WKWebView) else { return [] }
+            if ax(node, "accessibilityLabel") as? String == label {
+                return [(ax(node, "accessibilityFrame") as? NSValue)?.rectValue ?? .zero]
+            }
+            return (ax(node, "accessibilityChildren") as? [Any] ?? []).compactMap { $0 as? NSObject }
+                .flatMap { frames(label, in: $0, depth + 1) }
+        }
+        /// labels of what accessibility finds at a frame's centre, then of its parents
+        func found(at frame: NSRect) -> [String] {
+            var hit = window.accessibilityHitTest(NSPoint(x: frame.midX, y: frame.midY)) as? NSObject
+            var labels: [String] = []
+            while let element = hit, labels.count < 3 {
+                labels.append(ax(element, "accessibilityLabel") as? String ?? "")
+                hit = ax(element, "accessibilityParent") as? NSObject
+            }
+            return labels
+        }
+        func own(_ frames: [NSRect]) -> Bool {
+            !frames.isEmpty && frames.allSatisfy { $0.width > 0 && $0.width <= 40 && found(at: $0).contains("Site settings") }
+        }
+        let site = frames("Site settings", in: window)
+        record(
+            "keyboard reach: Site settings' element is its own button, not the whole address pill",
+            own(site), "\(site) finds \(site.map(found))")
+        let board = NSPasteboard.general
+        let clipboard = (board.pasteboardItems ?? []).map { item in
+            let kept = NSPasteboardItem()
+            for type in item.types { item.data(forType: type).map { _ = kept.setData($0, forType: type) } }
+            return kept
+        }
+        let count = board.changeCount
+        let atCopy = await tab(to: "Copy URL")
+        await key(" ", 49)
+        await settle(.seconds(2)) { board.changeCount != count }
+        let copied = board.string(forType: .string) == shown.url?.absoluteString
+        board.clearContents()
+        board.writeObjects(clipboard)
+        record(
+            "keyboard reach: Space on a focused Copy URL copies the page's address", atCopy && copied,
+            "landed \(atCopy), copied \(copied)")
+        // the pill hides while the address bar grown from it is up
+        manager.editAddress()
+        await settle(.seconds(2)) { manager.addressBarOrigin != nil }
+        try? await Task.sleep(for: .milliseconds(900))
+        manager.isCommandBarVisible = false
+        await settle(.seconds(3)) { manager.addressBarOrigin == nil }
+        try? await Task.sleep(for: .milliseconds(600))
+        let named = await tab(to: "Site settings")
+        let width = (ax(NSApp, "accessibilityFocusedUIElement") as? NSObject)
+            .flatMap { ax($0, "accessibilityFrame") as? NSValue }?.rectValue.width ?? 0
+        record(
+            "keyboard reach: once the address bar closes, Tab still names Site settings", named,
+            "named \(named), \(width) pt wide")
 
         let landed = await tab(to: row.badgedTitle)
         await key(" ", 49)
@@ -146,6 +210,134 @@ extension SelfTest {
         record(
             "keyboard reach: with keyboard navigation off, Tab lands on no row",
             !NSApp.isFullKeyboardAccessEnabled && !names.contains(where: off.contains), "\(Array(off.prefix(10)))")
+
+        // the toolbar's buttons, first built while a locked space shows no page
+        manager.currentSpace.requiresUnlock = true
+        try? await Task.sleep(for: .milliseconds(300))
+        UserDefaults.standard.set(true, forKey: BrowserToolbar.shownKey)
+        try? await Task.sleep(for: .milliseconds(800))
+        let locked = frames("Site settings", in: window), lockedFound = locked.map(found)
+        let lockedOwn = manager.unlockedContentTab == nil && own(locked)
+        manager.currentSpace.requiresUnlock = false
+        try? await Task.sleep(for: .milliseconds(800))
+        // buttons join and leave the capsule, so a frame kept from an earlier set of them would show
+        var steps: [String] = []
+        func apart(_ labels: [String]) async -> Bool {
+            try? await Task.sleep(for: .milliseconds(600))
+            let placed = labels.map { frames($0, in: window) }
+            let ok = placed.allSatisfy { $0.count == 1 && $0[0].width <= 40 }
+                && zip(labels, placed).allSatisfy { label, frames in found(at: frames[0]).first == label }
+                && Set(placed.map { "\($0)" }).count == labels.count
+            steps.append("\(ok ? "" : "BAD ")\(zip(labels, placed).map { "\($0) \($1)" })")
+            return ok
+        }
+        manager.toggleCardVault()
+        var apartAll = await apart(["Payment Card Vault", "Site settings"])
+        manager.unlockedContentTab?.loginOffer = LoginOffer(origin: "https://example.test", username: "lab", password: "lab", replacing: nil, shown: true)
+        apartAll = await apart(["Save password", "Payment Card Vault", "Site settings"]) && apartAll
+        manager.unlockedContentTab?.loginOffer = nil
+        apartAll = await apart(["Payment Card Vault", "Site settings"]) && apartAll
+        manager.isCardVaultOpen = false
+        apartAll = await apart(["Site settings"]) && apartAll
+        await testCapsulePanels(manager: manager, window: window)
+        UserDefaults.standard.set(false, forKey: BrowserToolbar.shownKey)
+        try? await Task.sleep(for: .milliseconds(500))
+        record(
+            "keyboard reach: in the toolbar too, each button in the capsule is its own element as others join and leave",
+            lockedOwn && apartAll, "\(steps.joined(separator: "; ")), \(locked) while locked finds \(lockedFound)")
+    }
+
+    /// with the toolbar up and Site settings alone in its capsule: what is open in the capsule stays open
+    /// as buttons join and leave it
+    private static func testCapsulePanels(manager: TabManager, window: NSWindow) async {
+        guard let tab = manager.unlockedContentTab else { return record("keyboard reach: capsule panels need a page", false) }
+        func ax(_ element: NSObject, _ key: String) -> Any? { element.responds(to: Selector(key)) ? element.value(forKey: key) : nil }
+        func press(_ label: String, in node: NSObject, _ depth: Int = 0) -> Bool {
+            guard depth < 40, !(node is WKWebView) else { return false }
+            if ax(node, "accessibilityLabel") as? String == label, node.responds(to: Selector(("accessibilityPerformPress"))) {
+                _ = node.perform(Selector(("accessibilityPerformPress")))
+                return true
+            }
+            return (ax(node, "accessibilityChildren") as? [Any] ?? []).compactMap { $0 as? NSObject }
+                .contains { press(label, in: $0, depth + 1) }
+        }
+        func popover() -> NSWindow? { NSApp.windows.first { $0.isVisible && $0.className.contains("Popover") } }
+        func login(_ shown: Bool) -> LoginOffer {
+            LoginOffer(origin: "https://example.test", username: "lab", password: "lab", replacing: nil, shown: shown)
+        }
+        /// the popover up after `change`: closed, the one up before, or another
+        func step(_ label: String, _ change: () -> Void) async -> String {
+            let before = popover()
+            change()
+            try? await Task.sleep(for: .milliseconds(700))
+            let after = popover()
+            return "\(label) \(after == nil ? "closed" : after === before ? "same" : "reopened")"
+        }
+        func closeAll() async {
+            tab.loginOffer = nil
+            tab.autofillOffer = nil
+            await settle(.seconds(2)) { popover() == nil }
+            popover()?.close()
+            try? await Task.sleep(for: .milliseconds(300))
+        }
+
+        // Site settings' panel, through 1→2→3→2→1 buttons
+        let pressed = press("Site settings", in: window)
+        await settle(.seconds(2)) { popover() != nil }
+        var site = [await step("1→2") { tab.loginOffer = login(true) }]
+        site.append(await step("2→3") { tab.autofillOffer = AutofillOffer(shown: true) })
+        site.append(await step("3→2") { tab.autofillOffer = nil })
+        site.append(await step("2→1") { tab.loginOffer = nil })
+        _ = press("Site settings", in: window)
+        await closeAll()
+        record(
+            "keyboard reach: a Site settings panel stays open, the same popover, as buttons join and leave the toolbar's capsule",
+            pressed && site.allSatisfy { $0.hasSuffix("same") },
+            "pressed \(pressed): \(site.joined(separator: ", "))")
+
+        // a Save password prompt shown on its own, then another button joins
+        tab.loginOffer = login(false)
+        await settle(.seconds(2)) { popover() != nil }
+        let prompted = popover() != nil
+        let joined = await step("another joins") { tab.autofillOffer = AutofillOffer(shown: true) }
+        await closeAll()
+        record(
+            "keyboard reach: an auto-shown Save password prompt is still up once another button joins the capsule",
+            prompted && joined.hasSuffix("same"), "prompted \(prompted), \(joined)")
+
+        // an extension's own popup, presented from Site settings, as the first page button joins
+        let probe = FileManager.default.temporaryDirectory
+            .appendingPathComponent("selftest-capsuleprobe-\(UUID().uuidString)", isDirectory: true)
+        try? FileManager.default.createDirectory(at: probe, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: probe) }
+        try? JSONSerialization.data(withJSONObject: [
+            "manifest_version": 3, "name": "Artemis Capsule Probe", "version": "1.0", "action": ["default_popup": "popup.html"],
+        ]).write(to: probe.appendingPathComponent("manifest.json"))
+        try? "<html><body>capsule</body></html>".write(to: probe.appendingPathComponent("popup.html"), atomically: true, encoding: .utf8)
+        let extensions = ExtensionManager.shared
+        for stale in extensions.installed where stale.name == "Artemis Capsule Probe" { extensions.remove(stale) }
+        if let ext = try? await extensions.installFromDisk(probe) {
+            let wasOn = extensions.isMasterEnabled
+            extensions.isMasterEnabled = true
+            extensions.setEnabled(ext, true)
+            await settle { ext.context(in: manager.currentProfile.id).isLoaded }
+            func popupShown() -> Bool { extensions.action(for: ext)?.loadedPopupWebView?.window?.isVisible == true }
+            extensions.pendingPopup = .init(extensionID: ext.id)
+            await settle(.seconds(5)) { popupShown() }
+            let presented = popupShown()
+            let popupStep = await step("1→2") { tab.loginOffer = login(true) }
+            await settle(.seconds(3)) { popupShown() }
+            let kept = popupShown()
+            extensions.action(for: ext)?.closePopup()
+            await closeAll()
+            extensions.remove(ext)
+            extensions.isMasterEnabled = wasOn
+            record(
+                "keyboard reach: an extension's popup presented from Site settings is still up once a page button joins",
+                presented && kept, "presented \(presented), \(popupStep), shown after \(kept)")
+        } else {
+            record("keyboard reach: the capsule probe extension installs", false)
+        }
     }
 
     /// HIToolbox's cached keyboard-navigation setting, which every key-view loop reads: bit 1 is the setting, the next

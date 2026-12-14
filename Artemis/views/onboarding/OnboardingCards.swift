@@ -12,7 +12,7 @@ struct OnboardingCards: View {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @AppStorage(AppIconChoice.storageKey) private var icon = AppIconChoice.bundled
     @AppStorage(BrowserToolbar.shownKey) private var showsToolbar = false
-    @AppStorage(Intelligence.tidyTitlesKey) private var tidiesNames = false
+    @AppStorage(IntelligenceKeys.tidyTitles) private var tidiesNames = false
     @State private var step = Step.bringAlong
     @State private var isForward = true
     @State private var browsers: [ImportedBrowser]?
@@ -25,7 +25,7 @@ struct OnboardingCards: View {
     @State private var picked: Set<String> = []
     @State private var starters: Set<String> = []
     @State private var isDefault = DefaultBrowser.isArtemis
-    @State private var canTidy = Intelligence.isReady && Addons.shared.installed.contains(.intelligence)
+    @State private var canTidy = (Addons.intelligence?.isReady ?? false) && Addons.shared.installed.contains(.intelligence)
     @State private var wanted = Addons.added
     /// the profile the cards set up, held from the start, as an import may switch to another
     @State private var profile: Profile
@@ -103,11 +103,14 @@ struct OnboardingCards: View {
 
     private static var search: Task<[ImportedBrowser], Never>?
 
-    /// starts the search for other browsers' data once, so the first card has it by the time it shows
+    /// starts the search for other browsers' data once, so the first card has it by the time it shows; the likeliest first
     @discardableResult
     static func lookForBrowsers() -> Task<[ImportedBrowser], Never> {
         if let search { return search }
-        let started = Task.detached(priority: .utility) { Importers.detect(home: .homeDirectory) }
+        let started = Task.detached(priority: .utility) {
+            let found = Importers.detect(home: .homeDirectory)
+            return ImportModel.preferred(found).map { first in [first] + found.filter { $0.id != first.id } } ?? found
+        }
         search = started
         return started
     }
@@ -146,7 +149,7 @@ struct OnboardingCards: View {
                         .foregroundStyle(.secondary)
                 }
                 Button(browsers?.first.map { "Import from \($0.name)…" } ?? "Import…") {
-                    ImportModel.open(in: tabManager)
+                    ImportModel.open(in: tabManager, found: browsers)
                 }
                 .buttonStyle(.glass)
                 .controlSize(.large)
@@ -477,8 +480,7 @@ struct OnboardingCards: View {
 
     /// the search engine host set in the Chromium profile of the browser they use, when it names one
     nonisolated private static func searchHost(in browsers: [ImportedBrowser]) -> (host: String, browser: String)? {
-        let usual = URL(string: "https://example.com").flatMap { NSWorkspace.shared.urlForApplication(toOpen: $0) }.flatMap { Bundle(url: $0)?.bundleIdentifier }
-        guard let browser = browsers.first(where: { $0.bundleID == usual }) ?? browsers.first,
+        guard let browser = browsers.first,
             let profile = browser.profiles.first(where: \.isDefault) ?? browser.profiles.first,
             let data = try? Data(contentsOf: profile.folder.appending(path: "Preferences")),
             let prefs = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
@@ -746,8 +748,8 @@ private struct WindowSketch: View {
                 .padding(10)
                 .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
             }
-            .background(RoundedRectangle(cornerRadius: Radius.field).fill(fill))
-            .clipShape(.rect(cornerRadius: Radius.field))
+            .background(RoundedRectangle(cornerRadius: Radius.inner(Radius.card, padding: 10)).fill(fill))
+            .clipShape(.rect(cornerRadius: Radius.inner(Radius.card, padding: 10)))
         }
         .padding(10)
         .frame(width: 230, height: 190)

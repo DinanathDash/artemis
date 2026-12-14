@@ -86,7 +86,6 @@ extension SelfTest {
         try? await Task.sleep(for: .milliseconds(500))
         record("notifications: a page claiming a click prompts nobody", !asked())
 
-        await SelfTest.settle { tab.webView.window != nil }
         await pressNatively(on: tab.webView)
         _ = try? await tab.webView.callAsyncJavaScript(
             "Notification.requestPermission().then(p => { window.__asked = p; })",

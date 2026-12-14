@@ -294,6 +294,7 @@ extension Updates: @preconcurrency SPUUpdaterDelegate {
     }
 
     func updater(_ updater: SPUUpdater, didFinishUpdateCycleFor updateCheck: SPUUpdateCheck, error: Error?) {
+        if let error = error as NSError?, error.code != Int(SUError.noUpdateError.rawValue) { debugLog("update check failed: \(error)") }
         dismissUpdateInstallation()
     }
 }

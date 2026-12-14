@@ -19,6 +19,7 @@ struct BrowserWindowRoot: View {
             .environment(manager.tooltipState)
             .background(WindowBinder(manager: manager))
             .onAppear { IncognitoWindow.openWindow = openWindow }
+            .onChange(of: manager.selectedSpaceID, initial: true) { NSApp.invalidateRestorableState() }
     }
 }
 

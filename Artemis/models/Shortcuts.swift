@@ -71,8 +71,8 @@ struct KeyCombo: Hashable {
 enum ShortcutCommand: String, CaseIterable, Identifiable {
     case about, checkUpdates = "check-updates", gift, feedback
     case newTab, newWindow, incognito, close, closeWindow, reopenClosed = "reopen-closed", pin, duplicate
-    case clearToday = "clear-today", openFile, copyURL = "copy-url", copyMarkdown = "copy-markdown", openLocation
-    case find, findNext, findPrevious, askPage, agent, exportBackup, restoreBackup, importBookmarks, importArc
+    case clearToday = "clear-today", sortTabs = "sort-tabs", openFile, copyURL = "copy-url", copyMarkdown = "copy-markdown", openLocation
+    case find, findNext, findPrevious, askPage, agent, exportBackup, restoreBackup
     case importBrowser = "import", print, exportPDF = "export-pdf", exportArchive = "export-archive"
     case capture, captureVisible = "capture-visible", captureFull = "export-image", installApp
     case pasteMatch, cardVault = "card-vault"
@@ -111,6 +111,7 @@ enum ShortcutCommand: String, CaseIterable, Identifiable {
         case .pin: ("Pin Tab", .file, "⌘D")
         case .duplicate: ("Duplicate Tab", .file, nil)
         case .clearToday: ("Clear Today's Tabs", .file, "⇧⌘K")
+        case .sortTabs: ("Tidy Tabs", .file, "⌃⌘K")
         case .openFile: ("Open File…", .file, "⌘O")
         case .copyURL: ("Copy Page Link", .file, "⇧⌘C")
         case .copyMarkdown: ("Copy Page Link as Markdown", .file, "⌥⇧⌘C")
@@ -122,8 +123,6 @@ enum ShortcutCommand: String, CaseIterable, Identifiable {
         case .agent: ("Ask Agent…", .file, "⌃⌘A")
         case .exportBackup: ("Export Backup…", .file, nil)
         case .restoreBackup: ("Restore from Backup…", .file, nil)
-        case .importBookmarks: ("Import Bookmarks…", .file, nil)
-        case .importArc: ("Import from Arc…", .file, nil)
         case .importBrowser: ("Import from Browser…", .file, nil)
         case .print: ("Print…", .file, "⌘P")
         case .exportPDF: ("Export Page as PDF", .file, nil)

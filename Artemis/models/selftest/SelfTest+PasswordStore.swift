@@ -8,6 +8,7 @@ import ArtemisKit
 import AVFoundation
 import CommonCrypto
 import Compression
+import CoreImage
 import CoreLocation
 import CryptoKit
 import JavaScriptCore
@@ -23,6 +24,23 @@ import WebKit
 
 extension SelfTest {
     static func testPasswordStore() async {
+        let link = "otpauth://totp/Lab:ada?secret=JBSWY3DPEHPK3PXP"
+        let qr = CIFilter(name: "CIQRCodeGenerator", parameters: ["inputMessage": Data(link.utf8)])?.outputImage?
+            .transformed(by: CGAffineTransform(scaleX: 8, y: 8))
+        let picture = qr.flatMap { qr in
+            let frame = qr.extent.insetBy(dx: -40, dy: -40)
+            return CIContext().createCGImage(qr.composited(over: CIImage(color: .white).cropped(to: frame)), from: frame)
+        }
+        if let picture {
+            record("passwords: a verification-code QR code scans to its link", (try? PasswordsSettings.oneTimeCodeQR(in: picture)) == link)
+            PasswordsSettings.tabReadFailure = CocoaError(.featureUnsupported)
+            var scanned = "threw"
+            do { scanned = "\(try await PasswordsSettings.oneTimeCodeQR(in: WKWebView()) as Any)" } catch {}
+            PasswordsSettings.tabReadFailure = nil
+            record("passwords: a tab the QR scan can't capture says so, not that no page or code is showing", scanned == "threw", scanned)
+        } else {
+            record("passwords: a drawn QR code", false)
+        }
         let strong = PasswordPage.strongPassword()
         record(
             "passwords: a strong password is 20 characters of four classes",
@@ -129,6 +147,14 @@ extension SelfTest {
             PwnedPasswords.count(of: "ABC12", in: "0018A45C4D1DEF81644B54AB7F969B88D65:0\r\nABC12:42\r\n") == 42
                 && PwnedPasswords.count(of: "0018A45C4D1DEF81644B54AB7F969B88D65", in: "0018A45C4D1DEF81644B54AB7F969B88D65:0") == 0
                 && PwnedPasswords.count(of: "FFF", in: "ABC12:42") == 0)
+        let unparsed = [
+            PwnedPasswords.count(of: "ABC12", in: "<html><body>Sign in to the Wi-Fi</body></html>"),
+            PwnedPasswords.count(of: "ABC12", in: "0018A45C4D1DEF81644B54AB7F969B88D65:0\r\nABC12:lots\r\n"),
+            PwnedPasswords.count(of: "ABC12", in: ""),
+        ]
+        record(
+            "passwords: a leak-check reply that doesn't parse is a failed check, not 0 leaks",
+            unparsed.allSatisfy { $0 == nil }, "\(unparsed)")
         record(
             "passwords: strength rates words and runs below random characters",
             PasswordStrength("greentea-") == .weak && PasswordStrength("password1234") == .weak
@@ -210,6 +236,43 @@ extension SelfTest {
             first?.added == 1 && first?.skipped == 1 && again?.added == 0 && again?.skipped == 2,
             "first \(String(describing: first)), again \(String(describing: again))")
         record("passwords: an unrecognised CSV is refused", await store.importCSV("a,b\n1,2\n", into: Profile.defaultID) == nil)
+
+        // the person saves, then deletes, a login while an import is writing
+        let midOrigin = "https://midway.selftest.example"
+        let importing = { (origin: String) in
+            PasswordStore.ImportEntry(origin: origin, username: name, password: "imported", code: nil, title: nil, notes: nil, modified: nil)
+        }
+        let racing = await store.importEntries([importing(midOrigin)], into: Profile.defaultID) { at in
+            if at == 0 { Task { store.save(origin: midOrigin, username: name, password: "typed", in: Profile.defaultID) } }
+        }
+        let twins = store.logins.filter { $0.origin == midOrigin && $0.username == name }.count
+        // the first is deleted during its own write, the second before its write
+        let deleted = [8443, 7443].map { store.save(origin: "\(midOrigin):\($0)", username: name, password: "typed", in: Profile.defaultID) }
+        _ = await store.importEntries(deleted.map { importing($0.origin) }, into: Profile.defaultID) { at in
+            if at == 0 { Task { for login in deleted { store.delete(login) } } }
+        }
+        let orphaned = deleted.contains { Keychain.secret(Keychain.passwords, $0.id.uuidString) != nil }
+        let readded = deleted.filter { gone in store.logins.contains { $0.origin == gone.origin && $0.username == name } }.count
+        for login in store.logins where login.origin.hasPrefix(midOrigin) && login.username == name { store.delete(login) }
+        record(
+            "passwords: a login saved during an import isn't doubled, and one deleted is added again, not written back under its old id",
+            twins == 1 && racing?.kept.count == 1 && racing?.added == 0 && !orphaned && readded == 2,
+            "\(twins) logins, \(String(describing: racing)), orphaned \(orphaned), re-added \(readded)")
+
+        // the person renames the login an import is writing over
+        let renameOrigin = "https://renamed.selftest.example"
+        let renamed = store.save(origin: renameOrigin, username: name, password: "typed", in: Profile.defaultID)
+        let renaming = await store.importEntries([importing(renameOrigin)], into: Profile.defaultID, replacing: true) { at in
+            if at == 0 { Task { store.edit(renamed, username: "\(name)-renamed", password: nil) } }
+        }
+        let afterRename = store.logins.filter { $0.origin == renameOrigin }
+        let renamedSecret = Keychain.secret(Keychain.passwords, renamed.id.uuidString).map { String(decoding: $0, as: UTF8.self) }
+        for login in afterRename { store.delete(login) }
+        record(
+            "passwords: a login renamed while an import writes over it takes the write as an update, with no second login",
+            afterRename.map(\.id) == [renamed.id] && afterRename.first?.username == "\(name)-renamed"
+                && renamedSecret == "imported" && renaming?.updated == 1 && renaming?.added == 0,
+            "\(afterRename.map { "\($0.username)" }), secret \(renamedSecret ?? "none"), \(String(describing: renaming))")
 
         // RFC 6238 appendix B, and the shapes a setup key arrives in
         let rfc = "GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ"
@@ -317,6 +380,17 @@ extension SelfTest {
                 && !gets("http://shop.selftest.example") && !gets("http://localhost.selftest.example")
                 && !gets("https://shop.selftest.example", under: "http://shop.selftest.example"),
             "https \(gets("https://shop.selftest.example")) http \(gets("http://shop.selftest.example"))")
+        store.recipeFilled(on: "www.paypal.com", in: Profile.defaultID)
+        let aped = ["pay-pal.com", "paypal.ws", "login.paypal.co.ve"]
+        let named = aped.map { store.offer([gated], on: $0, in: Profile.defaultID) }
+        let own = store.offer([gated], on: "www.paypal.com", in: Profile.defaultID)
+        let unrelated = store.offer([gated], on: "selftest.example", in: Profile.defaultID)
+        record(
+            "passwords: a site imitating one a recipe was filled on is named and offered no recipe; the site itself keeps it",
+            named.allSatisfy { $0.recipes.isEmpty && $0.lookalike == "paypal.com" }
+                && own.recipes.count == 1 && own.lookalike == nil && unrelated.recipes.count == 1 && unrelated.lookalike == nil,
+            zip(aped, named).map { "\($0)=\($1.lookalike ?? "nil")/\($1.recipes.count)" }.joined(separator: " "))
+        UserDefaults.standard.removeObject(forKey: "passwordRecipeSites." + Profile.defaultID.uuidString)
         store.delete(gated)
         let bank = store.save(origin: "https://artemisbank.com", username: "selftest-lookalike", password: "x", in: Profile.defaultID)
         let fakes = [

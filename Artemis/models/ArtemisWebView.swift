@@ -238,9 +238,9 @@ final class ArtemisWebView: WKWebView {
             + "(document.activeElement) || getSelection().toString()"
         evaluateJavaScript(js) { [weak self] result, _ in
             guard let text = (result as? String)?.trimmingCharacters(in: .whitespacesAndNewlines), !text.isEmpty,
-                let url = URLInput.searchURL(for: text)
+                let url = URLInput.searchURL(for: text), let tab = self?.owningTab
             else { return }
-            _ = self?.owningTab?.manager?.newTab(url: url, opensBar: false)
+            tab.manager?.openLink(url, as: .foregroundTab, from: tab)
         }
     }
 

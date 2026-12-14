@@ -47,7 +47,7 @@ extension SelfTest {
         let probe = #"""
         (async () => {
           const api = globalThis.browser ?? globalThis.chrome;
-          const report = { artemisCompat: "probe.report" };
+          const report = { artemisCompat: "probe.report", where: "background" };
           const attempt = async (name, fn) => {
             try { report[name] = await fn(); } catch (e) { report[name] = "THREW: " + e.message; }
           };
@@ -152,9 +152,18 @@ extension SelfTest {
               if (id === undefined) resolve("undefined-id");
             } catch (e) { resolve("THREW: " + e.message); }
           }));
+          await attempt("menusMissing", async () => {
+            const updated = await api.contextMenus.update("no-such-item", { title: "x" }).then(() => "resolved", (e) => e.message);
+            const removed = await new Promise((resolve) => api.contextMenus.remove("no-such-item",
+              () => resolve(chrome.runtime.lastError ? chrome.runtime.lastError.message : "ok")));
+            return updated + " | " + removed;
+          });
           report.windowsGetAll = await api.windows.getAll({}).then(
             (w) => `array:${w.length}`, (e) => "THREW: " + e.message);
           await attempt("setBadgeText", () => api.action.setBadgeText({ text: "7" }).then(() => "ok"));
+          // a closed loopback port: only the network may refuse it, never the shim's fetch wrapper
+          await attempt("fetchRequestBody", () => fetch(new Request("http://127.0.0.1:9/", { method: "POST", body: "x" }))
+            .then((r) => "status " + r.status, (e) => "refused: " + e.message));
           api.runtime.sendNativeMessage("app.artemis.compat", report);
 
           // slow follow-up, its own report: does a background fetch to a host-permitted URL
@@ -313,7 +322,7 @@ extension SelfTest {
             // the default profile only: each profile runs its own background page, and a report names none
             manager.setEnabled(ext, true, in: Profile.defaultID)
             // give the background a beat to run and report
-            for _ in 0..<40 where ExtensionProxyBridge.shared.probeReports.isEmpty {
+            for _ in 0..<40 where !ExtensionProxyBridge.shared.probeReports.contains(where: { $0["where"] as? String == "background" }) {
                 try? await Task.sleep(for: .milliseconds(100))
             }
             // drive a page load so the content script injects and reports; registration lands a
@@ -373,10 +382,7 @@ extension SelfTest {
             }
 
             guard let report = ExtensionProxyBridge.shared.probeReports
-                .first(where: { report in
-                    let kind = report["where"] as? String
-                    return kind != "content" && kind != "cookies"
-                })
+                .first(where: { $0["where"] as? String == "background" })
             else {
                 record("runtime: probe extension reports back", false, "no report received")
                 manager.remove(ext)
@@ -412,9 +418,13 @@ extension SelfTest {
                 "shapeQueryIsOwn", "rebindNow",
                 "actionMethods", "i18nMethods", "incognitoFlags", "bgFetchCookies",
                 "detectLanguage", "contextMenusCreate", "windowsGetAll",
+                "menusMissing",
             ] {
                 note("runtime: \(key) → \(report[key].map { "\($0)" } ?? "nil")")
             }
+            record("runtime: a missing menu item fails in Chrome's words",
+                report["menusMissing"] as? String == "Cannot find menu item with id no-such-item | Cannot find menu item with id no-such-item",
+                report["menusMissing"].map { "\($0)" } ?? "nil")
             // an extension that gets a non-array from tabs.query dies on `.filter`
             record(
                 "runtime: tabs.query returns an array (promise form)",
@@ -435,6 +445,10 @@ extension SelfTest {
                 "runtime: detached windows.getAll works (compat shim)",
                 (report["getAllDetached"] as? String)?.hasPrefix("array:") == true,
                 report["getAllDetached"].map { "\($0)" } ?? "nil")
+            record(
+                "runtime: a fetch of a Request with a body reaches the network (compat shim)",
+                (report["fetchRequestBody"] as? String).map { !$0.contains("disturbed") && !$0.hasPrefix("THREW") } == true,
+                report["fetchRequestBody"].map { "\($0)" } ?? "nil")
             record(
                 "runtime: i18n.detectLanguage answers (compat shim)",
                 (report["detectLanguage"] as? String)?.contains("isReliable") == true,
@@ -468,6 +482,8 @@ extension SelfTest {
         } catch {
             record("runtime: probe extension installs", false, error.localizedDescription)
         }
+        await recordStoppedWorkerRelaunch()
+        await recordUpdateDuringRelaunch()
     }
 }
 #endif

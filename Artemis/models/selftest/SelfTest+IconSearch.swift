@@ -37,9 +37,9 @@ extension SelfTest {
         record("icon search: flags match only literally", !cooking.contains("🇨🇰"), "\(cooking.prefix(8))")
         let uni = await search.suggestions(for: "Uni")
         record("icon search: a space called Uni suggests the graduation cap", uni.first == "graduationcap.fill", "\(uni.prefix(4))")
-        guard Intelligence.isReady else { return note("icon ideas skipped: the on-device model isn't ready") }
+        guard (Addons.intelligence?.isReady ?? false) else { return note("icon ideas skipped: the on-device model isn't ready") }
         let phrase = "I'm running late for work"
-        let ideas = await Intelligence.shared.iconIdeas(for: phrase) ?? []
+        let ideas = await Addons.intelligence?.iconIdeas(for: phrase) ?? []
         let late = await search.search(phrase, emoji: true, ideas: ideas)
         record("icon search: the model reads a phrase for its meaning", !ideas.isEmpty && late.prefix(12).contains { "🏃⏰⏱️🕐💼".contains($0) },
                "\(ideas) → \(late.prefix(12).joined())")

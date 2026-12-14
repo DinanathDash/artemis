@@ -81,9 +81,9 @@ extension SelfTest {
         NSApp.windows.first { $0.identifier?.rawValue.contains("Settings") == true }?.close()
         UserDefaults.standard.set(paneBefore, forKey: SettingsView.paneKey)
 
-        guard Intelligence.isReady else { return note("setting ideas skipped: the on-device model isn't ready") }
+        guard (Addons.intelligence?.isReady ?? false) else { return note("setting ideas skipped: the on-device model isn't ready") }
         let question = "websites keep showing me annoying adverts"
-        let ideas = await Intelligence.shared.settingTerms(for: question) ?? []
+        let ideas = await Addons.intelligence?.settingTerms(for: question) ?? []
         let answered = await search.search(question, ideas: ideas)
         record("settings search: the model reads a question for the setting it means",
                answered.prefix(3).contains(.blockAds), "\(ideas) → \(answered.prefix(3))")

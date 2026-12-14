@@ -29,6 +29,11 @@ struct ClosedTab: Identifiable {
     let act: ClosedAct
     /// set for a removed favourite: it goes back into this profile's grid at `index`
     var profileID: Profile.ID? = nil
+    /// a pin or favourite that stayed where it was and only slept: reopening wakes it there
+    var sleeps = false
+
+    /// the space whose lock keeps it: none for a favourite, which every space of its profile shows
+    var lockSpaceID: Space.ID? { profileID == nil ? spaceID : nil }
 }
 
 /// one close as the user did it, however many tabs it took. ⌘Z and ⇧⌘T both

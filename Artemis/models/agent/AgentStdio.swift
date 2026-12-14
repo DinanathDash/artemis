@@ -167,7 +167,7 @@ enum AgentStdio {
         }
         CFPreferencesAppSynchronize(kCFPreferencesCurrentApplication)
         guard UserDefaults.standard.bool(forKey: AgentBridge.enabledKey) else { return AgentBridge.agentsOff }
-        return "Artemis is open with coding agents allowed, but its agent connection failed (\(reason)). Ask the user to look at Artemis › Settings › Intelligence, which shows the problem, or to quit and reopen Artemis. Then call this tool again."
+        return "Artemis is open with coding agents allowed, but its agent connection failed (\(reason)). Ask the user to look at Artemis › Settings › Agent, which shows the problem, or to quit and reopen Artemis. Then call this tool again."
     }
 
     private static func parentPath() -> String? {

@@ -43,7 +43,7 @@ nonisolated enum ExtensionCompat {
     /// to whether they exist (an empty file) or not (a failed fetch)
     private static let inertImportsKey = "artemis_inert_imports"
     /// bumped whenever the shim or the patch changes, so stored packages re-patch
-    static let shimVersion = 65
+    static let shimVersion = 99
 
     // MARK: - Entry point
 
@@ -250,12 +250,37 @@ nonisolated enum ExtensionCompat {
         if (manifest["content_security_policy"] as? [String: Any])?.isEmpty == true {
             manifest.removeValue(forKey: "content_security_policy")
         }
+        let gecko = manifest["browser_specific_settings"] ?? manifest["applications"]
+        if gecko != nil, (manifest["manifest_version"] as? Int) == 2 {
+            manifest["content_security_policy"] = admittingWasm(manifest["content_security_policy"] as? String)
+        }
         if let commands = manifest["commands"] as? [String: Any] {
             let mv2Actions: Set = ["_execute_browser_action", "_execute_page_action"]
             manifest["commands"] = commands.filter { name, entry in
                 (entry as? [String: Any])?.isEmpty == false
                     && !((manifest["manifest_version"] as? Int) == 3 && mv2Actions.contains(name))
+            }.mapValues { entry -> Any in
+                // "Ctrl + Shift + Y": one spaced key and WebKit drops every command
+                guard var command = entry as? [String: Any], let keys = command["suggested_key"] as? [String: Any] else { return entry }
+                command["suggested_key"] = keys.mapValues { key -> Any in
+                    (key as? String).map { $0.replacingOccurrences(of: " ", with: "") } ?? key
+                }
+                return command
             }
+        }
+        // ftp sites and a port wildcard, which Chrome reads and WebKit rejects with the whole entry
+        let readable = { (patterns: [String]) -> [String] in
+            patterns.filter { !$0.hasPrefix("ftp://") }.map { $0.replacing(/^([^\/]*:\/\/[^\/]*):\*\//, with: { "\($0.1)/" }) }
+        }
+        if var resources = manifest["web_accessible_resources"] as? [[String: Any]] {
+            for index in resources.indices {
+                if let matches = resources[index]["matches"] as? [String] { resources[index]["matches"] = readable(matches) }
+            }
+            manifest["web_accessible_resources"] = resources
+        }
+        if var connectable = manifest["externally_connectable"] as? [String: Any], let matches = connectable["matches"] as? [String] {
+            connectable["matches"] = readable(matches)
+            manifest["externally_connectable"] = connectable
         }
 
         // 5. declarativeNetRequest rulesets trimmed to what WebKit will compile:
@@ -279,6 +304,13 @@ nonisolated enum ExtensionCompat {
 
         debugLog("compat: patched \(packageRoot.lastPathComponent) (shim v\(shimVersion))")
         return true
+    }
+
+    /// Firefox compiles WebAssembly in an MV2 extension's pages whatever their policy says
+    static func admittingWasm(_ policy: String?) -> String {
+        guard let policy, !policy.isEmpty else { return "script-src 'self' 'wasm-unsafe-eval'; object-src 'self'" }
+        guard !policy.contains("unsafe-eval"), let scripts = policy.range(of: "script-src") else { return policy }
+        return policy.replacingCharacters(in: scripts, with: "script-src 'wasm-unsafe-eval'")
     }
 
     /// the OAuth redirect host the store registered: `<id>.chromiumapp.org` for a proven CRX id,
@@ -330,6 +362,23 @@ nonisolated enum ExtensionCompat {
             return (try? JSONSerialization.jsonObject(with: data)) as? [[String: Any]]
         }
 
+        // single rules switched off come back for the budget, and go off again after it
+        let live = { (entry: [String: Any]) in (entry["path"] as? String).flatMap { packageFile($0, in: packageRoot) } }
+        var off: [String: [Int]] = [:]
+        for entry in resources {
+            guard let id = entry["id"] as? String, let file = live(entry),
+                let ids = switchRules(of: id, at: file, in: packageRoot), !ids.isEmpty
+            else { continue }
+            off[id] = ids
+            _ = switchRules(of: id, at: file, in: packageRoot, on: ids)
+        }
+        defer {
+            for entry in resources {
+                guard let id = entry["id"] as? String, let ids = off[id], let file = live(entry) else { continue }
+                _ = switchRules(of: id, at: file, in: packageRoot, off: ids)
+            }
+        }
+
         // cheapest first, so small rulesets survive whole; costed in a pass of its own so
         // only one parsed ruleset is alive at a time
         let order = resources.indices.compactMap { index -> (index: Int, cost: Int)? in
@@ -375,6 +424,56 @@ nonisolated enum ExtensionCompat {
         dnr["rule_resources"] = resources
         manifest["declarative_net_request"] = dnr
         manifest[rulesetSourceKey] = sources
+    }
+
+    /// switch single rules of one static ruleset off or on, answering the ids now off; nil for a
+    /// ruleset the manifest doesn't name, or past Chrome's ceiling of 5,000 rules off
+    static func switchRules(of ruleset: String, off: [Int] = [], on: [Int] = [], packageRoot: URL) -> [Int]? {
+        guard let data = try? Data(contentsOf: packageRoot.appendingPathComponent("manifest.json")),
+            let manifest = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
+            let resources = (manifest["declarative_net_request"] as? [String: Any])?["rule_resources"]
+                as? [[String: Any]],
+            let path = resources.first(where: { $0["id"] as? String == ruleset })?["path"] as? String,
+            let live = packageFile(path, in: packageRoot)
+        else { return nil }
+        return switchRules(of: ruleset, at: live, in: packageRoot, off: off, on: on)
+    }
+
+    /// held across each read-modify-write of a ruleset's files: updates run on detached tasks
+    private static let ruleSwitch = NSLock()
+
+    /// `live` is the file WebKit compiles; `<ruleset>.whole.json` holds it as budgeted while any rule is off
+    private static func switchRules(
+        of ruleset: String, at live: URL, in packageRoot: URL, off: [Int] = [], on: [Int] = []
+    ) -> [Int]? {
+        ruleSwitch.lock()
+        defer { ruleSwitch.unlock() }
+        guard let whole = packageFile("__artemis/dnr/\(ruleset).whole.json", in: packageRoot) else { return nil }
+        let fm = FileManager.default
+        let kept = fm.fileExists(atPath: whole.path)
+        guard kept || !off.isEmpty else { return [] }
+        let rules = { (file: URL) in
+            (try? Data(contentsOf: file)).flatMap { try? JSONSerialization.jsonObject(with: $0) } as? [[String: Any]]
+        }
+        guard let all = rules(kept ? whole : live), let current = kept ? rules(live) : all else { return nil }
+        let ids = Set(all.compactMap { $0["id"] as? Int })
+        let was = ids.subtracting(current.compactMap { $0["id"] as? Int })
+        let now = was.union(off).subtracting(on).intersection(ids)
+        guard now.count <= 5000 else { return nil }
+        guard now != was else { return now.sorted() }
+        if now.isEmpty {
+            guard (try? fm.replaceItemAt(live, withItemAt: whole)) != nil else { return nil }
+            return []
+        }
+        if !kept {
+            try? fm.createDirectory(at: whole.deletingLastPathComponent(), withIntermediateDirectories: true)
+            guard (try? fm.copyItem(at: live, to: whole)) != nil else { return nil }
+        }
+        let left = all.filter { rule in (rule["id"] as? Int).map(now.contains) != true }
+        guard let out = try? JSONSerialization.data(withJSONObject: left),
+            (try? out.write(to: live, options: .atomic)) != nil
+        else { return nil }
+        return now.sorted()
     }
 
     /// keep as many rules as the allowance buys, non-block rules first: dropping
@@ -631,7 +730,7 @@ nonisolated enum ExtensionCompat {
     ]
 
     /// the page shim with only the gap entries this manifest can reach inlined;
-    /// nil manifest inlines them all
+    /// nil manifest inlines them all and holds no rule writes
     private static func pageJS(reaching manifest: [String: Any]?) -> String {
         let declared = Set(["permissions", "optional_permissions"].flatMap {
             ((manifest?[$0] as? [Any]) ?? []).compactMap { $0 as? String }
@@ -646,6 +745,7 @@ nonisolated enum ExtensionCompat {
             .flatMap { String(data: $0, encoding: .utf8) } ?? "{}"
         return shimSource.replacingOccurrences(of: "/*@gaps*/{}", with: json)
             .replacingOccurrences(of: "/*@glob*/null", with: anyGlob)
+            .replacingOccurrences(of: "/*@holdRules*/false", with: String(manifest != nil))
     }
 
     /// an MV3 manifest whose extension-page policy keeps scripts to the package, as Chrome requires

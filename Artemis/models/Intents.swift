@@ -21,13 +21,20 @@ enum IntentFailure: Error, CustomLocalizedStringResourceConvertible {
     }
 }
 
-/// the front browser window, waiting out the launch an intent may have caused
-@MainActor private func frontBrowser() async throws -> TabManager {
+/// the window `space` shows in, else the front browser window, waiting out the launch an intent may
+/// have caused; with every browser window closed, `opening` opens one on `space`, at once when launch made none
+@MainActor private func frontBrowser(for space: Space? = nil, opening: Bool = false) async throws -> TabManager {
+    let windows = BrowserWindows.shared
+    let launched = NSRunningApplication.current.launchDate ?? .distantPast
     for _ in 0..<60 {
-        if let manager = BrowserWindows.shared.browserScope { return manager }
+        if let manager = Scripting.manager(for: space) { return manager }
+        if !windows.hasMainWindow, launched.timeIntervalSinceNow < -3 || opening && windows.launchMadeNoBrowserWindow { break }
         try await Task.sleep(for: .milliseconds(50))
     }
-    throw IntentFailure.noWindow
+    guard opening, !windows.hasMainWindow,
+        let made = await Scripting.openWindow(incognito: false, on: space?.id)
+    else { throw IntentFailure.noWindow }
+    return made
 }
 
 @MainActor private func live(_ entity: TabEntity) throws -> BrowserTab {
@@ -80,20 +87,21 @@ struct OpenURLIntent: AppIntent {
 
     @MainActor func perform() async throws -> some IntentResult & ReturnsValue<TabEntity> {
         let url = try checked(url)
-        var manager = try await frontBrowser()
-        let destination: Space
-        if let space {
-            destination = try live(space)
-        } else if let profile {
-            guard let first = manager.spaces.first(where: { $0.profileID == profile.id }) else {
+        // a window this opens is already the new one
+        let opens = !BrowserWindows.shared.hasMainWindow
+        // a space chosen up front fails before any window opens
+        var chosen = try space.map(live)
+        if chosen == nil, let profile {
+            guard let first = BrowserCore.shared.spaces.first(where: { $0.profileID == profile.id }) else {
                 throw IntentFailure.notFound
             }
-            destination = first
-        } else {
-            destination = manager.preferredSpace(for: url)
+            chosen = first
         }
+        if let chosen, SpaceLock.shared.isLocked(chosen) { throw IntentFailure.locked }
+        var manager = try await frontBrowser(opening: true)
+        let destination = chosen ?? manager.preferredSpace(for: url)
         guard !SpaceLock.shared.isLocked(destination) else { throw IntentFailure.locked }
-        if newWindow {
+        if newWindow, !opens {
             guard let made = await Scripting.openWindow(incognito: false, on: destination.id) else {
                 throw IntentFailure.noWindow
             }
@@ -120,7 +128,7 @@ struct NewTabIntent: AppIntent {
     @MainActor func perform() async throws -> some IntentResult & ReturnsValue<TabEntity> {
         let url = try url.map(checked)
         let space = try live(space)
-        guard let manager = Scripting.manager(for: space) else { throw IntentFailure.noWindow }
+        let manager = try await frontBrowser(for: space, opening: true)
         return .result(value: openTab(url, in: space, of: manager))
     }
 }
@@ -134,7 +142,7 @@ struct SwitchSpaceIntent: OpenIntent {
 
     @MainActor func perform() async throws -> some IntentResult {
         let space = try live(target)
-        guard let manager = Scripting.manager(for: space) else { throw IntentFailure.noWindow }
+        let manager = try await frontBrowser(for: space, opening: true)
         manager.selectSpace(space)
         BrowserWindows.shared.window(of: manager)?.makeKeyAndOrderFront(nil)
         return .result()
@@ -169,7 +177,7 @@ struct ShowTabIntent: OpenIntent {
 
     @MainActor func perform() async throws -> some IntentResult {
         let tab = try live(target)
-        guard let manager = Scripting.manager(for: Scripting.space(of: tab)) else { throw IntentFailure.noWindow }
+        let manager = try await frontBrowser(for: Scripting.space(of: tab), opening: true)
         manager.revealTab(tab)
         return .result()
     }
@@ -185,8 +193,7 @@ struct CloseTabIntent: AppIntent {
     static var parameterSummary: some ParameterSummary { Summary("Close \(\.$target)") }
 
     @MainActor func perform() async throws -> some IntentResult {
-        let tab = try live(target)
-        Scripting.manager(for: Scripting.space(of: tab))?.close(tab)
+        Scripting.close(try live(target))
         return .result()
     }
 }
@@ -250,7 +257,7 @@ struct OpenIncognitoWindowIntent: AppIntent {
     static let supportedModes: IntentModes = .foreground
 
     @MainActor func perform() async throws -> some IntentResult {
-        _ = try await frontBrowser()
+        _ = try? await frontBrowser()
         guard await Scripting.openWindow(incognito: true) != nil else { throw IntentFailure.noWindow }
         return .result()
     }

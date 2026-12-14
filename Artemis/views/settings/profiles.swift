@@ -304,6 +304,8 @@ private struct ProfileDetail: View {
 
             TranslationSection(rules: profile.translationRules)
 
+            PageWatchSection(store: profile.pageWatches)
+
             if !profile.isDefault {
                 Button("Delete Profile…", role: .destructive) {
                     guard ProfileDeletion.confirm(profile, in: tabManager) else { return }
@@ -622,7 +624,7 @@ struct ClearBrowsingDataSettings: View {
     @State private var confirming = false
     @State private var working = false
     @State private var siteCount: Int?
-    @State private var clearedAt: Date?
+    @State private var outcome: String?
 
     var body: some View {
         SettingsPage {
@@ -664,8 +666,8 @@ struct ClearBrowsingDataSettings: View {
             }
 
             HStack {
-                if let clearedAt {
-                    Text("Cleared \(clearedAt.formatted(date: .omitted, time: .shortened)).")
+                if let outcome {
+                    Text(outcome)
                         .font(.subheadline)
                         .foregroundStyle(.secondary)
                 }
@@ -730,9 +732,9 @@ struct ClearBrowsingDataSettings: View {
     private func performClear() {
         working = true
         Task {
-            await PrivacyCleaner.clear(targets, range: range, in: profile, manager: tabManager)
+            let failed = await PrivacyCleaner.clear(targets, range: range, in: profile, manager: tabManager)
             siteCount = await PrivacyCleaner.siteRecordCount(in: profile)
-            clearedAt = Date()
+            outcome = PrivacyCleaner.outcome(of: failed, at: .now)
             working = false
         }
     }

@@ -113,8 +113,8 @@ enum SelfTest {
         }
 
         // the user's real switches, as the tidy pipeline reads them
-        out.append("tidy titles job: \(Intelligence.isOn(Intelligence.tidyTitlesKey))")
-        out.append("readiness: \(Intelligence.readiness)")
+        out.append("tidy titles job: \(UserDefaults.standard.bool(forKey: IntelligenceKeys.tidyTitles))")
+        out.append("readiness: \(Addons.intelligence?.readinessNote ?? "no add-on")")
         flush()
 
         // live wiring under the user's own settings: pin a tab with a long settled title
@@ -136,7 +136,7 @@ enum SelfTest {
                 if name != nil { break }
             }
             out.append("live pin: generated name=\(name ?? "NONE after 10s")")
-        out.append("last model failure: \(await Intelligence.shared.lastFailure ?? "none")")
+        out.append("last model failure: \(await (Addons.intelligence as? IntelligenceSelfTests)?.lastFailure() ?? "none")")
             manager.close(tab)
             flush()
 
@@ -165,7 +165,7 @@ enum SelfTest {
             flush()
         }
 
-        guard Intelligence.isReady else {
+        guard (Addons.intelligence?.isReady ?? false) else {
             out.append("stopping — the model isn't available")
             return flush()
         }
@@ -181,16 +181,16 @@ enum SelfTest {
         }
 
         await timed("tidy title") {
-            await Intelligence.shared.tidyTitle(
+            await Addons.intelligence?.tidyTitle(
                 pageTitle: "Fix: WKWebView doesn't fire didFinish when loading local HTML - Stack Overflow",
                 host: "stackoverflow.com")
         }
         await timed("tidy title 2") {
-            await Intelligence.shared.tidyTitle(
+            await Addons.intelligence?.tidyTitle(
                 pageTitle: "(3) Slack | #eng-frontend | Acme", host: "app.slack.com")
         }
         await timed("short title") {
-            await Intelligence.shared.tidyTitle(pageTitle: "Hacker News", host: "news.ycombinator.com")
+            await Addons.intelligence?.tidyTitle(pageTitle: "Hacker News", host: "news.ycombinator.com")
                 ?? "<skipped, already short>"
         }
         let page = """
@@ -199,9 +199,9 @@ enum SelfTest {
             Breeding is triggered by the mast fruiting of the rimu tree, which happens every two to
             four years. The population now stands at just over two hundred and fifty birds.
             """
-        await timed("answer") { await Intelligence.shared.answer(question: "how many are left?", pageText: page) }
+        await timed("answer") { await Addons.intelligence?.answer(question: "how many are left?", pageText: page) }
         await timed("answer (absent)") {
-            await Intelligence.shared.answer(question: "who discovered them?", pageText: page)
+            await Addons.intelligence?.answer(question: "who discovered them?", pageText: page)
         }
 
         out.append("")
@@ -269,15 +269,15 @@ enum SelfTest {
                 to: AppStorageLocation.devFile("artemis-name-bench", "log"), atomically: true, encoding: .utf8)
         }
 
-        out.append("readiness: \(Intelligence.readiness)")
+        out.append("readiness: \(Addons.intelligence?.readinessNote ?? "no add-on")")
         flush()
-        guard Intelligence.isReady else {
+        guard (Addons.intelligence?.isReady ?? false) else {
             out.append("stopping — the model isn't available")
             return flush()
         }
 
         // warm the model so the first measured call isn't paying for model load
-        _ = await Intelligence.shared.tidyTitle(
+        _ = await Addons.intelligence?.tidyTitle(
             pageTitle: "Warming the on-device model up before measuring anything",
             host: "warmup.example")
 
@@ -293,8 +293,8 @@ enum SelfTest {
             var millis: [Double] = []
             for _ in 0..<repeats {
                 let start = Date()
-                let name = await Intelligence.shared.tidyTitle(
-                    pageTitle: fixture.title, host: fixture.host, context: fixture.context)
+                let name = await Addons.intelligence?.tidyTitle(
+                    pageTitle: fixture.title, host: fixture.host, context: fixture.context, isFrontPage: false)
                 let ms = Date().timeIntervalSince(start) * 1000
                 answers.append(name ?? "<nil>")
                 millis.append(ms)
@@ -573,7 +573,7 @@ enum SelfTest {
             return names.compactMap { ContextTier(rawValue: String($0)) }
         }()
 
-        guard Intelligence.isReady else {
+        guard (Addons.intelligence?.isReady ?? false) else {
             debugLog("sweep: the model isn't available")
             return NSApp.terminate(nil)
         }
@@ -592,9 +592,10 @@ enum SelfTest {
                 let context = tier.build(from: page)
                 let start = Date()
                 let path = URL(string: page["url"] as? String ?? "")?.path() ?? "/"
-                let attempt = await Intelligence.shared.attemptTidyTitle(
+                guard let attempt = await (Addons.intelligence as? IntelligenceSelfTests)?.attemptTidyTitle(
                     pageTitle: title, host: host, context: context,
                     isFrontPage: path.isEmpty || path == "/")
+                else { continue }
                 let row: [String: Any] = [
                     "url": page["url"] as? String ?? "",
                     "host": host,
@@ -1050,26 +1051,31 @@ enum SelfTest {
             windowNumber: NSApp.keyWindow?.windowNumber ?? 0, context: nil,
             characters: key, charactersIgnoringModifiers: key, isARepeat: false, keyCode: 0)
         else { return }
+        // the key monitor refreshes the menus first, as it does for a typed key
+        NSApp.mainMenu.map { _ = AppDelegate.refresh($0, for: event) }
         _ = NSApp.mainMenu?.performKeyEquivalent(with: event)
     }
 
     /// a click as `UserGesture` sees one: in no window when nil, else at `page`'s centre with its
-    /// window's command bar closed, once the page owns that spot. A page still covered when the
-    /// wait ends fails a record and gets no press
+    /// window's command bar closed, once the page is in a window and owns that spot. A page in no
+    /// window or still covered when the wait ends fails a record and gets no press
     static func pressNatively(on page: WKWebView?, _ flags: NSEvent.ModifierFlags = []) async {
+        if let page { await settle { page.window != nil } }
         let window = page?.window
         let spot = page.map { $0.convert(NSPoint(x: $0.bounds.midX, y: $0.bounds.midY), to: nil) } ?? .zero
         if let page {
-            BrowserWindows.shared.manager(for: window)?.isCommandBarVisible = false
+            guard let window else { return record("native press: the page is in a window", false, "in none 3 s on") }
+            let manager = BrowserWindows.shared.manager(for: window)
+            manager?.isCommandBarVisible = false
             var hit: NSView?
             await settle {
-                hit = page.window?.contentView?.superview?.hitTest(spot)
+                hit = window.contentView?.superview?.hitTest(spot)
                 return hit?.isDescendant(of: page) == true
             }
             guard hit?.isDescendant(of: page) == true else {
                 return record(
                     "native press: the page is under the point pressed", false,
-                    "\(hit.map { "\(type(of: $0))" } ?? "no view") is there")
+                    "\(hit.map { "\(type(of: $0)) at \($0.convert($0.bounds, to: nil))" } ?? "no view") is there, command bar up \(manager?.isCommandBarVisible == true)")
             }
         }
         for type in [NSEvent.EventType.leftMouseDown, .leftMouseUp] {
@@ -1120,6 +1126,7 @@ enum SelfTest {
     // MARK: - Runner
 
     static func run(manager: TabManager) async {
+        if ProcessInfo.processInfo.environment["ARTEMIS_SELFTEST"] == "addonpreview" { return await stageAddonPreview() }
         openLog()
         lines = []
         emit("Artemis self-test — \(Date())")
@@ -1128,7 +1135,7 @@ enum SelfTest {
         failed = 0
 
         // the suite's model jobs run on Apple's model, whatever engines this profile chose
-        let engineKeys = Intelligence.featureKeys.map(Intelligence.engineKey)
+        let engineKeys = IntelligenceKeys.all.map(IntelligenceKeys.engine)
         let engineChoices = engineKeys.map(UserDefaults.standard.string(forKey:))
         engineKeys.forEach(UserDefaults.standard.removeObject)
 
@@ -1169,7 +1176,7 @@ enum SelfTest {
         // no group may raise a real Touch ID or password sheet; groups that count checks swap in their own
         OwnerUnlock.check = { _ in true }
         // the AI and web-app records need their add-ons; group "without-<id>" runs the others with that one removed
-        for id in [Addons.ID.webApps, .intelligence, .agent, .capture] {
+        for id in [Addons.ID.webApps, .intelligence, .agent, .capture, .easels] {
             guard groups.contains("without-\(id.rawValue)") else {
                 await Addons.shared.install(id)
                 continue
@@ -1179,6 +1186,8 @@ enum SelfTest {
         }
 
         let plumbing: [(String, () async -> Void)] = [
+            // before every group that reads the accessibility tree
+            ("leaks", { await testLeaks(manager: manager) }),
             ("durablestorage", { await testDurableStorage(manager: manager) }),
             ("diagnostics", { testDiagnostics() }),
             ("iconsearch", { await testIconSearch() }),
@@ -1190,6 +1199,9 @@ enum SelfTest {
             ("feedback", { testFeedback(manager: manager) }),
             ("session", { await testSession(manager: manager) }),
             ("scoutfront", { await testScoutFront(manager: manager) }),
+            ("scouthandoff", { await testScoutHandOff(manager: manager) }),
+            ("scoutprofile", { await testScoutProfile(manager: manager) }),
+            ("scoutcommands", { await testScoutCommands(manager: manager) }),
             ("scoutbitmaps", { await testScoutBitmaps() }),
             ("webapps", { await testWebApps(manager: manager) }),
             ("webappicon", { testWebAppIcon() }),
@@ -1206,20 +1218,28 @@ enum SelfTest {
             ("swipeundo", { await testSwipeUndo(manager: manager) }),
             ("pagestack", { await testPageStack(manager: manager) }),
             ("newtabmount", { await testNewTabMount(manager: manager) }),
+            ("pagefocus", { await testPageFocus(manager: manager) }),
             ("backgroundwidth", { await testBackgroundWidth(manager: manager) }),
             ("splitresizeholds", { testSplitResizeHolds(manager: manager); await testSplitDividerLetsGo() }),
             ("windowscopedmonitors", { await testWindowScopedMonitors(manager: manager) }),
             ("mousebuttons", { await testMouseBackForward() }),
+            ("backmenu", { await testBackMenu(manager: manager) }),
             ("middleclick", { await testSidebarMiddleClick(manager: manager) }),
+            ("rowhover", { await testRowHover(manager: manager) }),
             ("splitpanemoves", { testSplitPaneMoves(manager: manager) }),
+            ("follower", { await testFollower(manager: manager) }),
             ("sitepermissions", { await testSitePermissions(manager: manager) }),
             ("sitepermissionprofiles", { testSitePermissionProfiles(manager: manager) }),
             ("webplatformpanels", { await testWebPlatformPanels(manager: manager) }),
             ("webnotifications", { await testWebNotifications(manager: manager) }),
+            ("watchpage", { await testWatchPage(manager: manager) }),
             ("appbadge", { await testAppBadge(manager: manager) }),
             ("reopenclosedtab", { await testReopenClosedTab(manager: manager) }),
             ("tabnames", { await testTabNames(manager: manager) }),
             ("favourites", { await testFavourites(manager: manager) }),
+            ("favouritestate", { await testFavouriteState(manager: manager) }),
+            ("favouritesreveal", { await testFavouritesReveal(manager: manager) }),
+            ("restoredtitles", { await testRestoredTitles(manager: manager) }),
             ("pinned", { await testPinnedHome(manager: manager) }),
             ("bulkselection", { await testBulkSelection(manager: manager) }),
             ("httpauth", { await testHTTPAuth(manager: manager) }),
@@ -1238,6 +1258,7 @@ enum SelfTest {
                 await testWhatsNewCard(manager: manager)
             }),
             ("browserimport", { await testBrowserImport(manager: manager) }),
+            ("importflow", { await testImportFlow(manager: manager) }),
             ("arcsecrets", { testArcSecrets(manager: manager) }),
             ("continuityandtranslation", { await testContinuityAndTranslation(manager: manager) }),
             ("translatepage", { await testTranslatePage(manager: manager) }),
@@ -1260,7 +1281,7 @@ enum SelfTest {
             ("autofillunlock", { await testAutofillUnlock(manager: manager) }),
             ("cardvault", { await testCardVault(manager: manager, shots: false) }),
             ("chromedisguise", { await testChromeDisguise(manager: manager) }),
-            ("intelligence", { await testIntelligence(manager: manager) }),
+            ("intelligence", { await testIntelligencePlugin(manager: manager) }),
             ("agentgate", {
                 await agentOn {
                     await testAgentGate(manager: manager)
@@ -1275,6 +1296,7 @@ enum SelfTest {
             ("agentwaits", {
                 await testAgentWaits(manager: manager)
                 await testAgentSigners()
+                await testAgentExpiry()
                 await testAgentTools(manager: manager)
             }),
             ("agentadvanced", { await testAgentAdvanced(manager: manager) }),
@@ -1285,6 +1307,7 @@ enum SelfTest {
             ("agentrepl", { await testAgentRepl(manager: manager) }),
             ("agentpowers", { await testAgentPowers(manager: manager) }),
             ("agentfiles", { await testAgentFiles(manager: manager) }),
+            ("agentbaseline", { await agentOn { await testAgentBaseline(manager: manager) } }),
             ("agentrules", {
                 await agentOn {
                     await testAgentRules(manager: manager)
@@ -1304,16 +1327,18 @@ enum SelfTest {
             ("agentpanelresize", { await testAgentPanelResize(manager: manager) }),
             ("tidytitlewiring", { await testTidyTitleWiring(manager: manager) }),
             ("arccommands", { await testArcCommands(manager: manager) }),
-            ("historyandarchive", { testHistoryAndArchive(manager: manager) }),
+            ("historyandarchive", { await testHistoryAndArchive(manager: manager) }),
             (
                 "commandbar",
                 {
                     await testCommandBar(manager: manager)
                     await testCommandBarAutofill(manager: manager)
                     await testLockedSpaceHistory(manager: manager)
+                    await testLockedSpaceReach(manager: manager)
                 }
             ),
             ("answers", { await testAnswers(manager: manager) }),
+            ("askhistory", { await testAskHistory(manager: manager) }),
             ("answershots", { await testAnswerShots(manager: manager) }),
             ("converter", { await testConverter() }),
             ("sitehides", { await testSiteHides() }),
@@ -1323,12 +1348,13 @@ enum SelfTest {
             ("siteblocking", { await testSiteBlocking() }),
             ("privacycleaner", { await testPrivacyCleaner(manager: manager) }),
             ("printing", { await testPrinting(manager: manager) }),
-            ("capture", { await testCapture(manager: manager) }),
-            ("captureexport", { await testCaptureExport(manager: manager) }),
-            ("captureruler", { await testCaptureRuler() }),
-            ("capturespeed", { await testCaptureSpeed() }),
-            ("captureedges", { await testCaptureEdges(manager: manager) }),
-            ("capturesensitive", { await testCaptureSensitive(manager: manager) }),
+            ("captureoffer", { await testCaptureOffer(manager: manager) }),
+            ("capture", { await testCapturePlugin("capture", manager: manager) }),
+            ("captureexport", { await testCapturePlugin("captureexport", manager: manager) }),
+            ("captureruler", { await testCapturePlugin("captureruler", manager: manager) }),
+            ("capturespeed", { await testCapturePlugin("capturespeed", manager: manager) }),
+            ("captureedges", { await testCapturePlugin("captureedges", manager: manager) }),
+            ("capturesensitive", { await testCapturePlugin("capturesensitive", manager: manager) }),
             ("shortcuts", { await testShortcuts(manager: manager) }),
             ("hibernation", { await testHibernation(manager: manager) }),
             ("tabsleep", { await testTabSleep(manager: manager) }),
@@ -1341,6 +1367,9 @@ enum SelfTest {
             ("boosts", { await testBoosts(manager: manager) }),
             ("crossspacemove", { testCrossSpaceMove(manager: manager) }),
             ("folders", { testFolders(manager: manager) }),
+            ("sorttabs", { await testSortTabs(manager: manager) }),
+            ("tidy", { await testTidy(manager: manager) }),
+            ("tidyoffer", { await testTidyOffer(manager: manager) }),
             ("undo", { await testUndo(manager: manager) }),
             ("sidebarmenus", { await testSidebarMenus(manager: manager) }),
             ("spaceheader", { await testSpaceHeader(manager: manager) }),
@@ -1381,6 +1410,18 @@ enum SelfTest {
             ("scoutlinkbubble", { await testScoutLinkBubble(manager: manager) }),
             ("librarypeek", { await testLibraryPeek(manager: manager) }),
             ("peekpress", { await testPeekPress(manager: manager) }),
+            ("peekkeys", { await testPeekKeys(manager: manager) }),
+            ("splitclose", { await testSplitClose(manager: manager) }),
+            ("splitcap", { await testSplitCap(manager: manager) }),
+            ("splitrowkey", { await testSplitRowKey(manager: manager) }),
+            ("splitpartner", { await testSplitPartner(manager: manager) }),
+            ("splitfavourite", { await testSplitFavourite(manager: manager) }),
+            ("windowhold", { await testWindowHold(manager: manager) }),
+            ("spacemovepick", { await testSpaceMovePick(manager: manager) }),
+            ("spacemoveback", { await testSpaceMoveBack(manager: manager) }),
+            ("archiveclock", { await testArchiveClock(manager: manager) }),
+            ("archiveplaying", { await testArchivePlaying(manager: manager) }),
+            ("findbar", { await testFindBar(manager: manager) }),
             ("libraryfilter", { await testLibraryFilter(manager: manager) }),
             ("libraryflick", { await testLibraryFlick(manager: manager) }),
             ("libraryoverlay", { await testLibraryOverlay(manager: manager) }),
@@ -1414,14 +1455,19 @@ enum SelfTest {
             ("tabswitcher", { await testTabSwitcher(manager: manager) }),
             ("deletekey", { await testDeleteKey(manager: manager) }),
             ("chromedisguiseheaders", { await testChromeDisguiseHeaders(manager: manager) }),
-            ("engines", { await testEngines() }),
+            ("engines", { await testIntelligencePlugin("engines") }),
             ("iconaddons", { await testIconAddons() }),
             ("addons", {
                 await testAddons()
                 await testBuiltInAddons(manager: manager)
             }),
             ("plugins", { await testPlugins() }),
+            ("addonlaunch", { await testAddonLaunchCheck() }),
+            ("easels", { await testEasels(manager: manager) }),
+            ("easelcanvas", { await testEaselPlugin("easelcanvas", manager: manager) }),
+            ("easellive", { await testEaselLive(manager: manager) }),
             ("addonstore", { await testAddonStore(manager: manager) }),
+            ("addonpages", { await testAddonPages(manager: manager) }),
         ]
         // last: its background web view is briefly another window, which confuses the
         // traffic-light tests
@@ -1436,8 +1482,12 @@ enum SelfTest {
             ("extensionmv2probe", { await testExtensionMV2Probe() }),
             ("extensionframerequests", { await testExtensionFrameRequests() }),
             ("extensionupdates", { await testExtensionUpdates() }),
+            ("extensionnotloaded", { await testExtensionNotLoaded() }),
             ("extensionpreinstall", { await testExtensionPreinstall() }),
             ("diskwrites", { await testDiskWrites() }),
+            ("dnrprofiles", { await testDNRProfiles() }),
+            ("dnrhold", { await testDNRHold() }),
+            ("dnrwriters", { await testRuleWriters() }),
             ("blockerwrites", { await testBlockerWrites() }),
             ("durablewrites", { await testDurableWrites() }),
             ("extensionproof", { await testExtensionProof() }),
@@ -1445,13 +1495,13 @@ enum SelfTest {
             ("settingspaneburst", { await testSettingsPaneBurst() }),
             ("edgethickness", { await testEdgeThickness(manager: manager) }),
             ("extensionescalation", { await testExtensionEscalation() }),
+            ("extensionwindows", { await testExtensionWindows() }),
             ("searchengines", { testSearchEngines(manager: manager) }),
             ("searchengineshots", { await testSearchEngineShots(manager: manager) }),
             ("extensionapibridgeprobe", { await testExtensionAPIBridgeProbe() }),
             ("workerclients", { await testWorkerClientsProbe() }),
             ("incognitoextensions", { await testIncognitoExtensions(manager: manager) }),
             ("incognitowarmpage", { await testIncognitoWarmPage(manager: manager) }),
-            ("leaks", { await testLeaks(manager: manager) }),
             ("newtabpage", { await testNewTabPage(manager: manager) }),
         ]
         let run = plumbing
@@ -1482,23 +1532,49 @@ enum SelfTest {
         // only when named: it closes every browser window, the suite's own among them
         if groups.contains("windowless") { await testWindowless() }
         // only when named: its first launch never ends and is killed from outside
+        if groups.contains("windowspaces") { await testWindowSpaces(manager: manager) }
+        // only when named: five launches, of the kinds the script driving it makes
+        if groups.contains("coldopen") { await testColdOpen(manager: manager) }
+        // only when named: its first launch never ends and is killed from outside
         if groups.contains("addonsquit") { await testAddonsQuit() }
         // only when named: it needs a nightly-packed lab and its catalogue served (tools/addons/nightly-lab.sh), over two launches
         if groups.contains("nightlycatalogue") { await testNightlyCatalogue(manager: manager) }
+        // only when named: it needs a lab with a throwaway update key and its feeds served (tools/signed-feed-lab.sh)
+        if groups.contains("signedfeed") { await testSignedFeed() }
         // only when named: 100,000 searches take minutes in a Debug build
         if groups.contains("answersfuzz") { testAnswersFuzz() }
         // only when named: it holds the window until a recording ends
         if groups.contains("tabbardemo") { await demoTabBar(manager: manager) }
-        // only when named: it holds each scene until an outside capture (tools/addons/shots.sh)
+        // only when named: it takes the front for each scene (tools/addons/shots.sh)
         if groups.contains("addonshots") { await stageAddonShots(manager: manager) }
+        // only when named: it works the window for a film of each add-on, or of `demo-<id>` alone
+        let demos = Addons.ID.allCases.filter { groups.contains("addondemos") || groups.contains("demo-\($0.rawValue)") }
+        if !demos.isEmpty { await stageAddonDemos(manager: manager, demos) }
+        if groups.contains("addonpagesshots") { await stageAddonPagesShots(manager: manager) }
+        if groups.contains("addonstoredemos") { await testAddonStoreDemos() }
         // only when named: it writes pictures of the lab's own window
         if groups.contains("devmodeshots") { await stageDevModeShots(manager: manager) }
         if groups.contains("designshots") { await stageDesignShots(manager: manager) }
+        if groups.contains("radiishots") { await stageRadiusShots(manager: manager) }
+        if groups.contains("easelsshots") { await stageEaselsShots(manager: manager) }
+        if groups.contains("watchpageshots") { await stageWatchPageShots(manager: manager) }
         if groups.contains("applepasswordsshots") { await stageApplePasswordsShots(manager: manager) }
         if groups.contains("passwordiconshots") { await stagePasswordIconShots(manager: manager) }
         if groups.contains("cardshots") { await testCardVault(manager: manager, shots: true) }
         if groups.contains("spaceheadershots") { await stageSpaceHeaderShots(manager: manager) }
+        if groups.contains("backmenushots") { await stageBackMenuShots(manager: manager) }
         if groups.contains("zapshots") { await stageZapShots(manager: manager) }
+        if groups.contains("parityshots") { await stageParityShots(manager: manager) }
+        if groups.contains("followershots") { await stageFollowerShots(manager: manager) }
+        if groups.contains("askhistoryshots") { await testAskHistoryShots(manager: manager) }
+        if groups.contains("sorttabsshots") { await stageSortTabsShots(manager: manager) }
+        if groups.contains("importflowshots") { await stageImportFlowShots(manager: manager) }
+        if groups.contains("notloadedshots") { await stageNotLoadedShots(manager: manager) }
+        // only when named: it reads the browser profiles tools/importlab fills under ~/.cache
+        if groups.contains("importreal") { await testImportReal(manager: manager) }
+        if groups.contains("importperf") { await testImportPerf(manager: manager) }
+        if groups.contains("sorttabsmodel") { await probeSortTabsModel(manager: manager) }
+        if groups.contains("sorttabsdemo") { await recordSortTabsDemo(manager: manager) }
 
         forgetTestTraces(manager)
         for (key, choice) in zip(engineKeys, engineChoices) { UserDefaults.standard.set(choice, forKey: key) }
@@ -1696,73 +1772,6 @@ extension SelfTest {
 
 }
 
-/// a loopback stand-in for an OpenAI-compatible server
-final class EngineStub {
-    var listener: NWListener?
-    /// message contents handed out in order; the last one repeats
-    var replies: [String] = []
-    /// a field whose presence in a request is answered 400
-    var refuses: String?
-    private(set) var requests: [String] = []
-
-    func start() async -> UInt16? {
-        let parameters = NWParameters.tcp
-        parameters.requiredLocalEndpoint = .hostPort(host: "127.0.0.1", port: .any)
-        guard let listener = try? NWListener(using: parameters) else { return nil }
-        self.listener = listener
-        listener.newConnectionHandler = { connection in
-            MainActor.assumeIsolated {
-                connection.start(queue: .main)
-                self.read(connection, Data())
-            }
-        }
-        return await withCheckedContinuation { continuation in
-            listener.stateUpdateHandler = { state in
-                switch state {
-                case .ready: continuation.resume(returning: listener.port?.rawValue)
-                case .failed, .cancelled: continuation.resume(returning: nil)
-                default: return
-                }
-                listener.stateUpdateHandler = nil
-            }
-            listener.start(queue: .main)
-        }
-    }
-
-    func stop() { listener?.cancel() }
-
-    func read(_ connection: NWConnection, _ buffer: Data) {
-        connection.receive(minimumIncompleteLength: 1, maximumLength: 1 << 20) { data, _, _, _ in
-            MainActor.assumeIsolated {
-                guard let data else { return connection.cancel() }
-                let buffer = buffer + data
-                let text = String(decoding: buffer, as: UTF8.self)
-                guard let head = text.range(of: "\r\n\r\n") else { return self.read(connection, buffer) }
-                let length = text[..<head.lowerBound].split(separator: "\r\n")
-                    .first { $0.lowercased().hasPrefix("content-length:") }
-                    .flatMap { Int($0.dropFirst(15).trimmingCharacters(in: .whitespaces)) } ?? 0
-                guard text[head.upperBound...].utf8.count >= length else { return self.read(connection, buffer) }
-                self.requests.append(text)
-                let (status, body) = self.response(to: text)
-                let reply =
-                    "HTTP/1.1 \(status)\r\nContent-Type: application/json\r\nContent-Length: \(body.utf8.count)\r\n"
-                    + "Connection: close\r\n\r\n\(body)"
-                connection.send(content: Data(reply.utf8), completion: .contentProcessed { _ in connection.cancel() })
-            }
-        }
-    }
-
-    func response(to request: String) -> (status: String, body: String) {
-        if request.hasPrefix("GET") { return ("200 OK", #"{"data":[{"id":"stub-model"}]}"#) }
-        if !request.contains("stub-model") { return ("400 Bad Request", #"{"error":"no such model"}"#) }
-        if let refuses, request.contains(refuses) { return ("400 Bad Request", #"{"error":"unsupported"}"#) }
-        let content = replies.count > 1 ? replies.removeFirst() : replies.first ?? ""
-        let body = try! JSONSerialization.data(
-            withJSONObject: ["choices": [["message": ["role": "assistant", "content": content]]]])
-        return ("200 OK", String(decoding: body, as: UTF8.self))
-    }
-}
-
 // MARK: - App icon add-ons
 
 
@@ -1875,83 +1884,6 @@ extension SelfTest {
 }
 
 // MARK: - htabs: the tab strip
-
-/// `addonshots`' demo sites: invented, self-contained, nothing fetched
-enum ShotPages {
-    static func icon(_ letter: String, _ fill: String) -> String {
-        "data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'><rect width='32' height='32' rx='8' fill='%23\(fill)'/>"
-            + "<text x='16' y='23' font-size='19' font-family='Georgia' text-anchor='middle' fill='white'>\(letter)</text></svg>"
-    }
-
-    static func page(_ title: String, icon: String, _ body: String) -> String {
-        """
-        <!doctype html><html><head><meta charset=utf-8><title>\(title)</title><link rel=icon href="\(icon)"><style>
-        body{margin:0;font:15px/1.55 -apple-system,system-ui,sans-serif;color:#1f2a24;background:#fbf8f1}
-        header{display:flex;align-items:center;justify-content:space-between;padding:16px 32px;border-bottom:1px solid #e9e2d2}
-        .brand{font:600 19px ui-serif,Georgia,serif}nav a{margin-left:20px;color:#5d6b62;font-size:14px}
-        @media (max-width:640px){nav{display:none}.cols{grid-template-columns:1fr!important}}
-        main{padding:0 32px 32px;max-width:780px}h1{font:700 36px/1.1 ui-serif,Georgia,serif;margin:22px 0 8px}
-        h2{font:600 17px ui-serif,Georgia,serif;margin:0 0 6px}.meta{color:#5d6b62;font-size:14px;display:flex;gap:16px}
-        .cols{display:grid;grid-template-columns:1fr 1.4fr;gap:28px;margin-top:18px}ul,ol{margin:0;padding-left:20px}li{margin:3px 0}
-        .hero{display:block;width:calc(100% - 64px);height:200px;margin:24px 32px 0;border-radius:16px}
-        .grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(150px,1fr));gap:14px;margin-top:18px}
-        .card{background:#fff;border:1px solid #ece5d6;border-radius:14px;padding:14px}.dot{width:44px;height:44px;border-radius:50%;margin-bottom:10px}
-        </style></head><body>\(body)</body></html>
-        """
-    }
-
-    static let kitchen = "<header><div class=brand>Saltmarsh Kitchen</div><nav><a>Recipes</a><a>Seasons</a><a>Pantry</a><a>About</a></nav></header>"
-    static let green = icon("S", "2f7d5b")
-
-    static let tart = """
-        <svg class=hero viewBox="0 0 700 200" preserveAspectRatio="xMidYMid slice"><rect width="700" height="200" fill="#dfe8d3"/>
-        <circle cx="90" cy="40" r="60" fill="#cbdcbc"/><circle cx="640" cy="170" r="80" fill="#cbdcbc"/>
-        <circle cx="350" cy="100" r="86" fill="#c4863f"/><circle cx="350" cy="100" r="74" fill="#f0d488"/>
-        <g fill="#5f9e45"><circle cx="318" cy="72" r="8"/><circle cx="372" cy="66" r="8"/><circle cx="392" cy="112" r="8"/>
-        <circle cx="336" cy="128" r="8"/><circle cx="300" cy="104" r="8"/><circle cx="362" cy="148" r="7"/><circle cx="352" cy="96" r="7"/></g>
-        <g fill="#2f6b3a"><ellipse cx="330" cy="98" rx="16" ry="6" transform="rotate(-30 330 98)"/>
-        <ellipse cx="380" cy="88" rx="15" ry="6" transform="rotate(40 380 88)"/><ellipse cx="372" cy="128" rx="14" ry="5" transform="rotate(-10 372 128)"/></g>
-        <g fill="#8db872"><circle cx="190" cy="140" r="9"/><circle cx="214" cy="152" r="9"/><circle cx="520" cy="56" r="9"/><circle cx="545" cy="44" r="9"/></g>
-        <path d="M470 150 q30 -50 70 -60" stroke="#3f7f4a" stroke-width="4" fill="none"/>
-        <g fill="#3f7f4a"><ellipse cx="500" cy="118" rx="12" ry="5" transform="rotate(-50 500 118)"/>
-        <ellipse cx="522" cy="102" rx="12" ry="5" transform="rotate(20 522 102)"/></g></svg>
-        """
-
-    /// recipe, produce calendar, market list (a web app's), guide
-    static let all: [(html: String, url: String)] = [
-        (page("Spring Greens Tart · Saltmarsh Kitchen", icon: green, kitchen + tart + """
-            <main><h1>Spring Greens Tart</h1><div class=meta><span>Serves 6</span><span>1 hr 10 min</span><span>Vegetarian</span></div>
-            <p>A crisp, buttery case filled with leeks, peas and soft herbs, set with a light custard of eggs and crème fraîche.
-            Good warm or at room temperature, so it travels well to a picnic.</p>
-            <div class=cols><section><h2>Ingredients</h2><ul><li>1 sheet shortcrust pastry</li><li>2 leeks, finely sliced</li>
-            <li>150 g peas</li><li>A handful of spinach</li><li>3 eggs</li><li>200 ml crème fraîche</li><li>Dill, mint and chives</li>
-            <li>50 g grated hard cheese</li></ul></section><section><h2>Method</h2><ol>
-            <li>Line a 23 cm tin with the pastry and chill for 30 minutes.</li><li>Bake blind at 190 °C for 20 minutes.</li>
-            <li>Soften the leeks in butter, then stir in the peas and spinach until just wilted.</li>
-            <li>Whisk the eggs, crème fraîche, herbs and cheese, and season well.</li>
-            <li>Fill the case and bake for 25 to 30 minutes, until just set.</li></ol></section></div></main>
-            """), "https://saltmarsh.example/recipes/spring-greens-tart"),
-        (page("In Season: May · Saltmarsh Kitchen", icon: green, kitchen + "<main><h1>In season: May</h1><p class=meta>What the market has most of this month, and what to make with it.</p><div class=grid>"
-            + [("Asparagus", "7fa65a"), ("Peas", "5f9e45"), ("Radishes", "d0566b"), ("Rhubarb", "c94f5d"), ("Spinach", "3f7f4a"),
-               ("Strawberries", "e0484f"), ("Wild garlic", "8db872"), ("New potatoes", "d9b77a")]
-                .map { "<div class=card><div class=dot style='background:#\($0.1)'></div><b>\($0.0)</b><br><small>12 recipes</small></div>" }.joined()
-            + "</div></main>"), "https://saltmarsh.example/seasons/may"),
-        (page("Weekend market · Pantry", icon: icon("P", "c4863f"), """
-            <style>body{background:#fff}.list{max-width:520px;margin:28px auto;padding:0 28px}h1{font-size:30px;margin:0 0 4px}
-            .row{display:flex;align-items:center;gap:12px;padding:11px 0;border-bottom:1px solid #eee}.box{width:20px;height:20px;border-radius:50%;
-            border:2px solid #c4863f}.done .box{background:#c4863f}.done span{color:#9a9a9a;text-decoration:line-through}
-            .add{display:flex;gap:10px;margin-top:18px}.add div{flex:1;border:1px solid #ddd;border-radius:10px;padding:9px 12px;color:#9a9a9a}
-            .add b{background:#c4863f;color:#fff;border-radius:10px;padding:9px 16px;font-weight:600}</style>
-            <div class=list><h1>Weekend market</h1><p class=meta>Saturday · 9 items</p>
-            """ + ["Eggs", "Hard cheese"].map { "<div class='row done'><div class=box></div><span>\($0)</span></div>" }.joined()
-            + ["Sourdough loaf", "Strawberries", "Asparagus", "Radishes", "Leeks", "Peas", "Crème fraîche"]
-                .map { "<div class=row><div class=box></div><span>\($0)</span></div>" }.joined()
-            + "<div class=add><div>Add item</div><b>Save list</b></div></div>"), "https://pantry.example/lists/weekend"),
-        (page("Sourdough Basics · Saltmarsh Kitchen", icon: green, kitchen
-            + "<main><h1>Sourdough basics</h1><p>Flour, water, salt and a lively starter: everything else is timing.</p></main>"),
-            "https://saltmarsh.example/guides/sourdough"),
-    ]
-}
 #endif
 
 /// seeded strings for the answers path: its own grammar shuffled, then the shapes that break parsers

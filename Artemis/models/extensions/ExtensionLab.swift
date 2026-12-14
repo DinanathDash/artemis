@@ -6,8 +6,10 @@ import AppKit
 import SwiftUI
 import WebKit
 
-@objc private protocol WKPreferencesPeerConnectionSPI {
+@objc private protocol WKPreferencesQuietSPI {
     func _setPeerConnectionEnabled(_ enabled: Bool)
+    func _setScreenCaptureEnabled(_ enabled: Bool)
+    func _setMediaDevicesEnabled(_ enabled: Bool)
 }
 
 /// `ARTEMIS_DIAG=extlab`: installs each package in `queue.txt` alone, exercises its background,
@@ -20,10 +22,17 @@ enum ExtensionLab {
     nonisolated static let isRequested = AppStorageLocation.isExtensionLab
     nonisolated static let isSweep = ProcessInfo.processInfo.environment["ARTEMIS_DIAG"] == "extlab"
 
-    /// WebRTC's interface scan raises macOS's Local Network prompt; the lab must never prompt
+    /// WebRTC's interface scan raises the Local Network prompt, getDisplayMedia the Screen
+    /// Recording one and getUserMedia the camera and microphone ones; the lab must never prompt
     nonisolated static func quiet(_ preferences: WKPreferences) {
-        guard isRequested, preferences.responds(to: Selector(("_setPeerConnectionEnabled:"))) else { return }
-        unsafeBitCast(preferences, to: WKPreferencesPeerConnectionSPI.self)._setPeerConnectionEnabled(false)
+        guard isRequested, preferences.responds(to: Selector(("_setPeerConnectionEnabled:"))),
+            preferences.responds(to: Selector(("_setScreenCaptureEnabled:"))),
+            preferences.responds(to: Selector(("_setMediaDevicesEnabled:")))
+        else { return }
+        let spi = unsafeBitCast(preferences, to: WKPreferencesQuietSPI.self)
+        spi._setPeerConnectionEnabled(false)
+        spi._setScreenCaptureEnabled(false)
+        spi._setMediaDevicesEnabled(false)
     }
 
     /// outside every folder macOS asks consent for
@@ -42,7 +51,11 @@ enum ExtensionLab {
     /// shim reports for the extension under test, keyed by context id
     private static var reports: [String: [(level: String, text: String)]] = [:]
 
+    /// times the shim started in a context's pages, by the context's unique identifier
+    static var shimStarts: [String: Int] = [:]
+
     static func record(_ message: [String: Any], from context: WKWebExtensionContext) {
+        if message["artemisCompat"] as? String == "trace.enabled" { shimStarts[context.uniqueIdentifier, default: 0] += 1 }
         guard isSweep, message["artemisCompat"] as? String == "log" else { return }
         reports[context.uniqueIdentifier, default: []].append(
             (message["level"] as? String ?? "log", message["text"] as? String ?? ""))
@@ -323,7 +336,7 @@ enum ExtensionLab {
                 "key": key, "url": url.absoluteString, "at": Date().timeIntervalSince1970,
                 "native": ContentBlocker.shared.isEnabled,
                 "state": state.flatMap { try? JSONSerialization.jsonObject(with: Data($0.utf8)) } ?? "evaluate failed",
-                "shot": await snapshot(shown.webView, name: "page\(index)", part: key.isEmpty ? "none" : "ext") ?? "",
+                "shot": await snapshot(shown.webView, name: "page\(index)", part: key.isEmpty ? "none" : "ext")?.file ?? "",
                 "console": ext.map { (reports.removeValue(forKey: $0.context.uniqueIdentifier) ?? []).map(\.text) } ?? [],
             ], to: output.appendingPathComponent("results.jsonl"))
             discard(tab, from: manager)
@@ -374,8 +387,12 @@ enum ExtensionLab {
     private static func perform(_ command: [String: Any], manager: TabManager) async -> [String: Any] {
         let em = ExtensionManager.shared
         let tab = (command["tab"] as? String).flatMap { id in manager.allTabs.first { $0.id.uuidString == id } }
-        let webView = command["tab"] as? String == "popup" ? popup?.webView : tab?.webView
         let ext = em.installed.first { $0.id == command["ext"] as? String } ?? em.installed.last
+        let webView: WKWebView? = switch command["tab"] as? String {
+        case "popup": popup?.webView
+        case "background": ext.flatMap { live($0).value(forKey: "_backgroundWebView") as? WKWebView }
+        default: tab?.webView
+        }
         let url = (command["url"] as? String).flatMap(URL.init(string:))
         switch command["op"] as? String {
         case "install":
@@ -455,7 +472,11 @@ enum ExtensionLab {
             guard let shown else { return ["error": "popupWebView nil"] }
             for _ in 0..<40 where shown.window == nil { try? await Task.sleep(for: .milliseconds(150)) }
             let host = shown.window == nil ? backgroundWindow(hosting: shown, size: CGSize(width: 400, height: 600)) : nil
-            popup = (shown, { action.closePopup(); em.pendingPopup = nil; host?.orderOut(nil) })
+            popup = (shown, {
+                if action.webExtensionContext?.isLoaded == true { action.closePopup() }
+                em.pendingPopup = nil
+                host?.orderOut(nil)
+            })
             try? await Task.sleep(for: .seconds(2))
             return ["url": shown.url?.absoluteString ?? ""]
         case "popupclose":
@@ -483,7 +504,7 @@ enum ExtensionLab {
             return ["ok": true]
         case "shot":
             guard let webView else { break }
-            return ["shot": await snapshot(webView, name: "drive", part: command["name"] as? String ?? "shot") ?? ""]
+            return ["shot": await snapshot(webView, name: "drive", part: command["name"] as? String ?? "shot")?.file ?? ""]
         case "installed":
             return ["installed": em.installed.map {
                 ["ext": $0.id, "name": $0.name, "loaded": live($0).isLoaded, "errors": live($0).errors.map(describe)]
@@ -575,9 +596,15 @@ enum ExtensionLab {
         var tab: BrowserTab! = manager.newTab(url: probe, select: true)
         await settle(tab, timeout: 12)
         verdict["page"] = probe.absoluteString
-        verdict["pageShot"] = await snapshot(tab.webView, name: key, part: "page")
+        verdict["pageShot"] = await snapshot(tab.webView, name: key, part: "page")?.file
 
-        if let popup = await popupState(for: ext, key: key) { verdict["popup"] = popup }
+        if var popup = await popupState(for: ext, key: key, manager: manager) {
+            // a tab the extension opens as its popup shows takes the popup down with it
+            if popup["error"] != nil, let again = await popupState(for: ext, key: key, manager: manager) {
+                popup = again.merging([(popup["handoff"] == nil ? "reopened" : "handoff"): popup["handoff"] ?? true]) { $1 }
+            }
+            verdict["popup"] = popup
+        }
         if let options = await optionsState(for: ext, key: key, manager: manager) {
             verdict["options"] = options
         }
@@ -630,21 +657,33 @@ enum ExtensionLab {
 
     private static let pageState = """
         (() => {
-          const text = (document.body && document.body.innerText || "").trim();
+          // innerText stops at a shadow root: open ones are read too
+          const shadowed = (root) => [...root.querySelectorAll("*")].filter((e) => e.shadowRoot)
+            .map((e) => [...e.shadowRoot.children].map((c) => c.innerText || "").join("\\n") + shadowed(e.shadowRoot))
+            .join("\\n");
+          // and so is a same-origin frame (Adblock Plus, ImTranslator options)
+          const framed = (root) => [...root.querySelectorAll("iframe,frame")].map((f) => {
+            try { const d = f.contentDocument; return d && d.body ? d.body.innerText + "\\n" + framed(d) : ""; } catch (e) { return ""; }
+          }).join("\\n");
+          const text = ((document.body && document.body.innerText || "") + "\\n" + shadowed(document) + "\\n" + framed(document)).trim();
           const box = document.body && document.body.getBoundingClientRect();
           return JSON.stringify({
             url: location.href, ready: document.readyState, title: document.title,
             chars: text.length, text: text.slice(0, 300),
             width: box ? Math.round(box.width) : 0, height: box ? Math.round(box.height) : 0,
             elements: document.getElementsByTagName("*").length,
+            controls: [...document.querySelectorAll("input,button,select,textarea,canvas")].filter((e) => e.offsetWidth > 0).length,
             spinners: document.querySelectorAll('[class*=spinner],[class*=loader],[class*=loading]').length,
           });
         })()
         """
 
-    private static func popupState(for ext: InstalledExtension, key: String) async -> [String: Any]? {
+    private static func popupState(
+        for ext: InstalledExtension, key: String, manager: TabManager
+    ) async -> [String: Any]? {
         let em = ExtensionManager.shared
         guard let action = em.action(for: ext), action.presentsPopup else { return nil }
+        let shownTab = manager.selectedTab
         // the real click path: it grants activeTab, which popups rely on to see the page
         em.performAction(for: ext)
         var webView: WKWebView?
@@ -658,6 +697,8 @@ enum ExtensionLab {
         }
         let host = webView.window == nil
             ? backgroundWindow(hosting: webView, size: CGSize(width: 400, height: 600)) : nil
+        // an occluded view holds its animations, so a fade-in (Honey, Proton Pass) never shows
+        disableOcclusionThrottling(webView)
         defer {
             action.closePopup()
             em.pendingPopup = nil
@@ -665,7 +706,24 @@ enum ExtensionLab {
         }
         try? await Task.sleep(for: .seconds(3))
         var state = await evaluateState(in: webView)
-        state["shot"] = await snapshot(webView, name: key, part: "popup")
+        // a popup may draw only once its worker answers or a timer runs out (Redux DevTools 3.5 s,
+        // Auto Refresh Plus up to 10 s)
+        for _ in 0..<3 where state["chars"] as? Int == 0 {
+            try? await Task.sleep(for: .seconds(3))
+            state = await evaluateState(in: webView)
+        }
+        // a popup that closes itself for a tab it brings forward (onboarding, terms) leaves that tab
+        // as its surface: read when it's the extension's own page, else only named
+        if state["error"] != nil, let front = manager.selectedTab, front !== shownTab {
+            if front.url?.absoluteString.hasPrefix(ext.context.baseURL.absoluteString) == true {
+                await settle(front, timeout: 8)
+                state = await evaluateState(in: front.webView)
+            }
+            return state.merging(["handoff": front.url?.absoluteString ?? ""]) { $1 }
+        }
+        let shot = await snapshot(webView, name: key, part: "popup")
+        state["shot"] = shot?.file
+        state["inks"] = shot?.inks
         let wanted = webView.intrinsicContentSize
         state["wants"] = [Int(wanted.width), Int(wanted.height)]
         // `ARTEMIS_EXTLAB_PROBE`: an expression (a promise is awaited) read in the popup's own world
@@ -693,9 +751,12 @@ enum ExtensionLab {
         guard let url = ext.context.optionsPageURL else { return nil }
         let tab = manager.newTab(url: url, configuration: ext.context.pageConfiguration)
         defer { discard(tab, from: manager) }
+        disableOcclusionThrottling(tab.webView)
         await settle(tab, timeout: 8)
         var state = await evaluateState(in: tab.webView)
-        state["shot"] = await snapshot(tab.webView, name: key, part: "options")
+        let shot = await snapshot(tab.webView, name: key, part: "options")
+        state["shot"] = shot?.file
+        state["inks"] = shot?.inks
         return state
     }
 
@@ -735,18 +796,27 @@ enum ExtensionLab {
         unsafeBitCast(webView.method(for: selector), to: Setter.self)(webView, selector, false)
     }
 
-    private static func snapshot(_ webView: WKWebView, name: String, part: String) async -> String? {
+    /// `inks`: distinct colours (4 bits a channel) on a 48×48 grid; a closed shadow root's
+    /// drawing shows only here
+    private static func snapshot(_ webView: WKWebView, name: String, part: String) async -> (file: String, inks: Int)? {
         disableOcclusionThrottling(webView)
         let shot = await bounded(5) { try? await webView.takeSnapshot(configuration: nil) }
         guard let image = shot ?? nil,
             let tiff = image.tiffRepresentation,
-            let png = NSBitmapImageRep(data: tiff)?.representation(using: .png, properties: [:])
+            let bitmap = NSBitmapImageRep(data: tiff),
+            let png = bitmap.representation(using: .png, properties: [:])
         else { return nil }
         let shots = output.appendingPathComponent("shots", isDirectory: true)
         try? FileManager.default.createDirectory(at: shots, withIntermediateDirectories: true)
         let file = name.replacingOccurrences(of: "/", with: "_") + "-\(part).png"
         guard (try? png.write(to: shots.appendingPathComponent(file))) != nil else { return nil }
-        return "shots/" + file
+        var inks = Set<Int>()
+        for i in 0..<48 * 48 {
+            guard let c = bitmap.colorAt(x: i % 48 * bitmap.pixelsWide / 48, y: i / 48 * bitmap.pixelsHigh / 48)?
+                .usingColorSpace(.sRGB) else { continue }
+            inks.insert([c.redComponent, c.greenComponent, c.blueComponent].reduce(0) { $0 << 4 | Int($1 * 15) })
+        }
+        return ("shots/" + file, inks.count)
     }
 
     /// whichever of `work` and the timer ends first; a hung page never answers

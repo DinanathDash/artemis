@@ -504,7 +504,7 @@ final class AgentTask: Identifiable {
             case .problem: "problem"
             }
             // continuation lines are indented, so only an entry's own first line starts with "["
-            let text = entry.text.replacing("</earlier_chat", with: "</earlier-chat")
+            let text = entry.text.replacing(/<\s*\/\s*earlier_chat/.ignoresCase(), with: "</earlier-chat")
                 .split(omittingEmptySubsequences: false, whereSeparator: \.isNewline).joined(separator: "\n  ")
             let line = "[\(who)] \(text)\n"
             guard kept.count + line.count <= recordLimit else { break }
@@ -609,7 +609,7 @@ final class AgentTask: Identifiable {
     static let unasked = ["take_snapshot", "screenshot", "list_tabs", "list_spaces", "scroll", "hover", "wait_for", "show_tab", "close_tab"]
         .map { "mcp__artemis__\($0)" }.joined(separator: ",")
     /// the Claude Code release whose auto mode, permission asks and denial limit Artemis was checked against
-    static let checkedRelease = "2.1.337"
+    static let checkedRelease = "2.1.346"
 
     /// Auto runs under Claude Code's auto mode, whose classifier sees the user's messages and the
     /// calls; Manual and Bypass under its default mode, where Artemis answers each permission ask

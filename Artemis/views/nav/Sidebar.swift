@@ -220,6 +220,9 @@ struct Sidebar: View, Equatable {
     @State private var previousSettledSpace: Space.ID?
     /// false until the window is on screen: its first frame builds only the shown panel
     @State private var buildsNeighbours = false
+    @State private var pointerInTabs = false
+    /// the space whose rule outlives its Tidy while the pointer stays over the tabs, so rows don't jump under it
+    @State private var heldRule: Space.ID?
 
     var width: Double = 250
     /// the rig's width as its page-side edge heads, when a render-server mask draws that edge;
@@ -560,6 +563,7 @@ struct Sidebar: View, Equatable {
     /// only the live one reports frames and pointer to the shared state
     private func tabArea(_ space: Space, live: Bool) -> some View {
         let selectedID = live ? tabManager.selectedTabID : tabManager.shownPage(in: space)?.id
+        let tidies = tabManager.kind == .main && space.looseTodayCount >= TabManager.sortOfferCount
         return ScrollView {
             VStack(spacing: metrics.tabSpacing) {
                 if !space.pinnedCollapsed {
@@ -570,15 +574,24 @@ struct Sidebar: View, Equatable {
                     }
                 }
 
-                if !space.pinnedTabs.isEmpty {
-                    SectionRule()
-                        // equal breathing room on both sides of the divider,
-                        // independent of the uniform tab-to-tab spacing
-                        .padding(.vertical, metrics.pinnedDividerGap - metrics.tabSpacing)
-                        // the only mark between pinned and today tabs, so VoiceOver hears it as a heading
-                        .accessibilityElement()
-                        .accessibilityLabel("Today")
-                        .accessibilityAddTraits(.isHeader)
+                // with no pinned tabs the rule is there only to carry Tidy, which a Line header carries instead
+                if !space.pinnedTabs.isEmpty || headerStyle != .line && (tidies || live && heldRule == space.id) {
+                    HStack(spacing: 0) {
+                        SectionRule()
+                            // the only mark between pinned and today tabs, so VoiceOver hears it as a heading
+                            .accessibilityElement()
+                            .accessibilityLabel("Today")
+                            .accessibilityAddTraits(.isHeader)
+                        if live, tidies {
+                            TidyOffer().transition(.opacity.combined(with: .scale(scale: 0.8)))
+                        }
+                    }
+                    .animation(Motion.pop, value: tidies)
+                    // equal breathing room on both sides of the divider,
+                    // independent of the uniform tab-to-tab spacing
+                    .padding(.vertical, metrics.pinnedDividerGap - metrics.tabSpacing)
+                    // above both neighbours, which Tidy's hit area overlaps
+                    .zIndex(1)
                 }
 
                 NewTabRow(suppressHover: drag.isDragging)
@@ -593,6 +606,14 @@ struct Sidebar: View, Equatable {
             .background {
                 if live { ScrollViewProbe(scroll: scroll) }
             }
+        }
+        .onHover { inside in
+            guard live else { return }
+            pointerInTabs = inside
+            if !inside { heldRule = nil }
+        }
+        .onChange(of: tidies) { _, due in
+            if live, !due { heldRule = pointerInTabs ? space.id : nil }
         }
         // the scroll view clips too: it is wider than its rows by the glass's bleed
         .contentMargins(.horizontal, RowHighlight.glassBleed, for: .scrollContent)
@@ -625,6 +646,8 @@ struct Sidebar: View, Equatable {
             // resolver works in
             let list = measured.tabContentRect
             let point = CGPoint(x: location.x + list.minX, y: location.y + list.minY)
+            let row = measured.rowFrames.first { $0.rect.insetBy(dx: 0, dy: $0.rect.height / 4).contains(point) }
+            if case .tab(let id) = row?.entry, tabManager.dropLink(url, onRowOf: tabManager.currentSpace.tabs.first { $0.id == id }) { return true }
             switch resolveDrop(at: point, excluding: []) {
             case .list(let container, let index, _, _):
                 tabManager.addTab(from: url, to: container, at: index)
@@ -679,6 +702,13 @@ struct Sidebar: View, Equatable {
             } label: {
                 Label("New Live Folder…", systemImage: "antenna.radiowaves.left.and.right").labelStyle(.titleAndIcon)
             }
+            if Addons.ID.offered.contains(.easels) {
+                Button {
+                    tabManager.newEasel()
+                } label: {
+                    Label("New Easel", systemImage: "rectangle.3.group").labelStyle(.titleAndIcon)
+                }
+            }
             Divider()
             MenuEntriesView(entries: Self.headerMenuEntries(tabManager.currentSpace, in: tabManager))
         }
@@ -692,6 +722,11 @@ struct Sidebar: View, Equatable {
                 .button(space.pinnedCollapsed ? "Show Pinned Tabs" : "Hide Pinned Tabs", space.pinnedCollapsed ? "pin" : "pin.slash") {
                     withAnimation(Motion.pop) { tabManager.setPinnedCollapsed(space, !space.pinnedCollapsed) }
                 })
+        }
+        // only the tab count: the menu is built with the body, and reading every tab's address would redraw it on each load
+        if space.todayTabs.count > 1 {
+            entries.append(.button("Tidy Tabs", "wind") { tabManager.tidyTabs() })
+            entries.append(.button("Close Duplicate Tabs", "square.on.square") { tabManager.closeDuplicateTabs() })
         }
         return entries
     }
@@ -864,8 +899,7 @@ struct Sidebar: View, Equatable {
     private func focusSplitAsWhole(_ group: SplitGroup) {
         guard tabManager.displayedSplitGroup?.id != group.id else { return }
         tabManager.clearSelection()
-        let pane = group.lastFocusedID.flatMap { group.contains($0) ? $0 : nil } ?? group.tabIDs.first
-        tabManager.selectedTabID = pane
+        tabManager.showSplit(group)
         tabManager.isCommandBarVisible = false
     }
 
@@ -876,7 +910,7 @@ struct Sidebar: View, Equatable {
         var entries: [MenuEntry] = [
             .button(pinned ? "Unpin Split" : "Pin Split", pinned ? "pin.slash" : "pin") { tabManager.togglePin(group) },
             .divider,
-            .button(group.isLinked ? "Unlink Panes" : "Open Links in Next Pane", "link") {
+            .button(group.isLinked ? "Unlink Panes" : "Open Links in Other Pane", "link") {
                 tabManager.toggleSplitLinked(group)
             },
             .button("Unsplit", "rectangle") { tabManager.dissolveSplit(group) },
@@ -1604,34 +1638,41 @@ struct Sidebar: View, Equatable {
     /// carousel — i.e. everything shown when the library is closed. lives beside
     /// the library panel so the pair can slide between the two
     private var spaceContent: some View {
-        VStack(alignment: .leading, spacing: metrics.urlToTabsGap) {
+        VStack(alignment: .leading, spacing: 0) {
             if !showsToolbar {
                 UrlField()
                     .modifier(BlendedInk())
                     .environment(\.layoutDirection, .leftToRight)
+                    .padding(.bottom, metrics.urlToTabsGap)
             }
-            // global favourites stay fixed here, above the swiping space pager,
-            // so they persist across space switches. with none yet, the drop zone
-            // opens only once a dragged tab is pulled up past the space header
+            // the favourites sit above the swiping space pager. with none yet, the drop
+            // zone opens only once a dragged tab is pulled up past the space header
             Live {
-                if !tabManager.essentials.isEmpty || (drag.isDragging && revealEmptyEssentials) {
-                    EssentialsGrid(
-                        previewIndex: essentialZoneActive ? essentialDropIndex : nil,
-                        hiddenID: drag.fromEssentials ? drag.tab?.id : nil,
-                        dragActive: drag.isDragging)
-                        .modifier(BlendedInk())
-                        .environment(\.layoutDirection, .leftToRight)
-                        .background {
-                            GeometryReader { proxy in
-                                Color.clear
-                                    .onAppear { measured.essentialsFrame = proxy.frame(in: .named(Self.contentSpace)) }
-                                    .onChange(of: proxy.frame(in: .named(Self.contentSpace))) { _, f in measured.essentialsFrame = f }
-                            }
-                        }
+                if tabManager.essentials.isEmpty && drag.isDragging && revealEmptyEssentials {
+                    favouritesGrid([]).padding(.bottom, metrics.urlToTabsGap)
+                } else {
+                    SwitchingFavourites(gap: metrics.urlToTabsGap) { favouritesGrid($0) }
                 }
             }
             spacePager
         }
+    }
+
+    private func favouritesGrid(_ tabs: [BrowserTab]) -> some View {
+        EssentialsGrid(
+            tabs: tabs,
+            previewIndex: essentialZoneActive ? essentialDropIndex : nil,
+            hiddenID: drag.fromEssentials ? drag.tab?.id : nil,
+            dragActive: drag.isDragging)
+            .modifier(BlendedInk())
+            .environment(\.layoutDirection, .leftToRight)
+            .background {
+                GeometryReader { proxy in
+                    Color.clear
+                        .onAppear { measured.essentialsFrame = proxy.frame(in: .named(Self.contentSpace)) }
+                        .onChange(of: proxy.frame(in: .named(Self.contentSpace))) { _, f in measured.essentialsFrame = f }
+                }
+            }
     }
 
     private var currentIndex: Int {
@@ -1921,7 +1962,9 @@ struct Sidebar: View, Equatable {
 
     private var bottomBar: some View {
         VStack(spacing: 8) {
+            TidyPill()
             DownloadPill()
+            AgentPill()
             StoragePill()
             UpdatePill()
             bottomRow
@@ -2126,33 +2169,43 @@ private struct SpaceHeader: View {
     private var line: some View {
         let shown = (isHovering && !drag.isDragging) || isEditing || lineFocus != nil
         let top = metrics.pinnedDividerGap - metrics.urlToTabsGap
-        return SectionRule()
-            .padding(.horizontal, shown ? Self.lineControlWidth + 4 : 0)
-            .padding(.top, top)
-            .padding(.bottom, metrics.pinnedDividerGap)
-            .overlay(alignment: .top) {
-                HStack(spacing: 0) {
-                    lineButton(
-                        "chevron.down", rotation: space.pinnedCollapsed ? -90 : 0,
-                        label: space.pinnedCollapsed ? "Show Pinned Tabs" : "Hide Pinned Tabs", shown: shown,
-                        hover: $chevronHover, focus: .chevron
-                    ) {
-                        withAnimation(Motion.pop) { tabManager.setPinnedCollapsed(space, !space.pinnedCollapsed) }
+        // the only rule over Today when nothing is pinned, so Tidy sits here, past the pencil
+        let tidies = space.pinnedTabs.isEmpty && !SpaceLock.shared.isLocked(space) && space.looseTodayCount >= TabManager.sortOfferCount
+        return HStack(alignment: .top, spacing: 0) {
+            SectionRule()
+                .padding(.horizontal, shown ? Self.lineControlWidth + 4 : 0)
+                .padding(.top, top)
+                .padding(.bottom, metrics.pinnedDividerGap)
+                .overlay(alignment: .top) {
+                    HStack(spacing: 0) {
+                        lineButton(
+                            "chevron.down", rotation: space.pinnedCollapsed ? -90 : 0,
+                            label: space.pinnedCollapsed ? "Show Pinned Tabs" : "Hide Pinned Tabs", shown: shown,
+                            hover: $chevronHover, focus: .chevron
+                        ) {
+                            withAnimation(Motion.pop) { tabManager.setPinnedCollapsed(space, !space.pinnedCollapsed) }
+                        }
+                        Spacer(minLength: 0)
+                        lineButton("pencil", label: "Edit Space…", shown: shown, hover: $editHover, focus: .edit) { isEditing = true }
                     }
-                    Spacer(minLength: 0)
-                    lineButton("pencil", label: "Edit Space…", shown: shown, hover: $editHover, focus: .edit) { isEditing = true }
+                    .padding(.horizontal, 4)
+                    // centred on the rule
+                    .offset(y: top + 0.5 - Self.lineControlHeight / 2)
                 }
-                .padding(.horizontal, 4)
-                // centred on the rule
-                .offset(y: top + 0.5 - Self.lineControlHeight / 2)
+            if tidies {
+                TidyOffer()
+                    .padding(.top, top)
+                    .transition(.opacity.combined(with: .scale(scale: 0.8)))
             }
-            .animation(Motion.hover, value: shown)
-            .contentShape(Rectangle())
-            .onHover { isHovering = $0 }
-            .accessibilityElement(children: .contain)
-            .accessibilityLabel(space.name)
-            .accessibilityValue(space.pinnedCollapsed ? "pinned tabs hidden" : "")
-            .accessibilityAddTraits(.isHeader)
+        }
+        .animation(Motion.pop, value: tidies)
+        .animation(Motion.hover, value: shown)
+        .contentShape(Rectangle())
+        .onHover { isHovering = $0 }
+        .accessibilityElement(children: .contain)
+        .accessibilityLabel(space.name)
+        .accessibilityValue(space.pinnedCollapsed ? "pinned tabs hidden" : "")
+        .accessibilityAddTraits(.isHeader)
     }
 
     private static let lineControlWidth: CGFloat = 20
@@ -2254,6 +2307,43 @@ private struct NewTabRow: View {
     }
 }
 
+/// Tidy Tabs at the right end of the rule over Today, once Today's loose tabs pile up; a click files them at once.
+/// lays out as the rule's 1pt line, its row-height hit area spilling over both neighbours
+private struct TidyOffer: View {
+    @Environment(TabManager.self) private var tabManager
+    @Environment(SidebarDragState.self) private var drag
+    private let metrics = SidebarMetrics.standard
+    @Environment(\.chromeInk) private var ink
+    @State private var isHovering = false
+
+    var body: some View {
+        Button {
+            tabManager.tidyTabs()
+        } label: {
+            HStack(spacing: 4) {
+                Image(systemName: "wind")
+                Text("Tidy")
+            }
+            .font(.system(size: 12, weight: .medium))
+            .foregroundStyle(ink.opacity(isHovering ? 0.9 : 0.6))
+            .padding(.horizontal, metrics.rowTrailingPadding)
+            .frame(height: metrics.rowHeight)
+            .contentShape(.rect)
+        }
+        .buttonStyle(.plain)
+        .fixedSize()
+        .onHover {
+            isHovering = $0 && !drag.isDragging
+            if isHovering, Addons.canRun(IntelligenceKeys.sortTabs) { Task { await Addons.intelligence?.prewarmSorting() } }
+        }
+        .animation(Motion.hover, value: isHovering)
+        .disabled(tabManager.isTidying)
+        .tooltip("Tidy Tabs")
+        .accessibilityLabel("Tidy Tabs")
+        .frame(height: 1)
+    }
+}
+
 /// one tab inside a split's merged sidebar row: favicon + title in a rounded
 /// pill. the focused pane (the one the url bar drives) is brighter; the others
 /// carry a standing light-grey highlight. tapping a pane focuses it
@@ -2285,11 +2375,11 @@ private struct SplitSegmentCell: View {
             Text(tab.displayTitle)
                 .font(.system(size: metrics.fontSize))
                 .lineLimit(1)
-                .truncationMode(.tail)
                 .foregroundStyle(ink)
+                .fadesWhenTooLong(tab.displayTitle)
                 .frame(maxWidth: .infinity, alignment: .leading)
             if let shown {
-                HoverIconButton(boxSize: metrics.closeBoxSize, action: shown.action) {
+                HoverIconButton(boxSize: metrics.closeBoxSize, inRow: true, action: shown.action) {
                     MinusCrossGlyph(isCross: shown.isCross)
                 }
                 .frame(height: 16)
@@ -2297,7 +2387,8 @@ private struct SplitSegmentCell: View {
             }
         }
         .padding(.leading, 8)
-        .padding(.trailing, shown == nil ? 8 : 2)
+        // the control as far from the title (the stack's spacing) as from the pane's end
+        .padding(.trailing, shown == nil ? 8 : 6)
         .frame(height: metrics.rowHeight)
         .background(RowHighlight(opacity: plain ? 0 : 0.12, isSelected: lit && !plain))
         .onHover { isHovering = $0 }
@@ -2313,7 +2404,7 @@ private struct SplitSegmentCell: View {
                 .frame(width: 16, height: 16)
                 .clipShape(RoundedRectangle(cornerRadius: Radius.glyph))
         } else {
-            Image(systemName: "globe")
+            Image(systemName: tab.glyph)
                 .font(.system(size: 12))
                 .foregroundStyle(ink.opacity(0.6))
                 .frame(width: 16, height: 16)
@@ -2408,8 +2499,11 @@ struct TabRow: View {
         .accessibilityAction { select() }
         .accessibilityActions { TabRowMenu(row: self, spoken: true) }
         .focusable(interactions: .activate)
-        .onKeyPress(keys: [.return, .space]) { _ in
-            if squareFocused { tabManager.returnToPinnedURL(tab) } else { select() }
+        // SwiftUI's key-view cache keeps a removed row's handler, so it holds no page; the copied
+        // `FocusState` reads the square's live focus, where `$squareFocused` reads false
+        .onKeyPress(keys: [.return, .space]) { [weak tab, manager = tabManager, square = _squareFocused] _ in
+            guard let tab else { return .ignored }
+            if square.wrappedValue { manager.returnToPinnedURL(tab) } else { Self.select(tab, in: manager) }
             return .handled
         }
         // ⌘-click stages this tab for a split; ⇧-click extends the range; a plain
@@ -2468,20 +2562,28 @@ struct TabRow: View {
             hintTask?.cancel()
             justRenamed = false
         }
-        .onHover { hovering in
-            isHovering = hovering
-            tabManager.hoverRow(tab, hovering)
-        }
+        .onHover(perform: Self.hover(tab, in: tabManager, setting: $isHovering))
         .modifier(TabPreviewHover(tab: tab))
         .onDisappear { stopFlagsMonitor() }
         .contextMenu { TabRowMenu(row: self) }
     }
 
     /// picking a tab is a decision: it also dismisses the command bar
-    private func select() {
-        tabManager.clearSelection()
-        tabManager.selectedTabID = tab.id
-        tabManager.isCommandBarVisible = false
+    private func select() { Self.select(tab, in: tabManager) }
+
+    private static func select(_ tab: BrowserTab, in manager: TabManager) {
+        manager.clearSelection()
+        manager.selectedTabID = tab.id
+        manager.isCommandBarVisible = false
+    }
+
+    /// SwiftUI's hover responders keep a removed row's handler, so it holds no page. a binding, as a
+    /// copied `State` written from it never reaches the row
+    private static func hover(_ tab: BrowserTab, in manager: TabManager, setting hovered: Binding<Bool>) -> (Bool) -> Void {
+        { [weak tab] hovering in
+            hovered.wrappedValue = hovering
+            if let tab { manager.hoverRow(tab, hovering) }
+        }
     }
 
     /// the ordinary row: favicon, title and accessory under one full-width highlight
@@ -2504,9 +2606,8 @@ struct TabRow: View {
             }
             .animation(Motion.pop, value: showsRenameHint)
             .frame(maxWidth: .infinity, alignment: .leading)
-            // keep 12pt between text end and whatever is to its right
-            // (accessory when shown, row edge when not)
-            .padding(.trailing, showsHover ? 0 : 3)
+            // hovered, the ✕ sits as far from the title's end as from the row's end (8: the stack's spacing)
+            .padding(.trailing, showsHover ? metrics.rowTrailingPadding - 8 : 3)
 
             accessory(visible: showsHover)
         }
@@ -2650,7 +2751,7 @@ struct TabRow: View {
                 .frame(width: 16, height: 16)
                 .clipShape(RoundedRectangle(cornerRadius: Radius.glyph))
         } else {
-            Image(systemName: "globe")
+            Image(systemName: tab.glyph)
                 .font(.system(size: 12))
                 .foregroundStyle(ink.opacity(0.6))
                 .frame(width: 16, height: 16)
@@ -2712,10 +2813,17 @@ struct TabRow: View {
                     .frame(height: 16)
                     .tooltip("Used by \(agent)" + advancedNote)
             }
+            if PageWatcher.isWatched(tab) {
+                Image(systemName: "eye")
+                    .font(.system(size: 10))
+                    .foregroundStyle(ink.opacity(0.5))
+                    .frame(height: 16)
+                    .tooltip("Watching for changes")
+            }
             if tab.isCapturing {
                 HoverIconButton(
                     tab.usesCamera ? "video.fill" : "mic.fill",
-                    boxSize: metrics.closeBoxSize
+                    boxSize: metrics.closeBoxSize, inRow: true
                 ) {
                     tab.stopCapture()
                 }
@@ -2730,7 +2838,7 @@ struct TabRow: View {
             if showsAudioControl {
                 HoverIconButton(
                     tab.isMuted ? "speaker.slash.fill" : "speaker.wave.2.fill",
-                    boxSize: metrics.closeBoxSize
+                    boxSize: metrics.closeBoxSize, inRow: true
                 ) {
                     tab.toggleMuted()
                 }
@@ -2749,7 +2857,7 @@ struct TabRow: View {
                 // keeps the pin; once dormant "✕" archives it. never both at once
                 let keepsPin = tab.isPinned && tab.pendingURL == nil
                 // one button for both, so the – can turn into the ✕ in place
-                HoverIconButton(boxSize: metrics.closeBoxSize) {
+                HoverIconButton(boxSize: metrics.closeBoxSize, inRow: true) {
                     tabManager.closeRow(tab)
                 } icon: {
                     MinusCrossGlyph(isCross: !keepsPin)
@@ -2861,6 +2969,7 @@ private struct DragGhost: View {
                     .font(.system(size: metrics.fontSize))
                     .lineLimit(1)
                     .foregroundStyle(ink)
+                    .fadesWhenTooLong(tab.displayTitle)
                 Spacer(minLength: 0)
             }
             .padding(.leading, titleInset)
@@ -2887,7 +2996,7 @@ private struct DragGhost: View {
                 .frame(width: 16, height: 16)
                 .clipShape(RoundedRectangle(cornerRadius: Radius.glyph, style: .continuous))
         } else {
-            Image(systemName: "globe")
+            Image(systemName: tab.glyph)
                 .font(.system(size: 12))
                 .foregroundStyle(ink.opacity(0.6))
                 .frame(width: 16, height: 16)
@@ -3023,7 +3132,7 @@ struct TabMenu {
         let space = tabManager.currentSpace
         if tabManager.selection.count >= SplitGroup.minPanes, tabManager.selection.contains(tab.id) {
             return [
-                .button("Open \(tabManager.selection.count) Tabs in Split View", "rectangle.split.2x1") {
+                .button("Open \(min(tabManager.selection.count, SplitGroup.maxPanes)) Tabs in Split View", "rectangle.split.2x1") {
                     tabManager.createSplitFromSelection()
                 }
             ]
@@ -3145,13 +3254,18 @@ private struct LivePanelOnly<Content: View>: View {
     }
 }
 
-/// springs the bottom bar's pills in and out. reads the update flow and the shelf in a body of
-/// its own, so a download's progress never rebuilds the sidebar
+/// springs the bottom bar's pills in and out. reads the update flow, the shelf and the sort note in a
+/// body of its own, so a download's progress never rebuilds the sidebar
 private struct PillMotion: ViewModifier {
+    @Environment(TabManager.self) private var tabManager
+
     func body(content: Content) -> some View {
         content
+            .animation(Motion.pop, value: tabManager.tidyNote)
+            .animation(Motion.pop, value: tabManager.isTidying)
             .animation(Motion.pop, value: Updates.shared.flow.showsPill)
             .animation(Motion.pop, value: StorageNotice.shared.failure)
+            .animation(Motion.pop, value: AgentBridge.shared.connectedTitle)
             .animation(Motion.pop, value: DownloadManager.shared.shelf.map(\.id))
     }
 }
@@ -3252,6 +3366,10 @@ private struct PagerHostRepresentable: NSViewRepresentable {
     let mirrored: Bool
     let followsSpaces: Bool
     let onRest: ((Int) -> Void)?
+
+    func sizeThatFits(_ proposal: ProposedViewSize, nsView: PagerHostView, context: Context) -> CGSize? {
+        CGSize(width: proposal.width ?? 0, height: proposal.height ?? 0)
+    }
 
     func makeNSView(context: Context) -> PagerHostView {
         let view = PagerHostView()
@@ -3469,6 +3587,64 @@ private struct PanelSlot<Content: View>: View, Equatable {
 
     static func == (lhs: Self, rhs: Self) -> Bool {
         !lhs.live && !rhs.live && lhs.space === rhs.space
+    }
+}
+
+/// the favourites, grown and shrunk with the strip's position wherever it passes between a
+/// profile with favourites and one without: in step with a swipe, and with a switch's glide
+private struct SwitchingFavourites<Grid: View>: View {
+    @Environment(TabManager.self) private var tabManager
+    let gap: CGFloat
+    let grid: ([BrowserTab]) -> Grid
+    /// what was last drawn, kept to shrink away once nothing around the strip has favourites
+    @State private var lastDrawn: Profile.ID?
+
+    var body: some View {
+        let position = tabManager.backdropPosition
+        let lower = Int(position.rounded(.down)), upper = Int(position.rounded(.up))
+        let below = favoured(lower), above = favoured(upper)
+        let reveal: Double = upper == lower
+            ? (below == nil ? 0 : 1)
+            : (below == nil ? 0 : Double(upper) - position) + (above == nil ? 0 : position - Double(lower))
+        let current = tabManager.essentials.isEmpty ? nil : tabManager.currentProfile
+        if let drawn = current ?? below ?? above ?? tabManager.profiles.first(where: { $0.id == lastDrawn }) {
+            let live = drawn === current && reveal == 1
+            RevealLayout(amount: reveal, gap: gap) {
+                grid(drawn.essentials)
+                    .scaleEffect(reveal, anchor: .top)
+                    .opacity(reveal)
+            }
+            .allowsHitTesting(live)
+            .accessibilityHidden(!live)
+            .onChange(of: drawn.id, initial: true) { _, id in lastDrawn = id }
+        }
+    }
+
+    /// the profile of the strip's slot, when it has favourites to show
+    private func favoured(_ slot: Int) -> Profile? {
+        let strip = tabManager.stripSpaces
+        guard tabManager.kind != .incognito, strip.indices.contains(slot) else { return nil }
+        let profile = tabManager.core.profile(of: strip[slot])
+        return profile.essentials.isEmpty ? nil : profile
+    }
+}
+
+/// its content at full width, taking `amount` of the content's height plus `gap`
+private struct RevealLayout: Layout {
+    var amount: Double
+    let gap: CGFloat
+    var animatableData: Double {
+        get { amount }
+        set { amount = newValue }
+    }
+
+    func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) -> CGSize {
+        let size = subviews.first?.sizeThatFits(.init(width: proposal.width, height: nil)) ?? .zero
+        return CGSize(width: proposal.width ?? size.width, height: (size.height + gap) * max(amount, 0))
+    }
+
+    func placeSubviews(in bounds: CGRect, proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) {
+        subviews.first?.place(at: bounds.origin, proposal: .init(width: bounds.width, height: nil))
     }
 }
 

@@ -12,7 +12,7 @@ enum ExternalSchemes {
     private static let internallyHandled: Set<String> = [
         "http", "https", "about", "data", "blob", "javascript", "file",
         // extension pages resolve inside web views built from the extension runtime
-        "webkit-extension", "safari-web-extension", "chrome-extension", "moz-extension", SandboxPages.scheme,
+        "webkit-extension", "safari-web-extension", "chrome-extension", "moz-extension", SandboxPages.scheme, EaselPages.scheme,
     ]
 
     /// schemes never handed out, whatever the user clicks

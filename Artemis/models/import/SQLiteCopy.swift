@@ -42,22 +42,30 @@ nonisolated enum SQLiteCopy {
     /// One integer from the live file, opened immutable: no copy, no lock, and the write-ahead
     /// log ignored, unless that reads 0 beside a non-empty log. For survey counts only.
     static func count(_ url: URL, _ sql: String) -> Int {
-        let live = immutableCount(url, sql)
-        let log = (try? FileManager.default.attributesOfItem(atPath: url.path + "-wal")[.size] as? Int) ?? 0
-        guard live == 0, log > 0 else { return live }
+        let live = immutable(url) { scalar($0, sql) } ?? 0
+        guard live == 0, hasLog(url) else { return live }
         return withDatabase(at: url) { scalar($0, sql) } ?? 0
     }
 
-    private static func immutableCount(_ url: URL, _ sql: String) -> Int {
-        guard var parts = URLComponents(url: url, resolvingAgainstBaseURL: false) else { return 0 }
+    /// `body` against the live file opened immutable, or against a copy when its write-ahead log holds rows
+    static func reading<T>(_ url: URL, _ body: (OpaquePointer) -> T) -> T? {
+        hasLog(url) ? withDatabase(at: url, body) : immutable(url, body)
+    }
+
+    private static func hasLog(_ url: URL) -> Bool {
+        ((try? FileManager.default.attributesOfItem(atPath: url.path + "-wal")[.size] as? Int) ?? 0) > 0
+    }
+
+    private static func immutable<T>(_ url: URL, _ body: (OpaquePointer) -> T) -> T? {
+        guard var parts = URLComponents(url: url, resolvingAgainstBaseURL: false) else { return nil }
         parts.query = "immutable=1"
-        guard let uri = parts.url?.absoluteString else { return 0 }
+        guard let uri = parts.url?.absoluteString else { return nil }
         var handle: OpaquePointer?
         defer { sqlite3_close(handle) }
         guard sqlite3_open_v2(uri, &handle, SQLITE_OPEN_READONLY | SQLITE_OPEN_URI, nil) == SQLITE_OK,
             let db = handle
-        else { return 0 }
-        return scalar(db, sql)
+        else { return nil }
+        return body(db)
     }
 
     /// each row of `sql`; nothing when it doesn't prepare, as on a database that isn't one

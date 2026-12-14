@@ -206,6 +206,11 @@ extension SelfTest {
         record(
             "history: typing a page is recorded against it",
             store.entries.first { $0.url == once }?.typedCount == 1)
+        let committed = URL(string: "https://typed.selftest.example/")!
+        store.record(url: committed, title: "T")
+        if let typed = URLInput.directURL("typed.selftest.example") { store.markTyped(typed) }
+        let bareTyped = store.entries.first { $0.url == committed }?.typedCount ?? -1
+        record("history: a typed bare host counts against the page WebKit committed", bareTyped == 1, "\(bareTyped)")
         record(
             "history: hosts are offered for autofill by frecency",
             store.autofillCandidates("alpha.selftest").first?.entry.url == often)
@@ -379,6 +384,31 @@ extension SelfTest {
             "bar: a completed host opens from row 0, what you typed is searched from row 1",
             filled.first?.url?.host() == "zephyrtest.selftest.example" && isSearchRow(filled.dropFirst().first),
             filled.prefix(2).map(\.title).joined(separator: " / "))
+        let dev = URL(string: "http://devbox.localhost:5173/")!
+        for _ in 0..<3 { manager.history.record(url: dev, title: "Dev") }
+        let devFill = engine.autofill(for: "devbo")
+        let devRow = engine.items(input: "devbo", scope: nil, textHits: [], suggestions: [], autofill: devFill).first
+        // a second port in history close behind, and a tab whose load failed before anything committed
+        manager.history.record(url: dev, title: "Dev")
+        for _ in 0..<3 { manager.history.record(url: URL(string: "http://devbox.localhost:3000/")!, title: "Dev 2") }
+        let rivalFill = engine.autofill(for: "devbo")
+        manager.history.forget { $0.url.host() == "devbox.localhost" }
+        let failedServer = URL(string: "http://devserver.localhost:4000/")!
+        for _ in 0..<5 { manager.history.record(url: failedServer, title: "Server") }
+        let unloaded = manager.newTab(url: nil, select: false, opensBar: false)
+        unloaded.webView(
+            unloaded.webView, didFailProvisionalNavigation: nil,
+            withError: NSError(
+                domain: NSURLErrorDomain, code: NSURLErrorCannotConnectToHost,
+                userInfo: [NSURLErrorFailingURLErrorKey: failedServer]))
+        let unloadedFill = engine.autofill(for: "devse")
+        manager.close(unloaded)
+        manager.history.forget { $0.url == failedServer }
+        record(
+            "bar: a completed dev-server host keeps its port",
+            devFill != nil && devRow?.url?.port == 5173 && rivalFill?.host == "devbox.localhost:5173"
+                && unloadedFill?.host == "devserver.localhost:4000",
+            "\(devRow?.url?.absoluteString ?? "none"), two ports \(rivalFill?.host ?? "none"), unloaded \(unloadedFill?.host ?? "none")")
 
         // a page you live in is the strongest thing the ranking can produce, and
         // it still doesn't get row 0

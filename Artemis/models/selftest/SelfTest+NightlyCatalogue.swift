@@ -124,6 +124,10 @@ extension SelfTest {
         record(
             "nightly catalogue: a newer catalogue with a bad signature is ignored, so it can't re-pin the download",
             forgedClean && addons.installed.contains(.devTools) && Addons.serial == serial && Addons.pending[.devTools] == nil)
+        let expiredClean = await install(from: "expired")
+        record(
+            "nightly catalogue: a newer, signed catalogue past its date is ignored, so it can't re-pin the download",
+            expiredClean && addons.installed.contains(.devTools) && Addons.serial == serial && Addons.pending[.devTools] == nil)
         let tamperedClean = await install(from: "tampered")
         record(
             "nightly catalogue: a tampered zip on the site is refused, says it didn't pass its check, and leaves nothing installed",

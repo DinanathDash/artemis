@@ -6,14 +6,6 @@ import ImageIO
 import UniformTypeIdentifiers
 import WebKit
 
-/// what a capture takes of a page
-enum CaptureArea: Equatable {
-    /// in the web view's points, top-left origin; may reach past the viewport
-    case rect(CGRect)
-    case visible
-    case fullPage
-}
-
 /// how the page's CSS pixels lie in its web view
 struct PageGeometry {
     /// points per CSS pixel
@@ -102,7 +94,7 @@ extension BrowserTab {
 
     /// `strips`, one-page PDFs each `captureStrip` points tall but the last, stacked on white into `size`
     /// points, at `screen` pixels a point or as many as `capturePixelCap` allows
-    @concurrent private nonisolated static func rasterised(_ strips: [Data], size: CGSize, screen: CGFloat) async -> CGImage? {
+    @concurrent nonisolated static func rasterised(_ strips: [Data], size: CGSize, screen: CGFloat) async -> CGImage? {
         guard size.width >= 1, size.height >= 1 else { return nil }
         // a strip is a whole number of pixels, so no seam is blended
         let scale = (min(screen, (capturePixelCap / (size.width * size.height)).squareRoot()) * captureStrip).rounded(.down) / captureStrip
@@ -124,6 +116,22 @@ extension BrowserTab {
         }
         return context.makeImage()
     }
+
+    /// `image` as a PNG, scaled down to at most `side` pixels a side
+    @concurrent nonisolated static func png(_ image: CGImage, side: Int) async -> Data? {
+        let scale = min(1, CGFloat(side) / CGFloat(max(image.width, image.height)))
+        var image = image
+        if scale < 1, let context = CGContext(
+            data: nil, width: max(1, Int(CGFloat(image.width) * scale)), height: max(1, Int(CGFloat(image.height) * scale)),
+            bitsPerComponent: 8, bytesPerRow: 0, space: CGColorSpace(name: CGColorSpace.sRGB)!,
+            bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue)
+        {
+            context.interpolationQuality = .high
+            context.draw(image, in: CGRect(x: 0, y: 0, width: context.width, height: context.height))
+            image = context.makeImage() ?? image
+        }
+        return NSBitmapImageRep(cgImage: image).representation(using: .png, properties: [:])
+    }
 }
 
 /// an image in the Library's Captures list
@@ -140,7 +148,7 @@ nonisolated struct CaptureFile: Identifiable, Equatable {
 
 /// captures on disk: Artemis's own folder, and the macOS screenshot folder read beside it
 nonisolated enum CaptureLibrary {
-    static let showsScreenshotsKey = "capturesShowScreenshots"
+    static let showsScreenshotsKey = CaptureKeys.showsScreenshots
     static var showsScreenshots: Bool { UserDefaults.standard.object(forKey: showsScreenshotsKey) as? Bool ?? true }
 
     static let folder: URL = {
@@ -163,36 +171,6 @@ nonisolated enum CaptureLibrary {
     private static let whereFroms = "com.apple.metadata:kMDItemWhereFroms"
     private static let screenCapture = "com.apple.metadata:kMDItemIsScreenCapture"
 
-    /// `scale` pixels a point is written as the file's resolution, so it opens at its point size; `quality` is 0…1, for lossy types
-    static func encoded(_ image: CGImage, scale: CGFloat, as type: UTType = .png, quality: Double? = nil) -> Data? {
-        let data = NSMutableData()
-        guard let destination = CGImageDestinationCreateWithData(data, type.identifier as CFString, 1, nil) else { return nil }
-        var properties: [CFString: Any] = [kCGImagePropertyDPIWidth: 72 * scale, kCGImagePropertyDPIHeight: 72 * scale]
-        properties[kCGImageDestinationLossyCompressionQuality] = quality
-        CGImageDestinationAddImage(destination, image, properties as CFDictionary)
-        return CGImageDestinationFinalize(destination) ? data as Data : nil
-    }
-
-    /// PNG-encodes `image` over `file`
-    @concurrent static func write(_ image: CGImage, scale: CGFloat, to file: URL, source: URL?) async throws {
-        guard let data = encoded(image, scale: scale) else { throw CocoaError(.fileWriteUnknown) }
-        try await write(data, to: file, source: source)
-    }
-
-    /// writes an encoded capture over `file`, remembering `source` as Finder's "Where from"
-    @concurrent static func write(_ data: Data, to file: URL, source: URL?) async throws {
-        try writeNow(data, to: file, source: source)
-    }
-
-    /// `write` on the calling thread, for a quit, after which no task runs
-    static func writeNow(_ data: Data, to file: URL, source: URL?) throws {
-        try data.write(to: file, options: .atomic)
-        if let source, let list = try? PropertyListSerialization.data(
-            fromPropertyList: [source.absoluteString], format: .binary, options: 0) {
-            _ = list.withUnsafeBytes { setxattr(file.path, whereFroms, $0.baseAddress, list.count, 0, 0) }
-        }
-    }
-
     /// an unused PNG path in `directory` named after `title`
     static func freshFile(named title: String, in directory: URL = folder) -> URL {
         var units = 0
@@ -208,11 +186,6 @@ nonisolated enum CaptureLibrary {
     static func copy(_ png: Data) {
         pasteboard.clearContents()
         pasteboard.setData(png, forType: .png)
-    }
-
-    static func copy(_ text: String) {
-        pasteboard.clearContents()
-        pasteboard.setString(text, forType: .string)
     }
 
     private static func attribute(_ name: String, of url: URL) -> Data? {

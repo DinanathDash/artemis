@@ -88,6 +88,7 @@ struct FolderRow: View {
                 .font(.system(size: metrics.fontSize, weight: .medium))
                 .foregroundStyle(ink.opacity(0.85))
                 .lineLimit(1)
+                .fadesWhenTooLong(folder.name)
         }
     }
 
@@ -252,6 +253,7 @@ struct FolderDragGhost: View {
                 .font(.system(size: metrics.fontSize, weight: .medium))
                 .foregroundStyle(ink)
                 .lineLimit(1)
+                .fadesWhenTooLong(folder.name)
             Spacer(minLength: 0)
         }
         .padding(.horizontal, metrics.rowLeadingPadding)

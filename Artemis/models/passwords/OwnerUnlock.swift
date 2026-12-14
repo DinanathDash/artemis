@@ -67,10 +67,27 @@ enum OwnerUnlock {
 
     /// the only way to the system sheet; the self-test swaps in its own
     static var check: (String) async -> Bool = { reason in
-        let evaluated = LAContext()
-        guard (try? await evaluated.evaluatePolicy(.deviceOwnerAuthentication, localizedReason: reason)) == true
-        else { return false }
-        return true
+        await prompting {
+            let evaluated = LAContext()
+            guard (try? await evaluated.evaluatePolicy(.deviceOwnerAuthentication, localizedReason: reason)) == true
+            else { return false }
+            return true
+        }
+    }
+    /// a sheet is up; the focus it takes from the app locks no space
+    static var isPrompting: Bool { prompts > 0 }
+    private static var prompts = 0
+    static func prompting(_ sheet: () async -> Bool) async -> Bool {
+        prompts += 1
+        defer {
+            prompts -= 1
+            // a sheet left for another app locks once it is gone
+            Task {
+                try? await Task.sleep(for: .seconds(1))
+                if !isPrompting, !NSApp.isActive { SpaceLock.shared.relock() }
+            }
+        }
+        return await sheet()
     }
     /// when the last check passed; the self-test backdates it
     static var unlockedAt: Date?

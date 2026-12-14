@@ -48,6 +48,17 @@ extension SelfTest {
         tab.setMuted(false)
         // the rebuilt tab is ephemeral, so its reset isn't remembered: the site's 150% is forgotten here
         ZoomStore.shared.setZoom(ZoomStore.defaultZoom, for: URL(string: "https://selftest.example/"))
+
+        let ghost = BrowserTab()
+        ghost.rebuildWebView(with: WKWebsiteDataStore.nonPersistent())
+        await navigate(ghost, to: URL(string: "https://z.selftest.example/a")!)
+        ghost.zoomIn()
+        await navigate(ghost, to: URL(string: "https://z.selftest.example/b")!)
+        record(
+            "tab: incognito zoom holds across a same-site load, written nowhere",
+            abs(ghost.zoomLevel - 1.15) < 0.001 && abs(ghost.webView.pageZoom - 1.15) < 0.001
+                && ZoomStore.shared.levels["z.selftest.example"] == nil,
+            "\(ghost.zoomLevel)")
     }
 }
 #endif

@@ -121,8 +121,10 @@ extension SelfTest {
         // a load asked for before WebKit has reported the stop: its isLoading never drops between the two
         let gif = Data(base64Encoded: "R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7")!
         let (answers, answered) = AsyncStream<Void>.makeStream()
+        let hits = OSAllocatedUnfairLock(initialState: [String: [Date]]())
         guard
             let server = LiveLoopback(reply: { path, port in
+                hits.withLock { $0[path, default: []].append(Date()) }
                 let slow = path.hasPrefix("/slow")
                 if slow { Thread.sleep(forTimeInterval: 0.8) }
                 if path.hasPrefix("/cross") { answered.yield() }
@@ -179,6 +181,15 @@ extension SelfTest {
         record(
             "load bar: a load asked for as a cross-site load commits still happens, and loading ends",
             dropped.isEmpty, dropped.joined(separator: "; "))
+        // a commit re-asks at once for a load WebKit may already have sent; a lost start is asked again 2 s on
+        let twice = hits.withLock { hits in
+            (0..<8).flatMap { ["/base\($0)", "/cross\($0)", "/second\($0)"] }.compactMap { path -> String? in
+                let times = hits[path] ?? []
+                let quick = times.count == 2 && path.hasPrefix("/second") && times[1].timeIntervalSince(times[0]) < 1
+                return times.count == 1 || quick ? nil : "\(path) ×\(times.count)"
+            }
+        }
+        record("load bar: and the server gets each of those pages once, or twice at once when a commit asks again", twice.isEmpty, twice.joined(separator: ", "))
 
         var lost: [String] = []
         let landed = URL(string: "http://localhost:\(server.port)/landed")!
@@ -196,6 +207,41 @@ extension SelfTest {
         }
         record(
             "load bar: and so does one that redirects to another site", lost.isEmpty, lost.joined(separator: "; "))
+
+        // WebKit loses a load whose reused process dies before it starts: the cached page's process,
+        // frozen, then killed, as the next same-site load moves into it
+        do {
+            let lone = manager.newTab(configuration: BrowserTab.defaultConfiguration(dataStore: .nonPersistent()), select: false)
+            defer { manager.close(lone) }
+            func process() -> Int32 { lone.webView.spiValue(forKey: "_webProcessIdentifier") as? Int32 ?? 0 }
+            func settle(on url: URL, ticks: Int = 150) async {
+                for _ in 0..<ticks where lone.webView.isLoading || lone.url != url { try? await Task.sleep(for: .milliseconds(20)) }
+            }
+            let first = URL(string: "http://127.0.0.1:\(server.port)/lone")!
+            let away = URL(string: "http://localhost:\(server.port)/lone")!
+            let back = URL(string: "http://127.0.0.1:\(server.port)/lone2")!
+            lone.load(first)
+            await settle(on: first)
+            let cached = process()
+            lone.load(away)
+            await settle(on: away)
+            if cached > 0, cached != getpid(), lone.url == away, process() != cached, kill(cached, SIGSTOP) == 0 {
+                lone.load(back)
+                try? await Task.sleep(for: .milliseconds(100))
+                kill(cached, SIGKILL)
+                await settle(on: back, ticks: 350)
+                record(
+                    "load bar: a load whose new process dies before it starts still happens, and loading ends",
+                    !lone.webView.isLoading && lone.url == back
+                        && lone.loadTrace?.lines.contains { $0.contains("start lost, asked again") } == true,
+                    "on \(lone.url?.absoluteString ?? "nothing"), \(lone.webView.isLoading ? "loading" : "loaded") 7 s later; trace "
+                        + (lone.loadTrace?.lines.suffix(8).joined(separator: " | ") ?? "off"))
+            } else {
+                record(
+                    "load bar: a load whose new process dies before it starts still happens, and loading ends", false,
+                    "no cached process to stop: \(cached) → \(process()) on \(lone.url?.absoluteString ?? "nothing")")
+            }
+        }
 
         // a download waiting on the site's answer holds its navigation open
         let origin = "http://127.0.0.1:\(server.port)"

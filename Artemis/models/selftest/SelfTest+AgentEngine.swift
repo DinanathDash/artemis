@@ -41,12 +41,26 @@ extension SelfTest {
         await agentSettled(task)
         let folder = AgentTask.folders.appending(path: task.id.uuidString)
         let flags = (try? String(contentsOf: folder.appending(path: "args"), encoding: .utf8)) ?? ""
+        let argv = ((try? Data(contentsOf: folder.appending(path: "argv"))).map { String(decoding: $0, as: UTF8.self) } ?? "")
+            .split(separator: "\0", omittingEmptySubsequences: false).dropLast().map(String.init)
+        let config = folder.appending(path: "mcp.json")
+        let launched = [
+            "-p", "--restricted", "--output-format", "stream-json", "--input-format", "stream-json", "--verbose",
+            "--strict-mcp-config", "--mcp-config", config.path, "--tools", "", "--allowedTools", AgentTask.unasked,
+            "--permission-mode", "default", "--permission-prompt-tool", "stdio",
+            "--no-session-persistence", "--disable-slash-commands", "--model", AgentModel.stored.rawValue,
+            "--effort", AgentEffort.stored.rawValue, "--system-prompt",
+        ]
+        let servers = ((try? JSONSerialization.jsonObject(with: Data(contentsOf: config))) as? [String: Any])?["mcpServers"] as? [String: Any]
+        let server = servers?["artemis"] as? [String: Any]
         let replies = task.entries.filter { $0.kind == .agent }.map(\.text)
         record(
-            "agent engine: one Claude Code process, given no tools but Artemis's, answers turn after turn and names its model",
-            replies == ["reply 1", "reply 2"] && !task.isWorking && flags.contains("--tools  --allowedTools mcp__artemis")
-                && flags.contains("--restricted") && flags.contains("--strict-mcp-config") && task.model == "claude-fable-5-2",
-            "\(replies) \(flags) \(task.model ?? "nil")")
+            "agent engine: one Claude Code process, launched with exactly Artemis's flags and no tools but Artemis's, answers turn after turn and names its model",
+            replies == ["reply 1", "reply 2"] && !task.isWorking && Array(argv.prefix(launched.count)) == launched
+                && argv.count == launched.count + 1 && argv.last?.contains("never see or type passwords") == true
+                && servers?.count == 1 && server?["command"] as? String == Bundle.main.executablePath && server?["args"] as? [String] == ["mcp"]
+                && server?["env"] as? [String: String] == [AgentStdio.taskVariable: task.id.uuidString] && task.model == "claude-fable-5-2",
+            "\(replies) \(argv.dropLast()) \(server ?? [:]) \(task.model ?? "nil")")
 
         func stopLingering() async {
             task.send("LINGER")

@@ -177,9 +177,14 @@ nonisolated struct AddonCatalogue: Decodable, Sendable {
     let addons: [String: [String: AddonDownload.Entry]]
     /// a JPEG per add-on id for the store, served as "<id>/screenshot-<first 8 of sha256>.jpg"
     var screenshots: [String: AddonDownload.Entry]? = nil
+    /// an MP4 per add-on id for its settings page, served as "<id>/demo-<first 8 of sha256>.mp4"
+    var videos: [String: AddonDownload.Entry]? = nil
 
     /// no plug-in in it needs a newer kit than this app's
     var fits: Bool { addons.values.allSatisfy { $0.values.allSatisfy { ($0.kit ?? 0) <= artemisKitAPI } } }
+
+    /// a fetched or stored catalogue that doesn't say when it expires is past it; only the app's own may lack one
+    var expired: Bool { expires.map { $0 <= Date().timeIntervalSince1970 } ?? true }
 }
 
 /// features installed on demand: files and plug-ins pinned in `manifest`, hidden until all are on disk
@@ -188,19 +193,20 @@ nonisolated struct AddonCatalogue: Decodable, Sendable {
 final class Addons {
     static let shared = Addons()
 
-    enum ID: String, CaseIterable {
+    nonisolated enum ID: String, CaseIterable {
         case boosts
         case devTools = "devtools"
         case webApps = "webapps"
         case intelligence
         case agent
         case capture
+        case easels
 
         /// its code ships in the app, so adding it downloads nothing
-        var isBuiltIn: Bool { [.intelligence, .agent, .capture].contains(self) }
+        var isBuiltIn: Bool { self == .agent }
 
         /// those this build lists
-        static var offered: [ID] { allCases.filter { ($0 != .boosts || BoostInjection.offered) && !Addons.withdrawn($0) } }
+        @MainActor static var offered: [ID] { allCases.filter { ($0 != .boosts || BoostInjection.offered) && ($0 != .easels || Updates.buildChannel == nil) && !Addons.withdrawn($0) } }
     }
 
     /// a starting set offered at setup
@@ -235,19 +241,20 @@ final class Addons {
         static var base = lab["ARTEMIS_ADDON_SITE"].flatMap { URL(string: $0) } ?? site
         static var channel = lab["ARTEMIS_ADDON_CHANNEL"] ?? Updates.buildChannel
         static var catalogueURL = channel.map { base.appending(path: "catalogue-\($0).json") }
-        static var catalogueKey = lab["ARTEMIS_ADDON_KEY"] ?? Bundle.main.object(forInfoDictionaryKey: "SUPublicEDKey") as? String
+        static var catalogueKey = lab["ARTEMIS_ADDON_KEY"] ?? Bundle.main.object(forInfoDictionaryKey: "ArtemisAddonKey") as? String
     #else
         /// the longest one file's download may take
         static let patience = Duration.seconds(300)
         /// "<id>/<stem>-<first 8 of sha256>.<ext>" under this, unless the app carries the file in Resources/Addons
         static let base = site
-        /// this channel's catalogue; its signature is at the same URL plus ".sig"
+        /// this channel's catalogue; its signature is at the same URL plus ".addonsig"
         static let catalogueURL = Updates.buildChannel.map { site.appending(path: "catalogue-\($0).json") }
-        /// Sparkle's update key signs catalogues too
-        static let catalogueKey = Bundle.main.object(forInfoDictionaryKey: "SUPublicEDKey") as? String
+        /// a key of its own, never the update key, so neither one can sign for the other
+        static let catalogueKey = Bundle.main.object(forInfoDictionaryKey: "ArtemisAddonKey") as? String
         /// the channel a fetched catalogue must be signed for
         static let channel = Updates.buildChannel
     #endif
+    static let signatureExtension = "addonsig"
     private static let site = URL(string: "https://artemisbrowser.app/addons/")!
     /// the serial of the newest catalogue ever accepted; nothing older is accepted again
     static let seenKey = "addonsCatalogueSerial"
@@ -262,6 +269,9 @@ final class Addons {
 
     /// added, with every file on disk and matching
     private(set) var installed: Set<ID>
+    /// Arc easel import is offered only in Fin's own build until a real Arc export has been tried against it
+    var arcEaselImport = offersArcEaselImport(Updates.buildChannel)
+    static func offersArcEaselImport(_ channel: String?) -> Bool { channel == nil }
     private(set) var installing: Set<ID> = []
     /// those whose last install or update couldn't finish
     private(set) var failed: Set<ID> = []
@@ -274,6 +284,7 @@ final class Addons {
     /// fetched catalogue pictures that matched their pins, shown in place of the app's own
     private(set) var screenshots: [ID: NSImage] = [:]
     static var screenshotPins: [ID: AddonDownload.Entry] = [:]
+    static var videoPins: [ID: AddonDownload.Entry] = [:]
 
     private init() {
         if let url = Bundle.main.url(forResource: "addons", withExtension: "json", subdirectory: "Addons"),
@@ -284,7 +295,6 @@ final class Addons {
         Self.applyStored()
         if !AppStorageLocation.isTestRun { Self.migrate(existing: !Onboarding.isDue) }
         installed = Self.settled()
-        Intelligence.isAdded = installed.contains(.intelligence)
         check()
         Task(priority: .utility) { await loadScreenshots() }
     }
@@ -296,7 +306,23 @@ final class Addons {
         AppStorageLocation.directory.appending(path: "Addons/screenshots/\(id.rawValue)-\(entry.sha256.prefix(16)).jpg")
     }
 
-    /// the pinned pictures from disk, fetched first when `fetching`; files no pin names are dropped
+    static func videoFile(_ id: ID, _ entry: AddonDownload.Entry) -> URL {
+        AppStorageLocation.directory.appending(path: "Addons/videos/\(id.rawValue)-\(entry.sha256.prefix(16)).mp4")
+    }
+
+    /// `id`'s pinned demo once it is on disk and matches its pin, fetched first when it isn't
+    func video(_ id: ID) async -> URL? {
+        guard let entry = Self.videoPins[id] else { return nil }
+        let source = Self.base.appending(path: "\(id.rawValue)/demo-\(entry.sha256.prefix(8)).mp4")
+        return await Self.pinned(entry, at: Self.videoFile(id, entry), from: source)
+    }
+
+    @concurrent private static func pinned(_ entry: AddonDownload.Entry, at file: URL, from source: URL) async -> URL? {
+        if (try? Data(contentsOf: file)).map(entry.matches) == true { return file }
+        return await AddonDownload.fetch(source, entry, to: file, within: .seconds(60)) == nil ? file : nil
+    }
+
+    /// the pinned pictures from disk, fetched first when `fetching`; pictures and demos no pin names are dropped
     func loadScreenshots(fetching: Bool = false) async {
         let pins = Self.screenshotPins
         var loaded: [ID: NSImage] = [:]
@@ -312,10 +338,12 @@ final class Addons {
             if let data, entry.matches(data), let image = NSImage(data: data) { loaded[id] = image }
         }
         screenshots = loaded
-        let kept = Set(pins.map { Self.screenshotFile($0.key, $0.value).lastPathComponent })
-        let folder = AppStorageLocation.directory.appending(path: "Addons/screenshots")
-        for name in (try? FileManager.default.contentsOfDirectory(atPath: folder.path)) ?? [] where !kept.contains(name) {
-            try? FileManager.default.removeItem(at: folder.appending(path: name))
+        let demos = Self.videoPins.map { Self.videoFile($0.key, $0.value) }
+        let kept = Set((pins.map { Self.screenshotFile($0.key, $0.value) } + demos).map(\.lastPathComponent))
+        for folder in ["screenshots", "videos"].map({ AppStorageLocation.directory.appending(path: "Addons/\($0)") }) {
+            for name in (try? FileManager.default.contentsOfDirectory(atPath: folder.path)) ?? [] where !kept.contains(name) {
+                try? FileManager.default.removeItem(at: folder.appending(path: name))
+            }
         }
     }
 
@@ -341,7 +369,7 @@ final class Addons {
         for id in ID.allCases {
             if added.contains(id) { sweep(id) } else { try? FileManager.default.removeItem(at: folder(id)) }
         }
-        return added.filter { verified($0) && loadPlugins($0) }
+        return added.filter { verifiedAndLoaded($0) }
     }
 
     static var added: Set<ID> {
@@ -359,22 +387,44 @@ final class Addons {
         }
         guard !defaults.bool(forKey: builtInMigratedKey) else { return }
         defaults.set(true, forKey: builtInMigratedKey)
-        if Intelligence.featureKeys.contains(where: { defaults.bool(forKey: $0) }) || !IntelligenceEngine.all.isEmpty { added.insert(.intelligence) }
+        let own = Bundle.main.bundleIdentifier.flatMap(defaults.persistentDomain(forName:)) ?? [:]
+        if (IntelligenceKeys.all + ["intelligenceEnabled"]).contains(where: { own[$0] as? Bool == true }) || !IntelligenceEngine.all.isEmpty { added.insert(.intelligence) }
         if defaults.bool(forKey: AgentTask.enabledKey) || defaults.bool(forKey: AgentBridge.enabledKey) { added.insert(.agent) }
         if !WebApps.shared.apps.isEmpty { added.insert(.webApps) }
     }
 
-    /// the last catalogue fetched, when it is signed, newer than the one applied and no older than any seen
+    /// the last catalogue fetched, when it is signed, newer than the one applied and no older than any seen; before it,
+    /// each added add-on gets back the build still on disk that the catalogue kept in its name pins.
+    /// past its date the last keeps only its withdrawals and the pins of added add-ons, and no pictures
     static func applyStored() {
-        if let data = try? Data(contentsOf: stored), let signature = try? Data(contentsOf: stored.appendingPathExtension("sig")),
-            let fetched = signed(data, signature), fetched.serial > serial,
-            fetched.serial >= UserDefaults.standard.integer(forKey: seenKey)
-        {
-            apply(fetched, staged: true)
+        for id in ID.allCases where UserDefaults.standard.object(forKey: withdrawnKey(id)) != nil {
+            apply(AddonCatalogue(serial: serial, addons: [id.rawValue: [:]]), staged: true)
         }
+        guard let fetched = load(stored), fetched.serial > serial, fetched.serial >= UserDefaults.standard.integer(forKey: seenKey)
+        else { return }
+        let floor = serial
+        for id in added {
+            guard let lent = load(running(id)), lent.serial == UserDefaults.standard.object(forKey: runningKey(id)) as? Int,
+                lent.serial > floor, lent.serial < fetched.serial, let files = lent.addons[id.rawValue], !files.isEmpty, usable(id, files)
+            else { continue }
+            apply(AddonCatalogue(serial: lent.serial, addons: [id.rawValue: files]), staged: true)
+        }
+        let inUse = fetched.addons.filter { key, files in files.isEmpty || ID(rawValue: key).map(added.contains) == true }
+        apply(fetched.expired ? AddonCatalogue(serial: fetched.serial, expires: fetched.expires, addons: inUse) : fetched, staged: true)
+    }
+
+    private static func load(_ url: URL) -> AddonCatalogue? {
+        guard let data = try? Data(contentsOf: url), let signature = try? Data(contentsOf: url.appendingPathExtension(signatureExtension))
+        else { return nil }
+        return signed(data, signature)
     }
 
     private static var stored: URL { AppStorageLocation.directory.appending(path: "Addons/catalogue.json") }
+    /// the signed catalogue that pins the build `id` runs, valid only while `runningKey(id)` holds its serial
+    private static func running(_ id: ID) -> URL { AppStorageLocation.directory.appending(path: "Addons/running-\(id.rawValue).json") }
+    static func runningKey(_ id: ID) -> String { "AddonsRunning-\(id.rawValue)" }
+    /// the serial of a withdrawal from a catalogue that wasn't kept; it holds at launch, and only a pin at or past it ends it
+    static func withdrawnKey(_ id: ID) -> String { "AddonsWithdrawn-\(id.rawValue)" }
 
     static func signed(_ data: Data, _ signature: Data) -> AddonCatalogue? {
         guard let key = catalogueKey.flatMap({ Data(base64Encoded: $0) }),
@@ -397,16 +447,26 @@ final class Addons {
         for (key, entry) in catalogue.screenshots ?? [:] where entry.size <= 1 << 21 {
             if let id = ID(rawValue: key) { screenshotPins[id] = entry }
         }
+        for (key, entry) in catalogue.videos ?? [:] where entry.size <= 1 << 21 {
+            if let id = ID(rawValue: key) { videoPins[id] = entry }
+        }
         for (key, files) in catalogue.addons {
-            guard let id = ID(rawValue: key), files != manifest[id], !staged || files.values.allSatisfy({ $0.cdhash != nil }),
+            guard let id = ID(rawValue: key), files != manifest[id], files.isEmpty || catalogue.serial >= UserDefaults.standard.integer(forKey: withdrawnKey(id)),
+                !staged || files.values.allSatisfy({ $0.cdhash != nil }),
                 files.allSatisfy({ name, entry in
                     !name.contains("/") && !name.hasPrefix(".") && (entry.kit ?? 0) <= artemisKitAPI
                 })
             else { continue }
+            if !files.isEmpty { UserDefaults.standard.removeObject(forKey: withdrawnKey(id)) }
             if staged, manifest[id]?.isEmpty == false, !usable(id, files) {
                 pending[id] = files
             } else {
                 (manifest[id], pending[id]) = (files, nil)
+                // a withdrawn build is never lent back
+                if files.isEmpty {
+                    UserDefaults.standard.removeObject(forKey: runningKey(id))
+                    [running(id), running(id).appendingPathExtension(signatureExtension)].forEach { try? FileManager.default.removeItem(at: $0) }
+                }
             }
         }
         serial = catalogue.serial
@@ -422,17 +482,34 @@ final class Addons {
     /// this channel's catalogue, when it is signed, newer than any seen and for this kit
     private func refreshCatalogue() async {
         guard let url = Self.catalogueURL, let data = await AddonDownload.get(url, cap: 1 << 16, within: .seconds(15)),
-            let sig = await AddonDownload.get(url.appendingPathExtension("sig"), cap: 1 << 10, within: .seconds(15)),
+            let sig = await AddonDownload.get(url.appendingPathExtension(Self.signatureExtension), cap: 1 << 10, within: .seconds(15)),
             let signature = Data(base64Encoded: String(decoding: sig, as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines)),
             let catalogue = Self.signed(data, signature)
         else { return }
         if let expires = catalogue.expires { Self.freshUntil = max(Self.freshUntil ?? 0, expires) }
-        guard catalogue.fits, catalogue.expires ?? .infinity > Date().timeIntervalSince1970,
-            catalogue.serial > max(Self.serial, UserDefaults.standard.integer(forKey: Self.seenKey))
-        else { return }
+        guard catalogue.serial > max(Self.serial, UserDefaults.standard.integer(forKey: Self.seenKey)) else { return }
+        // past its date or for a newer kit, only its withdrawals count, each kept with its serial; the catalogue isn't kept
+        guard !catalogue.expired, catalogue.fits else {
+            let withdrawn = catalogue.addons.filter { $0.value.isEmpty }
+            for id in withdrawn.keys.compactMap(ID.init(rawValue:)) {
+                UserDefaults.standard.set(max(catalogue.serial, UserDefaults.standard.integer(forKey: Self.withdrawnKey(id))), forKey: Self.withdrawnKey(id))
+            }
+            return Self.apply(AddonCatalogue(serial: Self.serial, addons: withdrawn), staged: true)
+        }
         try? FileManager.default.createDirectory(at: Self.stored.deletingLastPathComponent(), withIntermediateDirectories: true)
+        // an added add-on running the stored catalogue's build keeps that catalogue, for a launch before its update lands
+        if let old = try? Data(contentsOf: Self.stored),
+            let oldSignature = try? Data(contentsOf: Self.stored.appendingPathExtension(Self.signatureExtension)),
+            let named = Self.signed(old, oldSignature)
+        {
+            for id in Self.added where named.addons[id.rawValue].map({ !$0.isEmpty && $0 == Self.manifest[id] }) == true {
+                try? oldSignature.write(to: Self.running(id).appendingPathExtension(Self.signatureExtension), options: .atomic)
+                try? old.write(to: Self.running(id), options: .atomic)
+                UserDefaults.standard.set(named.serial, forKey: Self.runningKey(id))
+            }
+        }
         guard (try? data.write(to: Self.stored, options: .atomic)) != nil,
-            (try? signature.write(to: Self.stored.appendingPathExtension("sig"), options: .atomic)) != nil
+            (try? signature.write(to: Self.stored.appendingPathExtension(Self.signatureExtension), options: .atomic)) != nil
         else { return }
         UserDefaults.standard.set(catalogue.serial, forKey: Self.seenKey)
         Self.apply(catalogue, staged: true)
@@ -475,13 +552,13 @@ final class Addons {
         return !files.isEmpty && files.allSatisfy { present(id, $0.key, $0.value) }
     }
 
-    /// checked again right before loading, so nothing swapped in after `verified` runs
-    private static func loadPlugins(_ id: ID) -> Bool {
-        (manifest[id] ?? [:]).allSatisfy { name, entry in
-            guard let cdhash = entry.cdhash else { return true }
-            let bundle = bundle(id, name, entry)
-            return AddonPlugins.valid(bundle, cdhash: cdhash) && AddonPlugins.shared.load(id, bundle, cdhash: cdhash)
-        }
+    /// `verified`, with each plug-in's signature checked once, after every other file and right before any loads
+    private static func verifiedAndLoaded(_ id: ID) -> Bool {
+        guard let files = manifest[id] else { return id.isBuiltIn }
+        let plugins = files.compactMap { name, entry in entry.cdhash.map { (bundle(id, name, entry), $0) } }
+        return !files.isEmpty && files.allSatisfy { $0.value.cdhash != nil || present(id, $0.key, $0.value) }
+            && plugins.allSatisfy { AddonPlugins.valid($0.0, cdhash: $0.1) }
+            && plugins.allSatisfy { AddonPlugins.shared.load(id, $0.0, cdhash: $0.1) }
     }
 
     /// drops every folder of `id` that no current or pending pin names
@@ -525,7 +602,7 @@ final class Addons {
         installing.insert(id)
         if !id.isBuiltIn { await refreshCatalogue() }
         installing.remove(id)
-        guard dropped.remove(id) == nil, !Self.withdrawn(id), await fetch(id) else { return }
+        guard dropped.remove(id) == nil, ID.offered.contains(id), await fetch(id) else { return }
         Self.added.insert(id)
     }
 
@@ -590,7 +667,7 @@ final class Addons {
             uninstall(id)
             return false
         }
-        guard failure == nil, Self.verified(id), Self.loadPlugins(id) else {
+        guard failure == nil, Self.verifiedAndLoaded(id) else {
             if !Self.added.contains(id) { try? FileManager.default.removeItem(at: Self.folder(id)) }
             failed.insert(id)
             if failure != .unreachable { refused.insert(id) }
@@ -603,7 +680,6 @@ final class Addons {
     }
 
     private func changed(_ id: ID) {
-        Intelligence.isAdded = installed.contains(.intelligence)
         for hook in hooks[id] ?? [] { hook() }
     }
 }

@@ -101,6 +101,29 @@ extension SelfTest {
             page.url == home && frame.width > content.bounds.width - 40 && content.bounds.height - frame.maxY < 60,
             "page \(frame), window \(content.bounds.size)")
 
+        // an app sent in the clear says so on its own origin too
+        func labels(in e: NSObject, depth: Int = 0) -> [String] {
+            func ax(_ key: String) -> Any? { e.responds(to: Selector(key)) ? e.value(forKey: key) : nil }
+            guard depth < 60, !(e is WKWebView) else { return [] }
+            return [ax("accessibilityLabel"), ax("accessibilityValue")].compactMap { $0 as? String }
+                + (ax("accessibilityChildren") as? [Any] ?? []).flatMap { ($0 as? NSObject).map { labels(in: $0, depth: depth + 1) } ?? [] }
+        }
+        func says(_ text: String, in e: NSObject) -> Bool { labels(in: e).contains { $0.contains(text) } }
+        let clear = URL(string: "http://app.selftest.example/")!
+        var plain = apps.app(app.id) ?? app
+        plain.url = clear
+        apps.update(plain)
+        await navigate(page, to: clear)
+        await settle { says("Not Secure", in: window) }
+        record(
+            "apps: an app sent in the clear says Not Secure on its own origin",
+            page.url == clear && apps.app(app.id)?.isAway(page) == false && says("Not Secure", in: window),
+            "\(page.url?.absoluteString ?? "nil") away \(String(describing: apps.app(app.id)?.isAway(page))) \(labels(in: window).filter { $0.contains("selftest") || $0.contains("Away") || $0.contains("Self-Test") })")
+        plain.url = home
+        apps.update(plain)
+        page.load(home)
+        await settle(.seconds(5)) { page.url == home && !page.isLoading && page.title == "Self-Test App" }
+
         func landed() -> BrowserTab? { manager.allTabs.first { $0.lastAttemptedURL == away || $0.url == away } }
         let appManager = BrowserWindows.shared.manager(for: window)
         let stays = appManager?.routeLinkedNavigation(from: page, to: home.appending(path: "next")) == false

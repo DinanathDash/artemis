@@ -36,15 +36,16 @@ nonisolated struct DownloadFile: Identifiable {
         .isDirectoryKey, .isHiddenKey, .addedToDirectoryDateKey, .creationDateKey, .contentModificationDateKey,
     ]
 
-    /// the files in `folder` with the date each is ranked by; directories and hidden files are left out
+    /// the files in `folder` with the date each is ranked by; directories, hidden files and the
+    /// partial file of a download still running are left out
     private static func ranked(in folder: URL, also extra: Set<URLResourceKey> = []) -> [(url: URL, date: Date)] {
         let keys = rankKeys.union(extra)
         // contentsOfDirectory won't enumerate through a symlink (ENOTDIR)
         let urls = try? FileManager.default.contentsOfDirectory(
             at: folder.resolvingSymlinksInPath(), includingPropertiesForKeys: Array(keys), options: [.skipsHiddenFiles])
         return (urls ?? []).compactMap { url in
-            guard let values = try? url.resourceValues(forKeys: rankKeys), values.isDirectory != true,
-                values.isHidden != true
+            guard url.pathExtension != "download", let values = try? url.resourceValues(forKeys: rankKeys),
+                values.isDirectory != true, values.isHidden != true
             else { return nil }
             let date = values.addedToDirectoryDate ?? values.creationDate ?? values.contentModificationDate
             return (url, date ?? .distantPast)
@@ -410,17 +411,21 @@ private enum DownloadSort: String, CaseIterable, Identifiable {
 
 /// the Library's lists; a raw value is both the rail's label and what `storageKey` holds
 enum LibraryMode: String, CaseIterable {
-    case downloads = "Downloads", captures = "Captures", archive = "Archive"
+    case downloads = "Downloads", captures = "Captures", easels = "Easels", archive = "Archive"
     case history = "History"
 
     /// the list the Library opens on
     static let storageKey = "libraryLastMode"
+
+    /// the add-on whose list this is
+    var addon: Addons.ID? { self == .captures ? .capture : self == .easels ? .easels : nil }
 
     var icon: String {
         switch self {
         case .archive: "archivebox"
         case .downloads: "arrow.down.circle"
         case .captures: "camera.viewfinder"
+        case .easels: "rectangle.3.group"
         case .history: "clock.arrow.circlepath"
         }
     }
@@ -440,6 +445,8 @@ struct LibrarySidebar: View {
     @AppStorage(LibraryMode.storageKey) private var mode: LibraryMode = .archive
     @AppStorage(DownloadManager.folderKey) private var downloadsFolder = ""
     @State private var query = ""
+    /// the pages a question about the past found, for the query it was asked as
+    @State private var recalled: (query: String, urls: Set<URL>)?
     @State private var filter = DownloadFilter()
     @AppStorage(DownloadSort.storageKey) private var sort = DownloadSort.date
     @AppStorage(DownloadSort.ascendingKey) private var ascending = false
@@ -465,6 +472,8 @@ struct LibrarySidebar: View {
                 case .downloads: downloadsList
                 case .captures where !Addons.shared.installed.contains(.capture): downloadsList
                 case .captures: CapturesList(query: query)
+                case .easels where !Addons.shared.installed.contains(.easels): downloadsList
+                case .easels: EaselsList(query: query)
                 case .history: historyList
                 }
             }
@@ -472,6 +481,7 @@ struct LibrarySidebar: View {
             .environment(\.layoutDirection, .leftToRight)
         }
         .task(id: [downloadsFolder] + finishedDownloads.map(\.path)) { files = await DownloadFile.loadAllOffMain(in: DownloadManager.folder) }
+        .task(id: mode == .history ? query : "") { await recall() }
     }
 
     // MARK: - Rail (arc-style left icon column)
@@ -479,7 +489,7 @@ struct LibrarySidebar: View {
     private var rail: some View {
         VStack(spacing: 14) {
             Spacer(minLength: 0)
-            ForEach(LibraryMode.allCases.filter { $0 != .captures || Addons.shared.installed.contains(.capture) }, id: \.self) { item in
+            ForEach(LibraryMode.allCases.filter { $0.addon.map(Addons.shared.installed.contains) ?? true }, id: \.self) { item in
                 RailButton(icon: item.icon, label: item.rawValue, isActive: mode == item) {
                     if mode != item { query = "" }
                     mode = item
@@ -555,37 +565,50 @@ struct LibrarySidebar: View {
     @ViewBuilder
     private var downloadsList: some View {
         let visible = visibleFiles
-        if files?.isEmpty == true {
+        let running = DownloadManager.shared.items.filter { $0.state == .downloading }
+        if files?.isEmpty == true, running.isEmpty {
             LibraryEmptyState(
                 title: "You haven't downloaded anything with Artemis yet!",
                 detail: "As soon as you do, it'll be right here.")
-        } else if files != nil, visible.isEmpty {
+        } else if files != nil, visible.isEmpty, running.isEmpty {
             LibraryEmptyState(
                 title: "No downloads match",
                 detail: "Try a different search or filter.")
         } else {
-            filledList(visible)
+            filledList(visible, running: running)
         }
     }
 
     // MARK: - History
 
-    /// newest first, matched the way the command bar matches history
-    private var visibleHistory: [HistoryEntry] {
+    /// newest first, matched the way the command bar matches history, or as a question about the past
+    static func history(
+        in store: HistoryStore, matching query: String, recalled: (query: String, urls: Set<URL>)?, hiding locked: Set<UUID>
+    ) -> [HistoryEntry] {
         let q = query.trimmingCharacters(in: .whitespaces).lowercased()
-        let entries = tabManager.history.entries(hiding: SpaceLock.shared.lockedIDs)
-        guard !q.isEmpty else { return entries }
+        guard !q.isEmpty else { return store.entries(hiding: locked) }
+        let entries = store.entries
+        if let recalled, recalled.query == query {
+            return entries.filter { recalled.urls.contains($0.url) && !$0.isHidden(by: locked) }
+        }
         let mask = CommandMatcher.mask(q.utf8)
         let needle = Array(q.utf8)
         return entries.filter {
-            (mask & ~$0.searchMask) == 0 && CommandMatcher.contains(needle, $0.searchKey)
+            (mask & ~$0.searchMask) == 0 && !$0.isHidden(by: locked) && CommandMatcher.contains(needle, $0.searchKey)
         }
+    }
+
+    private func recall() async {
+        let found = mode == .history ? await HistoryRecall.find(query, for: tabManager, needsTerms: false, limit: 500) : nil
+        guard !Task.isCancelled else { return }
+        recalled = found.map { (query, Set($0.hits.map(\.url))) }
     }
 
     @ViewBuilder
     private var historyList: some View {
-        let visible = visibleHistory
-        if tabManager.history.entries(hiding: SpaceLock.shared.lockedIDs).isEmpty {
+        let locked = SpaceLock.shared.lockedIDs
+        let visible = Self.history(in: tabManager.history, matching: query, recalled: recalled, hiding: locked)
+        if tabManager.history.entries.allSatisfy({ $0.isHidden(by: locked) }) {
             LibraryEmptyState(
                 title: "No history yet",
                 detail: "Pages you visit will show up here.")
@@ -618,7 +641,7 @@ struct LibrarySidebar: View {
 
     @ViewBuilder
     private var archiveList: some View {
-        let visible = tabManager.archive.search(query)
+        let visible = tabManager.archive.search(query, hiding: tabManager.spaces.filter(SpaceLock.shared.isLocked))
         if tabManager.archive.entries.isEmpty {
             LibraryEmptyState(
                 title: "Nothing archived yet",
@@ -649,9 +672,10 @@ struct LibrarySidebar: View {
         }
     }
 
-    private func filledList(_ visible: [DownloadFile]) -> some View {
+    private func filledList(_ visible: [DownloadFile], running: [DownloadItem]) -> some View {
         ScrollView {
             LazyVStack(alignment: .leading, spacing: 2) {
+                ForEach(running) { DownloadingRow(item: $0) }
                 ForEach(sections(visible), id: \.0) { label, sectionFiles in
                     if !label.isEmpty {
                         Text(label)
@@ -853,6 +877,24 @@ private struct DownloadFileRow: View {
             }
             .labelStyle(.titleAndIcon)
         }
+    }
+}
+
+/// a download still running: its progress, and a Cancel
+private struct DownloadingRow: View {
+    let item: DownloadItem
+
+    var body: some View {
+        LibraryRow(
+            title: item.isPrivate ? "Private download" : item.filename, detail: item.progressText,
+            open: {}
+        ) {
+            ProgressView(value: item.fractionCompleted).progressViewStyle(.circular).controlSize(.small)
+        } trailing: { _ in
+            HoverIconButton("xmark", boxSize: 24, action: item.cancel).tooltip("Cancel")
+        }
+        .accessibilityAction(named: "Cancel", item.cancel)
+        .contextMenu { Button("Cancel", systemImage: "xmark", action: item.cancel).labelStyle(.titleAndIcon) }
     }
 }
 

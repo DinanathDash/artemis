@@ -45,31 +45,44 @@ nonisolated enum Reports {
 
     // MARK: - The report
 
+    /// the build a report is filed under
+    struct App: Codable, Hashable, Sendable {
+        var version: String
+        var build: String
+        var channel: String?
+        var commit: String?
+
+        static let current = App(
+            version: Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "",
+            build: Reports.build, channel: Updates.buildChannel, commit: Updates.buildCommit)
+    }
+
     static func body(
-        kind: String, feedback: [String: any Sendable]? = nil, diagnostics: [String: any Sendable]? = nil,
-        events: [Diagnostics.Event] = [], crashes: [Data] = [], attachments: [[String: String]] = []
+        kind: String, app: App = .current, feedback: [String: any Sendable]? = nil,
+        diagnostics: [String: any Sendable]? = nil, events: [Diagnostics.Event] = [], crashes: [Data] = [],
+        attachments: [[String: String]] = []
     ) -> Data? {
-        let info = Bundle.main.infoDictionary ?? [:]
         let os = ProcessInfo.processInfo.operatingSystemVersion
         let patch = os.patchVersion > 0 ? ".\(os.patchVersion)" : ""
+        let encoder = JSONEncoder()
+        encoder.dateEncodingStrategy = .iso8601
         var report: [String: Any] = [
             "kind": kind,
             "install": installID,
-            "app": [
-                "version": info["CFBundleShortVersionString"] as? String ?? "",
-                "build": build,
-                "channel": Updates.buildChannel,
-                "commit": Updates.buildCommit,
-            ].compactMapValues { $0 },
             "os": "macOS \(os.majorVersion).\(os.minorVersion)\(patch) (\(sysctl("kern.osversion")))",
             "model": sysctl("hw.model"),
             "arch": sysctl("hw.machine"),
         ]
+        report["app"] = (try? encoder.encode(app)).flatMap { try? JSONSerialization.jsonObject(with: $0) }
         if let feedback { report["feedback"] = feedback }
         if let diagnostics { report["diagnostics"] = diagnostics }
-        let encoder = JSONEncoder()
-        encoder.dateEncodingStrategy = .iso8601
-        if !events.isEmpty, let encoded = try? encoder.encode(events) {
+        // the server refuses an event with a key beyond its five
+        let bare = events.map { event in
+            var event = event
+            event.app = nil
+            return event
+        }
+        if !bare.isEmpty, let encoded = try? encoder.encode(bare) {
             report["events"] = try? JSONSerialization.jsonObject(with: encoded)
         }
         if !crashes.isEmpty { report["crashes"] = crashes.compactMap { try? JSONSerialization.jsonObject(with: $0) } }
@@ -81,8 +94,10 @@ nonisolated enum Reports {
 
     /// the start of this code's LC_UUID, which every build changes and which
     /// begins the name of the build's kept dSYM folder
-    private static let build: String = {
-        let header = #dsohandle
+    private static let build =
+        uuidStart(of: #dsohandle) ?? Bundle.main.infoDictionary?["CFBundleVersion"] as? String ?? "?"
+
+    private static func uuidStart(of header: UnsafeRawPointer) -> String? {
         var command = header + MemoryLayout<mach_header_64>.size
         for _ in 0..<header.load(as: mach_header_64.self).ncmds {
             let load = command.load(as: load_command.self)
@@ -91,8 +106,8 @@ nonisolated enum Reports {
             }
             command += Int(load.cmdsize)
         }
-        return Bundle.main.infoDictionary?["CFBundleVersion"] as? String ?? "?"
-    }()
+        return nil
+    }
 
     /// random, made the first time a report is built
     private static var installID: String {
@@ -270,34 +285,91 @@ nonisolated enum Reports {
         let events = Diagnostics.events(after: since).filter { $0.area != Diagnostics.exceptionArea }.suffix(100)
         guard now.timeIntervalSince(since) >= 3600, !events.isEmpty else { return }
         let diagnostics = await snapshot()
-        guard let body = body(kind: "errors", diagnostics: diagnostics, events: Array(events)) else { return }
-        _ = await deliver(body, automatic: true)
+        for body in errorReports(Array(events), diagnostics: diagnostics) { _ = await deliver(body, automatic: true) }
         UserDefaults.standard.set(now, forKey: reportedThroughKey)
     }
 
-    /// every pending diagnostic, in as few reports as fit the size cap; one too
-    /// big to send even alone is dropped
+    /// one errors report for each build that logged any of `events`; an event with no build is in none
+    static func errorReports(_ events: [Diagnostics.Event], diagnostics: [String: any Sendable]? = nil) -> [Data] {
+        Dictionary(grouping: events, by: \.app).compactMap { app, logged in
+            app.flatMap { body(kind: "errors", app: $0, diagnostics: diagnostics, events: logged) }
+        }
+    }
+
     @concurrent fileprivate static func sendCrashes(automatic: Bool) async {
-        var files = queued(in: pendingCrashes)
-        guard !files.isEmpty else { return }
+        let pending = queued(in: pendingCrashes)
+        guard !pending.isEmpty else { return }
         let diagnostics = await snapshot()
-        let events = Array(Diagnostics.events(after: .distantPast).suffix(50))
-        func report(_ batch: ArraySlice<URL>) -> Data? {
-            Self.body(
-                kind: "crash", diagnostics: diagnostics, events: events,
-                crashes: batch.compactMap { try? Data(contentsOf: $0) })
+        let read = pending.map { ($0, try? Data(contentsOf: $0)) }
+        for (file, data) in read where data == nil { try? FileManager.default.removeItem(at: file) }
+        let files = read.compactMap { file, data in data.map { (file, $0) } }
+        let reports = crashReports(
+            files.map(\.1), logged: Diagnostics.events(after: .distantPast), diagnostics: diagnostics)
+        for report in reports {
+            for index in report.entries { try? FileManager.default.removeItem(at: files[index].0) }
+            if let body = report.body { _ = await deliver(body, automatic: automatic) }
         }
-        while !files.isEmpty {
-            var count = files.count
-            var next = report(files.prefix(count))
-            while next == nil, count > 1 {
-                count -= 1
-                next = report(files.prefix(count))
+    }
+
+    /// crash reports for `entries`, apart for each build they ran in and with that build's last 50 `logged`
+    /// events, in as few reports as fit the size cap, each with the indices it carries; one too big to send
+    /// even alone comes back with no body
+    static func crashReports(
+        _ entries: [Data], logged: [Diagnostics.Event], diagnostics: [String: any Sendable]? = nil
+    ) -> [(body: Data?, entries: [Int])] {
+        var reports: [(body: Data?, entries: [Int])] = []
+        for (app, var batch) in Dictionary(grouping: entries.indices, by: { Self.app(ofCrash: entries[$0], logged: logged) }) {
+            let events = Array(logged.filter { $0.app == app }.suffix(50))
+            func report(_ count: Int) -> Data? {
+                body(
+                    kind: "crash", app: app, diagnostics: diagnostics, events: events,
+                    crashes: batch.prefix(count).map { entries[$0] })
             }
-            for file in files.prefix(count) { try? FileManager.default.removeItem(at: file) }
-            files.removeFirst(count)
-            if let next { _ = await deliver(next, automatic: automatic) }
+            while !batch.isEmpty {
+                var count = batch.count
+                var next = report(count)
+                while next == nil, count > 1 {
+                    count -= 1
+                    next = report(count)
+                }
+                reports.append((next, Array(batch.prefix(count))))
+                batch.removeFirst(count)
+            }
         }
+        return reports
+    }
+
+    /// the build a crash entry's frames name: this one, or another by its version and LC_UUID start, as an
+    /// event it `logged` names it when there is one; with no Artemis frame, the build its metadata names
+    static func app(ofCrash entry: Data, logged: [Diagnostics.Event] = []) -> App {
+        let payload = ((try? JSONSerialization.jsonObject(with: entry)) as? [String: Any])?["payload"] as? [String: Any]
+        let name = ProcessInfo.processInfo.processName
+        var builds: [String: String] = [:]
+        func walk(_ frames: Any?) {
+            for frame in frames as? [[String: Any]] ?? [] {
+                if let binary = frame["binaryName"] as? String, binary == name || binary.hasSuffix(".debug.dylib") {
+                    builds[binary] = (frame["binaryUUID"] as? String).map { String($0.prefix(13)) }
+                }
+                walk(frame["subFrames"])
+            }
+        }
+        for stack in (payload?["callStackTree"] as? [String: Any])?["callStacks"] as? [[String: Any]] ?? [] {
+            walk(stack["callStackRootFrames"])
+        }
+        // a Debug build's frames sit in two images, the executable and the dylib this code is in
+        let mine = [App.current.build, _dyld_get_image_header(0).flatMap { uuidStart(of: UnsafeRawPointer($0)) }]
+        let meta = payload?["diagnosticMetaData"] as? [String: Any]
+        let version = meta?["appVersion"] as? String
+        if builds.isEmpty, let version, let bundle = meta?["appBuildVersion"] as? String,
+            version != App.current.version || bundle != Bundle.main.infoDictionary?["CFBundleVersion"] as? String
+        {
+            return logged.last { $0.app?.version == version && $0.app?.build != App.current.build }?.app
+                ?? App(version: version, build: bundle)
+        }
+        guard let build = builds.first(where: { $0.key != name })?.value ?? builds[name],
+            !builds.values.contains(where: { mine.contains($0) })
+        else { return .current }
+        return logged.last { $0.app?.build == build }?.app ?? App(version: version ?? "?", build: build)
     }
 
     @MainActor private static var isAsking = false

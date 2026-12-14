@@ -124,6 +124,32 @@ extension SelfTest {
             manager.isCommandBarVisible && manager.selectedTab?.id.uuidString == empty, empty)
         manager.isCommandBarVisible = false
         _ = await run("close tab id \"\(empty)\"")
+
+        // a Scout registering while the new window opens is never the one handed back
+        let windows = BrowserWindows.shared
+        let suite = Set(windows.mainManagers.map(ObjectIdentifier.init))
+        let sweep = {
+            for extra in windows.mainManagers where !suite.contains(ObjectIdentifier(extra)) { windows.window(of: extra)?.close() }
+        }
+        var kinds: [String] = []
+        for round in 0..<4 {
+            let scout = ScoutWindow.open(URL(string: "https://scout-race-\(round).selftest.example/")!)
+            let made = await Scripting.openWindow(incognito: false)
+            kinds.append(made.map { "\($0.kind)" } ?? "none")
+            try? await Task.sleep(for: .milliseconds(300))
+            scout.close()
+            sweep()
+            try? await Task.sleep(for: .milliseconds(300))
+        }
+        // a window that answered too late registers after its round's sweep
+        if kinds.contains("none") {
+            try? await Task.sleep(for: .seconds(3))
+            sweep()
+        }
+        if let main = mainWindow() { becomeKey(main) }
+        record(
+            "scripting: make new window answers a browser window while a Scout opens",
+            kinds.allSatisfy { $0 == "main" }, kinds.joined(separator: ", "))
     }
 }
 #endif

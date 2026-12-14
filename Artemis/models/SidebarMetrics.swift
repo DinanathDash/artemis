@@ -41,7 +41,7 @@ struct SidebarMetrics {
     static let standard = SidebarMetrics(
         rowHeight: 36, tabSpacing: 5, urlToTabsGap: 8, headerToTabsGap: 0,
         pinnedDividerGap: 15, closeBoxSize: 24, fontSize: 14,
-        rowLeadingPadding: 11, rowTrailingPadding: 7,
+        rowLeadingPadding: 11, rowTrailingPadding: 6,
         essentialTileMin: 52, essentialTileHeight: 48, essentialFaviconSize: 20)
     /// diameter of a standalone glass button: as tall as the url bar
     static let glassSide = standard.rowHeight

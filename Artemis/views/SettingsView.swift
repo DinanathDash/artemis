@@ -4,35 +4,61 @@
 import AppKit
 import SwiftUI
 
-nonisolated enum SettingsPane: String, CaseIterable, Identifiable {
+nonisolated enum SettingsPane: Hashable, CaseIterable, Identifiable, RawRepresentable {
     var id: Self { self }
-    case general = "General"
-    case about = "About"
-    case appearance = "Appearance"
-    case profiles = "Profiles"
-    case privacy = "Privacy & Security"
-    case sidebar = "Sidebar"
-    case tabs = "Tabs"
-    case links = "Links"
-    case search = "Search"
-    case media = "Media"
-    case shortcuts = "Shortcuts"
-    case extensions = "Extensions"
-    case addons = "Add-ons"
-    case intelligence = "Intelligence"
+    case general, about, appearance, profiles, privacy, sidebar, tabs, links, search, media, shortcuts, extensions
+    /// the add-on store
+    case addons
+    /// an installed add-on's own page
+    case addon(Addons.ID)
 
-    fileprivate static let groups: [[SettingsPane]] = {
-        var groups: [[SettingsPane]] = [
-            [.general, .about, .appearance, .profiles, .privacy],
-            [.sidebar, .tabs, .links, .search, .media, .shortcuts],
-            [.extensions, .addons, .intelligence],
+    static let allCases: [SettingsPane] = {
+        var panes: [SettingsPane] = [
+            .general, .about, .appearance, .profiles, .privacy, .sidebar, .tabs, .links, .search, .media, .shortcuts, .extensions, .addons,
         ]
-        return groups
+        panes += Addons.ID.allCases.map(SettingsPane.addon)
+        return panes
     }()
 
-    /// Intelligence holds the Intelligence and Agent add-ons, and is listed while either is added
+    init?(rawValue: String) {
+        guard let pane = Self.allCases.first(where: { $0.rawValue == rawValue }) else { return nil }
+        self = pane
+    }
+
+    /// the page's title, and how the chosen page is stored
+    var rawValue: String {
+        switch self {
+        case .general: "General"
+        case .about: "About"
+        case .appearance: "Appearance"
+        case .profiles: "Profiles"
+        case .privacy: "Privacy & Security"
+        case .sidebar: "Sidebar"
+        case .tabs: "Tabs"
+        case .links: "Links"
+        case .search: "Search"
+        case .media: "Media"
+        case .shortcuts: "Shortcuts"
+        case .extensions: "Extensions"
+        case .addons: "Add-on Store"
+        case .addon(let id): id.title
+        }
+    }
+
+    /// the sidebar's sections: the store is followed by a page for each installed add-on
+    /// the sidebar's rows, a section each
+    @MainActor static var groups: [[SettingsPane]] {
+        var groups: [[SettingsPane]] = [
+            [.general, .about, .appearance, .profiles, .privacy],
+            [.sidebar, .tabs, .links, .search, .media, .shortcuts, .extensions],
+            [.addons] + Addons.ID.offered.map(SettingsPane.addon).filter(\.isListed),
+        ]
+        return groups
+    }
+
+    /// an add-on's page is listed while the add-on is installed
     @MainActor var isListed: Bool {
-        self != .intelligence || !Addons.shared.installed.isDisjoint(with: [.intelligence, .agent])
+        if case .addon(let id) = self { Addons.shared.installed.contains(id) } else { true }
     }
 
     var symbol: String {
@@ -50,7 +76,7 @@ nonisolated enum SettingsPane: String, CaseIterable, Identifiable {
         case .shortcuts: "keyboard.fill"
         case .extensions: "puzzlepiece.extension.fill"
         case .addons: "shippingbox.fill"
-        case .intelligence: "sparkles"
+        case .addon(let id): id.symbol
         }
     }
 }
@@ -181,7 +207,7 @@ struct SettingsView: View {
         }
     }
 
-    /// a pane whose add-ons were removed shows Add-ons instead
+    /// the page of an add-on since removed shows the store instead
     private var shownPane: SettingsPane { selectedPane.isListed ? selectedPane : .addons }
     /// the profile page open under Profiles, if one is
     private var subpage: ProfilesNavigator.Page? { selectedPane == .profiles ? profiles.page : nil }
@@ -210,11 +236,11 @@ struct SettingsView: View {
         hits = found
         // a question, or words nothing matched, goes to the model once typing pauses
         let words = query.split(separator: " ").count
-        guard Intelligence.canRun(Intelligence.settingsSearchKey), words >= 3 || found.isEmpty else { return }
+        guard Addons.canRun(IntelligenceKeys.settingsSearch), words >= 3 || found.isEmpty else { return }
         try? await Task.sleep(for: .milliseconds(400))
         guard !Task.isCancelled else { return }
         asking = true
-        let ideas = await Intelligence.shared.settingTerms(for: query)
+        let ideas = await Addons.intelligence?.settingTerms(for: query)
         guard !Task.isCancelled else { return }
         asking = false
         guard let ideas else { return }
@@ -270,13 +296,13 @@ struct SettingsView: View {
         case .privacy: PrivacySettings()
         case .extensions: ExtensionsSettings()
         case .addons: AddonsSettings()
+        case .addon(let id): AddonPage(id: id).id(id)
         case .search: SearchSettings()
         case .media: MediaSettings()
         case .shortcuts: ShortcutsSettings()
         case .sidebar: SidebarSettings()
         case .tabs: TabsSettings(section: tabsSection)
         case .links: LinksSettings()
-        case .intelligence: IntelligenceSettings()
         }
     }
 }
@@ -323,7 +349,7 @@ private struct SettingsSidebar: View {
             if query.isEmpty {
                 AppCard(icon: icon)
                 ForEach(SettingsPane.groups, id: \.self) { group in
-                    Section { rows(group.filter(\.isListed)) }
+                    if group.first == .addons { Section("Add-ons") { rows(group) } } else { Section { rows(group) } }
                 }
             } else {
                 let found = SettingsPane.allCases.filter { $0.isListed && $0.rawValue.localizedCaseInsensitiveContains(query) }

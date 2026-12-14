@@ -56,3 +56,4 @@ It also needs `release-worker`, the Worker's address, and `release-secret` in th
 - Builds aren't notarised, so the first open goes through Open Anyway. The site's download page walks through it.
 - `CFBundleVersion` must go up with every release, or Sparkle won't offer it. A release or beta is `x×1,000,000 + y×10,000 + z×100 + build`. Never put a `-` or letters in it.
 - Sparkle checks every update against `SUPublicEDKey` in `Info.plist`. Changing the key strands everyone on the old one.
+- The appcast is signed with that key, and a build that requires a signed feed refuses any other. Deploy the site only from a tree at the public repo's `origin/main`, never an older worktree or a Cloudflare rollback. `release.sh` reads the live feed back after each deploy.

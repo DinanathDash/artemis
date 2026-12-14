@@ -61,31 +61,31 @@ extension SelfTest {
         window.makeFirstResponder(nil)
         record(
             "undo: the sidebar reaches the window's stack",
-            UndoRoute.browserStack(in: window) === windowManager.undo)
+            UndoRoute.stack(in: window) === windowManager.undo)
         let field = NSTextField(frame: NSRect(x: 0, y: 0, width: 80, height: 20))
         window.contentView?.addSubview(field)
         window.makeFirstResponder(field)
-        record("undo: a focused text field keeps its own undo", UndoRoute.browserStack(in: window) == nil)
+        record("undo: a focused text field keeps its own undo", UndoRoute.stack(in: window) == nil)
         let inspector = WKWebView(frame: NSRect(x: 0, y: 0, width: 80, height: 80))
         window.contentView?.addSubview(inspector)
         window.makeFirstResponder(inspector)
-        record("undo: the inspector's web view counts as editing", UndoRoute.browserStack(in: window) == nil)
+        record("undo: the inspector's web view counts as editing", UndoRoute.stack(in: window) == nil)
         window.makeFirstResponder(nil)
         inspector.removeFromSuperview()
         let other = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 200, height: 200), styleMask: [.titled], backing: .buffered, defer: true)
         other.isReleasedWhenClosed = false
-        let unregistered = UndoRoute.browserStack(in: other) == nil
+        let unregistered = UndoRoute.stack(in: other) == nil
         let scout = TabManager(kind: .scout)
         BrowserWindows.shared.register(scout, for: other)
         record(
             "undo: Scout and an unregistered window never reach a browser stack",
-            unregistered && UndoRoute.browserStack(in: other) == nil)
+            unregistered && UndoRoute.stack(in: other) == nil)
         other.close()
         let popover = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 1, height: 1), styleMask: [.borderless], backing: .buffered, defer: true)
         popover.isReleasedWhenClosed = false
         popover.alphaValue = 0
         window.addChildWindow(popover, ordered: .above)
-        record("undo: a popover off a browser window reaches its stack", UndoRoute.browserStack(in: popover) === windowManager.undo)
+        record("undo: a popover off a browser window reaches its stack", UndoRoute.stack(in: popover) === windowManager.undo)
         window.removeChildWindow(popover)
         popover.close()
 
@@ -115,7 +115,7 @@ extension SelfTest {
             await settle { page.isEditingText }
             record(
                 "undo: a focused textarea keeps ⌘Z",
-                page.isEditingText && UndoRoute.browserStack(in: window) == nil)
+                page.isEditingText && UndoRoute.stack(in: window) == nil)
             manager.rename(page, to: "Undo Probe")
             await turn()
             _ = try? await page.webView.evaluateJavaScript("document.execCommand('insertText', false, 'typed'); 0")
@@ -130,7 +130,7 @@ extension SelfTest {
             await settle { !page.isEditingText }
             record(
                 "undo: once it blurs, ⌘Z reaches the browser stack",
-                UndoRoute.browserStack(in: window) === windowManager.undo)
+                UndoRoute.stack(in: window) === windowManager.undo)
             commandZ()
             await settle { (try? await page.webView.evaluateJavaScript("handled")) as? Int == 1 }
             let handled = (try? await page.webView.evaluateJavaScript("handled")) as? Int
@@ -141,6 +141,53 @@ extension SelfTest {
             note("the window isn't key: the page's ⌘Z records are skipped")
         }
         window.makeFirstResponder(nil)
+        undo.removeAllActions()
+
+        // acts a main-queue turn apart, no event between: one ⌘Z each, each at its own time
+        await turn()
+        let early = make("early"), late = make("late")
+        manager.close(early)
+        await Task.yield()
+        let earlyAt = (undo as? BrowserUndo)?.undoAt
+        manager.close(late)
+        await Task.yield()
+        let lateAt = (undo as? BrowserUndo)?.undoAt
+        undo.undo()
+        let lateAlone = has(late) && !has(early)
+        undo.undo()
+        let bothBack = has(early) && has(late)
+        undo.redo()
+        let earlyFirst = !has(early) && has(late)
+        undo.redo()
+        record(
+            "undo: acts a turn apart with no event between are one ⌘Z each, and redo in order",
+            lateAlone && bothBack && earlyFirst && !has(late) && (earlyAt ?? .infinity) < (lateAt ?? -1),
+            "late alone \(lateAlone), both back \(bothBack), early redone first \(earlyFirst), at \(earlyAt ?? -1) \(lateAt ?? -1)")
+        undo.removeAllActions()
+
+        // events queued back to back: one ⌘Z each, with no main-queue turn between them
+        let one = make("burst0"), two = make("burst1")
+        let monitor = NSEvent.addLocalMonitorForEvents(matching: .applicationDefined) { event in
+            if event.subtype.rawValue == 77, let tab = [one, two].first(where: has) { manager.close(tab) }
+            return event
+        }
+        for _ in 0..<2 {
+            if let event = NSEvent.otherEvent(
+                with: .applicationDefined, location: .zero, modifierFlags: [], timestamp: 0, windowNumber: 0,
+                context: nil, subtype: 77, data1: 0, data2: 0)
+            {
+                NSApp.postEvent(event, atStart: false)
+            }
+        }
+        await settle { !has(one) && !has(two) }
+        monitor.map(NSEvent.removeMonitor)
+        await turn()
+        undo.undo()
+        let twoAlone = has(two) && !has(one)
+        undo.undo()
+        record(
+            "undo: two events queued back to back are one ⌘Z each", twoAlone && has(one),
+            "second alone \(twoAlone), first back \(has(one))")
         undo.removeAllActions()
 
         // a close comes back where it was; redo closes it again

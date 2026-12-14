@@ -93,7 +93,7 @@ actor FullTextIndex {
     // MARK: - Writing
 
     /// replaces any earlier row for the same url
-    func record(url: URL, title: String, body: String) {
+    func record(url: URL, title: String, body: String, visited: Date = Date()) {
         guard open() != nil else { return }
         let trimmed = String(body.prefix(200_000))
         guard !trimmed.isEmpty else { return }
@@ -102,7 +102,7 @@ actor FullTextIndex {
         let ok = run("DELETE FROM pages WHERE rowid = (SELECT id FROM urls WHERE url = ?1);", key)
             && run(
                 "INSERT INTO pages(url, title, body, visited) VALUES(?1, ?2, ?3, ?4);",
-                key, title, trimmed, String(Date().timeIntervalSince1970))
+                key, title, trimmed, String(visited.timeIntervalSince1970))
             && run("INSERT OR REPLACE INTO urls(url, id) VALUES(?1, last_insert_rowid());", key)
             && exec("COMMIT;")
         if !ok {
@@ -144,7 +144,43 @@ actor FullTextIndex {
         defer { sqlite3_finalize(statement) }
         bind(statement, 1, match)
         sqlite3_bind_int(statement, 2, Int32(limit))
+        return hits(statement)
+    }
 
+    /// the opening `limit` characters of the text recorded for `url`
+    func lead(of url: URL, limit: Int) -> String? {
+        guard let db = open() else { return nil }
+        var statement: OpaquePointer?
+        let sql = "SELECT substr(body, 1, ?2) FROM pages WHERE rowid = (SELECT id FROM urls WHERE url = ?1);"
+        guard sqlite3_prepare_v2(db, sql, -1, &statement, nil) == SQLITE_OK else { return nil }
+        defer { sqlite3_finalize(statement) }
+        bind(statement, 1, url.absoluteString)
+        sqlite3_bind_int(statement, 2, Int32(limit))
+        guard sqlite3_step(statement) == SQLITE_ROW else { return nil }
+        return sqlite3_column_text(statement, 0).map { String(cString: $0) }
+    }
+
+    /// pages holding any of `words`, last read in `from..<to`, best first
+    func search(anyOf words: [String], from: Date, to: Date, limit: Int) -> [PageTextHit] {
+        let terms = words.flatMap { $0.components(separatedBy: CharacterSet.alphanumerics.inverted) }.filter { $0.count > 1 }
+        guard let db = open(), !terms.isEmpty else { return [] }
+        var statement: OpaquePointer?
+        let sql = """
+            SELECT url, title, visited, snippet(pages, 2, '', '', '…', 14)
+            FROM pages WHERE pages MATCH ?1 AND CAST(visited AS REAL) >= ?2 AND CAST(visited AS REAL) < ?3
+            ORDER BY bm25(pages, 0.0, 8.0, 1.0, 0.0)
+            LIMIT ?4;
+            """
+        guard sqlite3_prepare_v2(db, sql, -1, &statement, nil) == SQLITE_OK else { return [] }
+        defer { sqlite3_finalize(statement) }
+        bind(statement, 1, terms.map { "\"\($0)\" *" }.joined(separator: " OR "))
+        sqlite3_bind_double(statement, 2, max(from.timeIntervalSince1970, 0))
+        sqlite3_bind_double(statement, 3, min(to.timeIntervalSince1970, 1e12))
+        sqlite3_bind_int(statement, 4, Int32(limit))
+        return hits(statement)
+    }
+
+    private func hits(_ statement: OpaquePointer?) -> [PageTextHit] {
         var hits: [PageTextHit] = []
         while sqlite3_step(statement) == SQLITE_ROW {
             guard let raw = sqlite3_column_text(statement, 0),
@@ -194,10 +230,27 @@ actor FullTextIndex {
         exec("PRAGMA wal_checkpoint(TRUNCATE);")
     }
 
-    /// drops everything indexed since `date`
-    func clear(since date: Date) {
-        guard open() != nil else { return }
-        exec(
+    /// drops the rows for `urls`; when one was held, no text of it stays in the index or its log
+    func forget(_ urls: [URL]) {
+        guard let db = open(), exec("BEGIN;") else { return }
+        let before = sqlite3_total_changes(db)
+        for url in urls {
+            run("DELETE FROM pages WHERE rowid = (SELECT id FROM urls WHERE url = ?1);", url.absoluteString)
+            run("DELETE FROM urls WHERE url = ?1;", url.absoluteString)
+        }
+        exec("COMMIT;")
+        if sqlite3_total_changes(db) > before {
+            exec("INSERT INTO pages(pages) VALUES('optimize'); PRAGMA wal_checkpoint(TRUNCATE);")
+        }
+    }
+
+    /// a self-test's stand-in for a full disk: `clear(since:)` fails while it's set
+    nonisolated(unsafe) static var clearFails = false
+
+    /// drops everything indexed since `date`; false when some of it may still be on disk
+    func clear(since date: Date) -> Bool {
+        guard !Self.clearFails, open() != nil else { return false }
+        return exec(
             """
             DELETE FROM pages WHERE CAST(visited AS REAL) >= \(date.timeIntervalSince1970);
             DELETE FROM urls WHERE id NOT IN (SELECT id FROM pages_docsize);

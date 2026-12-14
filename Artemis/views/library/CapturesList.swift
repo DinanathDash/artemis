@@ -70,6 +70,10 @@ private struct CaptureTile: View {
         if let data = try? Data(contentsOf: capture.url) { CaptureLibrary.copy(data) }
     }
 
+    private func edit() {
+        Addons.capture?.show(capture.url, source: capture.source, isScreenshot: capture.isScreenshot)
+    }
+
     private func trash() { try? FileManager.default.trashItem(at: capture.url, resultingItemURL: nil) }
 
     var body: some View {
@@ -111,12 +115,12 @@ private struct CaptureTile: View {
         .animation(Motion.hover, value: isHovering)
         .animation(Motion.fade, value: thumbnail == nil)
         .onHover { isHovering = $0 }
-        .onTapGesture { CaptureEditor.show(capture) }
+        .onTapGesture { edit() }
         .onDrag { NSItemProvider(contentsOf: capture.url) ?? NSItemProvider() }
         .accessibilityElement(children: .ignore)
         .accessibilityLabel(capture.url.lastPathComponent)
         .accessibilityAddTraits(.isButton)
-        .accessibilityAction { CaptureEditor.show(capture) }
+        .accessibilityAction { edit() }
         .contextMenu {
             Group {
                 Button("Copy", systemImage: "doc.on.doc", action: copy)

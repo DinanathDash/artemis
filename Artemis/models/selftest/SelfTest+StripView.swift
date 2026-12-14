@@ -101,6 +101,17 @@ extension SelfTest {
             !space.tabs.contains { $0 === tabs[150] } && strip.placement.tabWidth == StripLayout.minTab
                 && strip.placement.frames.count == before - 1,
             "width \(strip.placement.tabWidth) items \(strip.placement.frames.count)")
+
+        let guarded = manager.newTab(url: nil, select: false)
+        await load(
+            guarded, html: "<html><body>draft<script>addEventListener('beforeunload', e => { e.preventDefault(); e.returnValue = '' })</script></body></html>",
+            at: "https://strip-guard.test/")
+        strip.close(guarded)
+        record(
+            "stripview: a close from the strip lets the page's beforeunload answer first",
+            space.tabs.contains { $0 === guarded } && guarded.onConfirmedClose != nil,
+            "open \(space.tabs.contains { $0 === guarded }) waiting \(guarded.onConfirmedClose != nil)")
+        await settle(.seconds(4)) { !space.tabs.contains { $0 === guarded } }
     }
 }
 #endif

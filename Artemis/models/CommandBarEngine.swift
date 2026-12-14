@@ -65,6 +65,8 @@ struct CommandItem: Identifiable {
         case closed(ClosedTab)
         case history(HistoryEntry)
         case pageText(PageTextHit)
+        /// a page found from a description of it, under "From your history"
+        case recall(RecallHit)
         case space(Space)
         case action(CommandAction)
         case bang(Bang?, trigger: String, query: String)
@@ -93,6 +95,7 @@ struct CommandItem: Identifiable {
         case .closed(let closed): closed.url
         case .history(let entry): entry.url
         case .pageText(let hit): hit.url
+        case .recall(let hit): hit.url
         case .openURL(let url): url
         default: nil
         }
@@ -100,6 +103,11 @@ struct CommandItem: Identifiable {
 
     var isSearch: Bool {
         if case .search = kind { return true }
+        return false
+    }
+
+    var isRecall: Bool {
+        if case .recall = kind { return true }
         return false
     }
 
@@ -119,6 +127,7 @@ struct CommandItem: Identifiable {
         case .action: 4
         case .answer: 5
         case .bang, .suggestion, .openURL, .search, .scope, .recent: 6
+        case .recall: 7
         }
     }
 
@@ -144,9 +153,11 @@ struct CommandBarEngine {
 
     /// an incognito window reaches only its own tabs: no spaces, no undo stack
     private var spaces: [Space] { manager.kind == .main ? manager.spaces : [] }
-    private var closedTabs: [ClosedTab] { manager.kind == .main ? manager.closedTabs : [] }
+    private var closedTabs: [ClosedTab] { manager.kind == .main ? manager.reopenable : [] }
     /// what the bar learned, for the profile on screen; nothing in incognito
     private var habits: InputHistory? { manager.kind == .incognito ? nil : manager.currentProfile.inputHistory }
+    /// what the bar learns into: nothing from a space that locks either
+    private var learning: InputHistory? { manager.currentSpace.requiresUnlock ? nil : habits }
 
     /// base weights per source, added to match quality
     private enum Weight {
@@ -162,7 +173,7 @@ struct CommandBarEngine {
 
     func items(
         input: String, scope: CommandScope?, textHits: [PageTextHit], suggestions: [String],
-        autofill: CommandAutofill? = nil, answer: Answer? = nil
+        autofill: CommandAutofill? = nil, answer: Answer? = nil, recall: [RecallHit] = []
     ) -> [CommandItem] {
         let trimmed = input.trimmingCharacters(in: .whitespaces)
         guard !trimmed.isEmpty else { return recents(scope: scope) }
@@ -228,11 +239,17 @@ struct CommandBarEngine {
         var tail: [CommandItem] = []
         // an address in row 0 is never also offered as a search
         if !head.contains(where: { $0.isSearch || $0.url != nil }) { tail.append(searchItem(trimmed)) }
-        let room = Self.rowLimit - taken - matched.count - tail.count
+        // late too, so only into rows below what's shown; a page already listed isn't again
+        let shown = (head + matched).compactMap(\.url)
+        let recalled = recall.lazy
+            .filter { hit in !ContentBlocker.shared.isAdult(hit.url) && !shown.contains { sameTarget($0, hit.url) } }
+            .prefix(max(0, min(Self.recallRows, Self.rowLimit - taken - matched.count - tail.count)))
+            .map(recallItem)
+        let room = Self.rowLimit - taken - matched.count - tail.count - recalled.count
         tail += suggestions.prefix(max(0, min(4, room))).map(suggestionItem)
         // only into rows nothing else wanted, so it never pushes a row out
         if let answer, answer.trails, room - min(4, suggestions.count) >= 2 { tail.append(answerItem(answer)) }
-        return deduped(head + matched + tail)
+        return deduped(head + matched + recalled + tail)
     }
 
     /// what ↵ runs: a modifier means a page to open, which for an answer that only copies is the search under it
@@ -245,6 +262,8 @@ struct CommandBarEngine {
 
     /// rows the unscoped bar shows; it never scrolls
     static let rowLimit = 8
+    /// rows "From your history" takes at most
+    static let recallRows = 3
 
     /// where an answer's value is copied; the self-test gives its own
     static var pasteboard = NSPasteboard.general
@@ -292,8 +311,11 @@ struct CommandBarEngine {
         case .actions: actions.map { actionItem($0, score: 0, ranges: []) }
         case .spaces: spaces.map { spaceItem($0, score: 0, ranges: []) }
         case .history:
-            manager.history.entries(hiding: SpaceLock.shared.lockedIDs).lazy
-                .filter { !ContentBlocker.shared.isAdult($0.url) }.prefix(20)
+            manager.history.entries.lazy
+                .filter { [locked = SpaceLock.shared.lockedIDs] in
+                    !$0.isHidden(by: locked) && !ContentBlocker.shared.isAdult($0.url)
+                }
+                .prefix(20)
                 .map { historyItem($0, score: 0, ranges: []) }
         case .tabs:
             manager.switchableTabs
@@ -416,7 +438,9 @@ struct CommandBarEngine {
         if scope == nil {
             let covered = Set(out.compactMap { $0.url?.absoluteString })
             // the index carries no space, so a page's text follows its history entry while one exists
-            let hidden = locked.isEmpty ? [] : Set(manager.history.entries.lazy.filter { $0.isHidden(by: locked) }.map(\.url))
+            let hidden = locked.isEmpty || textHits.isEmpty ? [] : Set(
+                manager.history.entries.lazy
+                    .filter { entry in entry.isHidden(by: locked) && textHits.contains { $0.url == entry.url } }.map(\.url))
             for hit in textHits where !covered.contains(hit.url.absoluteString) && !hidden.contains(hit.url) {
                 out.append(
                     CommandItem(
@@ -441,25 +465,26 @@ struct CommandBarEngine {
         else { return nil }
 
         let now = Date()
-        var best: (host: String, frecency: Double)?
+        var best: (host: String, port: Int?, frecency: Double)?
         var runnerUp: Double = 0
         // a known site spelled out in full is where the user is going, never a longer host it begins
         var known = false
 
-        func offer(_ host: String, _ frecency: Double) {
+        // hosts compete bare; the winner is offered with the port of its strongest entry
+        func offer(_ host: String, port: Int?, _ frecency: Double) {
             guard host.count > typed.count else {
                 if host == typed { known = true }
                 return
             }
             guard let current = best else {
-                best = (host, frecency)
+                best = (host, port, frecency)
                 return
             }
             if host == current.host {
-                best = (host, max(frecency, current.frecency))
+                if frecency > current.frecency { best = (host, port, frecency) }
             } else if frecency > current.frecency {
                 runnerUp = max(runnerUp, current.frecency)
-                best = (host, frecency)
+                best = (host, port, frecency)
             } else {
                 runnerUp = max(runnerUp, frecency)
             }
@@ -467,19 +492,19 @@ struct CommandBarEngine {
 
         for (entry, frecency) in manager.history.autofillCandidates(typed, now: now, hiding: SpaceLock.shared.lockedIDs).prefix(24)
         where !ContentBlocker.shared.isAdult(entry.url) {
-            offer(entry.autofillHost, frecency)
+            offer(entry.autofillHost, port: entry.url.port, frecency)
         }
         for tab in manager.switchableTabs {
             guard var host = tab.faviconHost?.lowercased() else { continue }
             if host.hasPrefix("www.") { host = String(host.dropFirst(4)) }
             guard host.hasPrefix(typed) else { continue }
-            offer(host, 6)
+            offer(host, port: (tab.url ?? tab.lastAttemptedURL ?? tab.pendingURL)?.port, 6)
         }
 
         guard !known, let winner = best, winner.frecency >= 2, winner.frecency >= 1.5 * runnerUp
         else { return nil }
-        return CommandAutofill(
-            host: winner.host, completion: String(winner.host.dropFirst(typed.count)))
+        let host = winner.port.map { winner.host + ":\($0)" } ?? winner.host
+        return CommandAutofill(host: host, completion: String(host.dropFirst(typed.count)))
     }
 
     // MARK: - Running
@@ -502,7 +527,7 @@ struct CommandBarEngine {
             default: manager.currentProfile.id
             }
         if let key = item.learningKey, profile == manager.currentProfile.id {
-            habits?.record(input: input, key: key)
+            learning?.record(input: input, key: key)
         }
         switch item.kind {
         case .tab(let tab):
@@ -512,11 +537,15 @@ struct CommandBarEngine {
         case .action(let action):
             action.run()
         case .closed(let closed):
+            // the row was built earlier: its space may have locked since
+            guard manager.reopenable.contains(where: { $0.id == closed.id }) else { break }
             if launch == .normal { manager.reopen(closed) } else { open(closed.url, launch) }
         case .history(let entry):
             if manager.kind != .incognito { manager.history.markTyped(entry.url) }
             open(entry.url, launch)
         case .pageText(let hit):
+            open(hit.url, launch)
+        case .recall(let hit):
             open(hit.url, launch)
         case .openURL(var url):
             // a missing file is a search
@@ -532,7 +561,7 @@ struct CommandBarEngine {
             let url = bang?.url(for: query) ?? Bangs.fallbackURL(trigger: trigger, query: query)
             if let url { open(url, launch) }
         case .suggestion(let text), .search(let text), .recent(let text):
-            habits?.recordSearch(text)
+            learning?.recordSearch(text)
             if let url = (searchEngine ?? .current).searchURL(for: text) { open(url, launch) }
         case .answer(let answer):
             switch answer.action {
@@ -546,16 +575,18 @@ struct CommandBarEngine {
     }
 
     private func open(_ url: URL, _ launch: CommandLaunch) {
+        // a locked space's own page is never the one loaded into
+        let shown = SpaceLock.shared.unlocked(manager.selectedTab, in: manager.currentSpace)
         switch launch {
         case .normal:
             // a blank tab takes the page rather than gaining an empty sibling
-            if let tab = manager.selectedTab, tab.isBlank, !tab.isPinned, !tab.isEssential {
+            if let tab = shown, tab.isBlank, !tab.isPinned, !tab.isEssential {
                 tab.load(url)
             } else {
                 manager.newTab(url: url)
             }
         case .current:
-            if let tab = manager.selectedTab { tab.load(url) } else { manager.newTab(url: url) }
+            if let tab = shown { tab.load(url) } else { manager.newTab(url: url) }
         case .scout:
             if let delegate = AppDelegate.shared {
                 delegate.openScoutWindow(url)
@@ -585,6 +616,12 @@ struct CommandBarEngine {
         CommandItem(
             id: "closed-\(closed.id)", kind: .closed(closed), title: closed.title,
             hint: Self.address(closed.url), ranges: ranges, score: score)
+    }
+
+    private func recallItem(_ hit: RecallHit) -> CommandItem {
+        CommandItem(
+            id: "recall-" + hit.id, kind: .recall(hit), title: hit.title,
+            hint: hit.why.isEmpty ? Self.address(hit.url) : hit.why, ranges: [], score: 0)
     }
 
     private func historyItem(
@@ -710,7 +747,10 @@ struct CommandBarEngine {
                 keywords: ["share", "recommend", "invite", "tell", "ticket"], run: { Gift.open(in: manager) }),
             CommandAction(
                 id: "import", title: "Import from Browser…", symbol: "square.and.arrow.down",
-                keywords: ["bookmarks", "history", "passwords", "move", "migrate", "chrome", "safari", "firefox", "zen"],
+                keywords: [
+                    "bookmarks", "history", "passwords", "cookies", "spaces", "move", "migrate", "switch", "arc", "dia",
+                    "chrome", "safari", "firefox", "zen", "brave", "edge", "opera", "vivaldi", "orion",
+                ],
                 run: { ImportModel.open(in: manager) }),
             CommandAction(
                 id: "settings", title: "Settings", symbol: "gearshape",
@@ -724,6 +764,16 @@ struct CommandBarEngine {
                 keywords: ["cards", "credit card", "debit card", "checkout", "pay", "autofill", "cvc", "cvv"],
                 run: { manager.toggleCardVault() }),
         ]
+        if Addons.ID.offered.contains(.easels), Addons.shared.installed.contains(.easels) {
+            out.append(CommandAction(
+                id: "new-easel", title: "New Easel", symbol: "rectangle.3.group",
+                keywords: ["board", "canvas", "whiteboard", "moodboard", "collage", "notes"], run: { manager.newEasel() }))
+            if Addons.shared.arcEaselImport {
+                out.append(CommandAction(
+                    id: "import-arc-easels", title: "Import Arc Easels…", symbol: "square.and.arrow.down",
+                    keywords: ["arc", "export all easels", "board"], run: { manager.chooseArcEasels() }))
+            }
+        }
         if Addons.shared.installed.contains(.capture) {
             out.append(CommandAction(
                 id: "captures", title: "Captures", symbol: "camera.viewfinder",
@@ -762,8 +812,23 @@ struct CommandBarEngine {
         // an incognito window has no spaces to add to and no way back out of the Library
         if manager.kind != .main {
             out.removeAll {
-                ["new-space", "new-live-folder", "import", "library", "history", "archive", "downloads", "captures"].contains($0.id)
+                [
+                    "new-space", "new-live-folder", "new-easel", "import-arc-easels", "import", "library", "history", "archive", "downloads",
+                    "captures",
+                ].contains($0.id)
             }
+        }
+        if manager.kind == .main, SortTabs.loose(in: manager.currentSpace).count > 1 {
+            out.append(CommandAction(
+                id: "sort-tabs", title: "Tidy Tabs", symbol: "wind",
+                keywords: ["sort", "organise", "organize", "group", "folders", "clean up"],
+                run: { manager.tidyTabs() }))
+        }
+        if manager.kind == .main, !manager.duplicateTabs.isEmpty {
+            out.append(CommandAction(
+                id: "close-duplicates", title: "Close Duplicate Tabs", symbol: "square.on.square",
+                keywords: ["dedupe", "same", "repeated", "tidy", "clean up"],
+                run: { manager.closeDuplicateTabs() }))
         }
 
         if Updates.shared.isEnabled {
@@ -791,7 +856,10 @@ struct CommandBarEngine {
                     id: "reopen-closed", title: "Reopen “\(last.title)”",
                     symbol: "arrow.uturn.backward",
                     keywords: ["reopen", "closed", "undo", "restore", "tab"],
-                    run: { manager.reopenLastClosedTab() }))
+                    run: {
+                        guard manager.reopenable.contains(where: { $0.act === last.act }) else { return }
+                        manager.reopen(act: last.act)
+                    }))
         }
 
         guard let tab = manager.unlockedContentTab else { return out }
@@ -804,6 +872,19 @@ struct CommandBarEngine {
                     run: { manager.newLiveFolder(fromFeed: feed, page: tab) }))
         }
 
+        if manager.watchableSpace(for: tab) != nil {
+            out.append(
+                CommandAction(
+                    id: "watch-page", title: "Watch for Changes…", symbol: "eye",
+                    keywords: ["monitor", "notify", "alert", "price", "restock", "tickets", "track"],
+                    run: { manager.watchForChanges() }))
+        }
+        if manager.canCaptureToEasel(tab), Addons.shared.installed.contains(.easels) {
+            out.append(
+                CommandAction(
+                    id: "capture-to-easel", title: "Capture to Easel…", symbol: "rectangle.3.group",
+                    keywords: ["easel", "board", "live", "snapshot"], run: { manager.captureToEasel() }))
+        }
         if tab.isReaderAvailable || tab.isReaderMode {
             out.append(
                 CommandAction(
@@ -848,6 +929,13 @@ struct CommandBarEngine {
                 id: "split", title: manager.displayedSplitGroup == nil ? "Split View" : "Unsplit",
                 symbol: "rectangle.split.2x1", keywords: ["pane", "side by side", "tile"],
                 run: { manager.toggleSplit() }))
+        if let group = manager.displayedSplitGroup {
+            out.append(
+                CommandAction(
+                    id: "split-link", title: group.isLinked ? "Unlink Panes" : "Open Links in Other Pane",
+                    symbol: "link", keywords: ["pane", "next", "follow", "split", "leader"],
+                    run: { manager.toggleSplitLinked(group) }))
+        }
         out.append(
             CommandAction(
                 id: "pip", title: "Picture in Picture", symbol: "pip",
@@ -918,16 +1006,16 @@ struct CommandBarEngine {
                 CommandAction(
                     id: "capture", title: "Capture…", symbol: "camera.viewfinder",
                     keywords: ["screenshot", "element", "area", "region", "snip", "image"],
-                    run: { PageCaptureFlow.pick(on: tab) }))
+                    run: { Addons.capture?.pick(on: tab.webView) }))
             out.append(
                 CommandAction(
                     id: "capture-visible", title: "Capture Visible Area", symbol: "macwindow",
-                    keywords: ["screenshot", "image", "png"], run: { Task { await PageCaptureFlow.take(.visible, of: tab) } }))
+                    keywords: ["screenshot", "image", "png"], run: { Task { await Addons.capture?.take(.visible, of: tab.webView) } }))
             out.append(
                 CommandAction(
                     id: "export-image", title: "Capture Full Page", symbol: "arrow.up.and.down.text.horizontal",
                     keywords: ["screenshot", "image", "png", "save"],
-                    run: { Task { await PageCaptureFlow.take(.fullPage, of: tab) } }))
+                    run: { Task { await Addons.capture?.take(.fullPage, of: tab.webView) } }))
         }
         if tab.isCapturing {
             out.append(

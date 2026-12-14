@@ -72,6 +72,9 @@ struct PeekView: View {
                     .opacity(tab.loadError == nil ? 1 : 0)
                 if tab.loadError != nil { ErrorPage(tab: tab) }
             }
+            .overlay(alignment: .topTrailing) {
+                if tabManager.isFindBarVisible { FindBar(tab: tab) }
+            }
             .pageDialog(for: tab)
         }
         .background(Color(white: scheme == .dark ? 0.1 : 0.9))
@@ -89,8 +92,7 @@ struct PeekView: View {
 
     /// whose page this is, as the address pill would say it; drawn outside the page
     private var origin: some View {
-        let url = UrlField.shownURL(for: tab)
-        let notSecure = url?.scheme == "http" || (url?.scheme == "https" && url == tab.url && !tab.isSecure)
+        let notSecure = UrlField.warnsNotSecure(tab)
         let site = UrlField.displayText(for: tab)
         return HStack(spacing: 4) {
             if notSecure {
@@ -109,14 +111,15 @@ struct PeekView: View {
     }
 
     private var controls: some View {
+        // SwiftUI's hover responders keep a dismissed Peek's buttons, so their actions hold no page
         VStack(spacing: 8) {
-            PeekControlButton(symbol: "xmark", help: "Close (Esc)") {
+            PeekControlButton(symbol: "xmark", help: "Close", keys: ["esc"]) { [tabManager] in
                 tabManager.closePeek()
             }
-            PeekControlButton(symbol: "rectangle.stack.badge.plus", help: "Open as a tab") {
+            PeekControlButton(symbol: "rectangle.stack.badge.plus", help: "Open as a tab") { [tabManager] in
                 tabManager.promotePeek()
             }
-            PeekControlButton(symbol: "rectangle.split.2x1", help: "Split with the current tab") {
+            PeekControlButton(symbol: "rectangle.split.2x1", help: "Split with the current tab") { [tabManager] in
                 tabManager.splitPeekWithCurrent()
             }
         }
@@ -132,7 +135,7 @@ struct PeekView: View {
     }
 
     /// a local key monitor: SwiftUI key handling never sees keys over a WKWebView. it
-    /// sees every window's keys, and leaves Esc to a page dialog or an IME composition
+    /// sees every window's keys, leaves Esc to a page dialog or an IME composition, and closes the find bar first
     private func startEscMonitor() {
         stopEscMonitor()
         escMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak tabManager, weak tab] event in
@@ -142,7 +145,11 @@ struct PeekView: View {
                 tab.pendingDialog == nil,
                 (window.firstResponder as? NSTextInputClient)?.hasMarkedText() != true
             else { return event }
-            tabManager.closePeek()
+            if tabManager.isFindBarVisible {
+                tabManager.isFindBarVisible = false
+            } else {
+                tabManager.closePeek()
+            }
             return nil
         }
     }
@@ -157,6 +164,7 @@ struct PeekView: View {
 private struct PeekControlButton: View {
     let symbol: String
     let help: String
+    var keys: [String] = []
     let action: () -> Void
     @State private var isHovering = false
 
@@ -170,6 +178,6 @@ private struct PeekControlButton: View {
         }
         .buttonStyle(.plain)
         .onHover { isHovering = $0 }
-        .tooltip(help)
+        .tooltip(help, keys: keys)
     }
 }

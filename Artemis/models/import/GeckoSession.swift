@@ -21,6 +21,8 @@ nonisolated enum GeckoSession {
         var archive: [ImportedArchive] = []
         /// public identities only
         var containers: [Int: Container] = [:]
+        /// what was there but couldn't be read, as the sheet names it
+        var unreadable: [String] = []
     }
 
     /// `namespace` prefixes every space key; `theme` is a CSS colour for spaces that bring none of their own
@@ -33,15 +35,20 @@ nonisolated enum GeckoSession {
         let prefs = (try? String(contentsOf: folder.appending(path: "prefs.js"), encoding: .utf8)) ?? ""
         let separate = pref("zen.workspaces.separate-essentials", in: prefs) != "false"
         var names: [String: String] = [:]
+        // every other layout takes its open tabs from the session's windows
+        let ownSession = flavour == .zen && zenSessions(folder).contains { zen(lz4($0), namespace, separate, &layout, &names) }
         let handled =
             switch flavour {
             case .zen:
-                zen(lz4(folder.appending(path: "zen-sessions.jsonlz4")), namespace, separate, &layout, &names)
+                ownSession
                     || zenLegacy(folder.appending(path: "places.sqlite"), windows, namespace, separate, &layout, &names)
             case .floorp: floorp(folder, prefs: prefs, windows, namespace, &layout, &names)
             case .firefox: false
             }
         if !handled { firefox(windows, name: name, namespace, &layout) }
+        if saved == nil, sessionFiles.contains(where: { ChromiumData.modified(folder.appending(path: $0)) != nil }) {
+            layout.unreadable.append(ownSession ? "archived tabs" : "tabs")
+        }
 
         if let saved {
             layout.archive = archive(saved.json, saved: saved.date) { tab in
@@ -167,6 +174,15 @@ nonisolated enum GeckoSession {
         case split(String)
     }
 
+    /// the session file, then the backups Zen itself falls back to in its order, newest dated one first
+    private static func zenSessions(_ folder: URL) -> [URL] {
+        let backups = folder.appending(path: "zen-sessions-backup")
+        let dated = ((try? FileManager.default.contentsOfDirectory(atPath: backups.path)) ?? [])
+            .filter { $0.hasPrefix("zen-sessions-") && $0.hasSuffix(".jsonlz4") }.sorted(by: >)
+        return [folder.appending(path: "zen-sessions.jsonlz4")]
+            + (["clean.jsonlz4", "recovery.baklz4"] + dated).map { backups.appending(path: $0) }
+    }
+
     /// `zen-sessions.jsonlz4`: spaces with folder trees, splits and essentials; false when it holds no space
     private static func zen(
         _ json: [String: Any]?, _ namespace: String, _ separate: Bool, _ layout: inout Layout,
@@ -246,7 +262,9 @@ nonisolated enum GeckoSession {
             }
             var nodes = gather(direct, by: loose).map { key, members in key.map(Node.split) ?? .tab(members[0]) }
             chain(
+                // an essential folder's tabs are essentials, which land as favourites
                 folders.filter { folder in
+                    guard !flag(folder["essential"]) else { return false }
                     let up = (folder["parentId"] as? String).flatMap { folderIDs.contains($0) ? $0 : nil }
                     return parent == nil ? up == nil && space(folder["workspaceId"]) == spaceID : up == parent
                 }, into: &nodes)
@@ -458,9 +476,9 @@ nonisolated enum GeckoSession {
                 (rank[$0.element.id] ?? .max, $0.offset) < (rank[$1.element.id] ?? .max, $1.offset)
             }.map(\.element)
             fallback = (store["defaultID"] as? String).map(bare)
-        } else if let data = try? Data(contentsOf: folder.appending(path: "Workspaces/Workspaces.json")),
-            let file = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
-            let byWindow = file["windows"] as? [String: [String: Any]]
+        } else if case let (data, byWindow)? = Importers.read(
+            folder.appending(path: "Workspaces/Workspaces.json"), as: "workspaces", unread: &layout.unreadable,
+            { data in (((try? JSONSerialization.jsonObject(with: data)) as? [String: Any])?["windows"] as? [String: [String: Any]]).map { (data, $0) } })
         {
             // JSONSerialization drops key order; the file's own order is where each key first appears
             let source = String(decoding: data, as: UTF8.self)
@@ -529,9 +547,16 @@ nonisolated enum GeckoSession {
 
     // MARK: - Files
 
+    /// the session cookies Firefox saved with the session
+    static func cookies(_ folder: URL) -> [[String: Any]] {
+        session(folder)?.json["cookies"] as? [[String: Any]] ?? []
+    }
+
+    private static let sessionFiles = ["sessionstore.jsonlz4", "sessionstore-backups/recovery.jsonlz4"]
+
     /// the newer of the clean file and the recovery file
     private static func session(_ folder: URL) -> (json: [String: Any], date: Date)? {
-        ["sessionstore.jsonlz4", "sessionstore-backups/recovery.jsonlz4"]
+        sessionFiles
             .compactMap { name -> (URL, Date)? in
                 let file = folder.appending(path: name)
                 return ChromiumData.modified(file).map { (file, $0) }
@@ -553,7 +578,8 @@ nonisolated enum GeckoSession {
                 as? [[String: Any]]
         else { return [:] }
         var out: [Int: Container] = [:]
-        for identity in identities where flag(identity["public"]) {
+        // Waterfox's private tabs live in a public "Private" container it empties at every start
+        for identity in identities where flag(identity["public"]) && !(identity["name"] as? String == "Private" && identity["icon"] as? String == "fingerprint") {
             guard let n = identity["userContextId"] as? Int, n > 0 else { continue }
             let label = ((identity["l10nId"] ?? identity["l10nID"]) as? String ?? "").lowercased()
             let name =

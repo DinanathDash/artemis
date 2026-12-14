@@ -45,6 +45,7 @@ nonisolated enum ArcImport {
         var machines: [String: String] = [:]
         var spaces: [String: [ImportedSpace]] = [:]
         var favourites: [String: [ImportedTab]] = [:]
+        var pageless: [String: Int] = [:]
         var spaceOwners: [String: (name: String, folder: String)] = [:]
         var order: [UUID] = []
         func own(_ profile: [String: Any]?) -> String {
@@ -69,6 +70,7 @@ nonisolated enum ArcImport {
                     id: id, name: name, icon: icon(space), colors: colors,
                     grain: grain, pinned: walk.items(under: sections.pinned),
                     today: walk.items(under: sections.unpinned)))
+            pageless[folder, default: 0] += walk.skipped
             spaceOwners[arcID] = (name, folder)
         }
         for (id, item) in items {
@@ -112,6 +114,7 @@ nonisolated enum ArcImport {
             let logins = ChromiumData.loginFiles(in: directory)
                 + (folder == "Default" ? rowless.flatMap(ChromiumData.loginFiles(in:)) : [])
             let hasHistory = FileManager.default.fileExists(atPath: history.path)
+            let (searches, addresses, cards) = ChromiumData.webData(directory.appending(path: "Web Data"))
             return ImportedProfile(
                 id: Importers.stableID(
                     folder == "Default" ? "arc-profile/Default" : "arc-profile/\(machines[folder] ?? "")/\(folder)"),
@@ -119,8 +122,10 @@ nonisolated enum ArcImport {
                 spaces: spaces[folder] ?? [], favourites: favourites[folder] ?? [], bookmarks: [],
                 archive: archive[folder] ?? [], history: hasHistory ? .chromium(history) : nil,
                 cookies: cookies.map { [.chromium($0)] } ?? [], logins: logins.isEmpty ? nil : .chromium(logins),
+                searches: searches, addresses: addresses, extensions: ChromiumData.storeExtensions(in: directory),
                 historyCount: hasHistory ? ChromiumData.historyCount(history) : 0,
-                cookieCount: cookies.map(ChromiumData.cookieCount) ?? 0, loginCount: ChromiumData.loginCount(logins))
+                cookieCount: cookies.map(ChromiumData.cookieCount) ?? 0, loginCount: ChromiumData.loginCount(logins),
+                cardCount: cards, pageless: pageless[folder] ?? 0)
         }
         let leftBehind = rowless.filter {
             ChromiumData.cookieFile(in: $0) != nil || FileManager.default.fileExists(atPath: $0.appending(path: "History").path)
@@ -135,6 +140,7 @@ nonisolated enum ArcImport {
         let pool: [String: [String: Any]]
         /// containers already walked: a damaged file can list a folder under itself
         var walked: Set<String> = []
+        var skipped = 0
 
         mutating func items(under id: String?) -> [ImportedItem] {
             guard let id, walked.insert(id).inserted, let node = pool[id] else { return [] }
@@ -147,11 +153,21 @@ nonisolated enum ArcImport {
                     guard !walked.contains(childID) else { continue }
                     out.append(.folder(name: child["title"] as? String ?? "Folder", expanded: true, items(under: childID)))
                 } else if let info = data["splitView"] as? [String: Any] {
-                    let panes = (child["childrenIds"] as? [String] ?? []).compactMap { pool[$0].flatMap(Self.tab) }
+                    let ids = child["childrenIds"] as? [String] ?? []
+                    let panes = ids.compactMap { pool[$0].flatMap(Self.tab) }
+                    skipped += ids.filter { isPageless($0) }.count
                     out.append(.split(panes, info["layoutOrientation"] as? String == "vertical" ? .rows : .columns))
+                } else if isPageless(childID) {
+                    skipped += 1
                 }
             }
             return out
+        }
+
+        /// a row with no web page and no folder, such as an easel or a note; containers aren't rows
+        func isPageless(_ id: String) -> Bool {
+            guard let data = pool[id]?["data"] as? [String: Any] else { return false }
+            return ["tab", "list", "splitView", "itemContainer"].allSatisfy { data[$0] == nil }
         }
 
         static func tabs(in items: [ImportedItem]) -> [ImportedTab] {

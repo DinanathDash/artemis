@@ -19,5 +19,6 @@ struct SidebarToggleButton: View {
         .buttonStyle(.plain)
         .onHover { isHovering = $0 }
         .tooltip(tabManager.isSidebarCollapsed ? "Show Sidebar" : "Hide Sidebar", keys: ["⌘", "S"])
+        .accessibilityLabel(tabManager.isSidebarCollapsed ? "Show Sidebar" : "Hide Sidebar")
     }
 }

@@ -794,7 +794,7 @@ private struct AgentQuestionCard: View {
         .buttonStyle(.plain)
         .padding(10)
         .frame(maxWidth: .infinity, alignment: .leading)
-        .background(.primary.opacity(0.08), in: .rect(cornerRadius: Radius.row))
+        .background(.primary.opacity(0.08), in: .rect(cornerRadius: Radius.panel))
         .padding(.horizontal, 12)
         .task {
             try? await Task.sleep(for: PermissionPrompt.armDelay)

@@ -58,6 +58,141 @@ extension SelfTest {
             && manager.currentSpace.tabs.contains { $0.id == tab.id })
         record("pinned: ⌘W leaves the tab dormant", tab.pendingURL != nil)
 
+        // ⇧⌘T right after ⌘W on a pin or favourite wakes it, ahead of a tab closed before it
+        for favourite in [false, true] {
+            let kind = favourite ? "favourite" : "pin"
+            let older = manager.newTab(url: nil, select: true)
+            await load(older, html: "<html><title>Older than the \(kind)</title><body>o</body></html>")
+            try? await Task.sleep(for: .milliseconds(300))
+            manager.close(older)
+            let kept = manager.newTab(url: nil, select: true)
+            await load(kept, html: "<html><title>Kept \(kind)</title><body>k</body></html>")
+            if favourite { manager.toggleEssential(kept) } else { manager.togglePin(kept) }
+            manager.selectedTabID = kept.id
+            try? await Task.sleep(for: .milliseconds(300))
+            manager.closeSelectedTab()
+            await settle(.seconds(2)) { kept.pendingURL != nil }
+            let slept = kept.pendingURL != nil
+            let woke = manager.reopenLastClosedTab()
+            await settle(.seconds(2)) { kept.pendingURL == nil }
+            record(
+                "pinned: ⇧⌘T right after ⌘W on a \(kind) wakes it and selects it",
+                slept && woke === kept && kept.pendingURL == nil && manager.selectedTabID == kept.id,
+                "slept \(slept), woke \(woke?.displayTitle ?? "nil")")
+            record(
+                "pinned: that ⇧⌘T leaves the tab closed before the \(kind) closed",
+                !manager.allTabs.contains { $0.id == older.id })
+            let again = manager.reopenLastClosedTab()
+            record(
+                "pinned: a second ⇧⌘T reopens the tab closed before the \(kind)", again?.id == older.id,
+                "reopened \(again?.displayTitle ?? "nil")")
+            for case let back? in [woke, again] where back !== kept { manager.close(back) }
+            if favourite { manager.removeEssential(kept) } else { manager.close(kept) }
+            while manager.closedTabs.first.map({ [older.id, kept.id].contains($0.id) }) == true {
+                manager.removeFirstForTesting()
+            }
+        }
+
+        // a pin woken some other way since ⌘W is not ⇧⌘T's to rewind, even once it sleeps again
+        do {
+            let older = manager.newTab(url: nil, select: true)
+            await load(older, html: "<html><title>Older than the woken pin</title><body>o</body></html>")
+            try? await Task.sleep(for: .milliseconds(300))
+            manager.close(older)
+            let kept = manager.newTab(url: nil, select: true)
+            await load(kept, html: "<html><title>Woken pin</title><body>w</body></html>")
+            manager.togglePin(kept)
+            manager.selectedTabID = kept.id
+            try? await Task.sleep(for: .milliseconds(300))
+            manager.closeSelectedTab()
+            await settle(.seconds(2)) { kept.pendingURL != nil }
+            manager.selectedTabID = kept.id
+            await load(kept, html: "<html><title>Woken pin, later</title><body>l</body></html>")
+            kept.hibernate()
+            let hibernated = kept.isHibernated
+            let back = manager.reopenLastClosedTab()
+            record(
+                "pinned: ⇧⌘T after a slept pin woke and hibernated reopens the tab closed before it",
+                hibernated && back?.id == older.id, "hibernated \(hibernated), reopened \(back?.displayTitle ?? "nil")")
+            if let back, back !== kept { manager.close(back) }
+            manager.close(kept)
+            while manager.closedTabs.first.map({ [older.id, kept.id].contains($0.id) }) == true {
+                manager.removeFirstForTesting()
+            }
+        }
+
+        func reopenRow() -> String? {
+            CommandBarEngine(manager: manager).items(input: "", scope: .actions, textHits: [], suggestions: []).lazy
+                .compactMap { item -> String? in
+                    if case .action(let action) = item.kind, action.id == "reopen-closed" { return action.title }
+                    return nil
+                }.first
+        }
+
+        // a pin slept from a window since closed is spent once it wakes in another
+        do {
+            let older = manager.newTab(url: nil, select: true)
+            await load(older, html: "<html><title>Older than the far pin</title><body>o</body></html>")
+            try? await Task.sleep(for: .milliseconds(300))
+            manager.close(older)
+            let kept = manager.newTab(url: nil, select: true)
+            await load(kept, html: "<html><title>Far pin</title><body>f</body></html>")
+            manager.togglePin(kept)
+            weak var far: TabManager?
+            if let other = await Scripting.openWindow(incognito: false), let window = BrowserWindows.shared.window(of: other) {
+                far = other
+                other.closeAndKeepPinned(kept)
+                window.performClose(nil)
+            }
+            await settle(.seconds(5)) { far == nil && kept.pendingURL != nil }
+            let gone = far == nil, slept = kept.pendingURL != nil
+            manager.selectedTabID = kept.id
+            await load(kept, html: "<html><title>Far pin, later</title><body>l</body></html>")
+            let row = reopenRow()
+            record(
+                "pinned: once a pin slept in a closed window wakes here, the Reopen row names the tab closed before it",
+                gone && slept && row?.contains("Older than the far pin") == true,
+                "window gone \(gone), slept \(slept), row \(row ?? "nil")")
+            kept.hibernate()
+            let hibernated = kept.isHibernated
+            let back = manager.reopenLastClosedTab()
+            record(
+                "pinned: ⇧⌘T after that pin hibernates reopens the tab closed before it",
+                hibernated && back?.id == older.id, "hibernated \(hibernated), reopened \(back?.displayTitle ?? "nil")")
+            if let back, back !== kept { manager.close(back) }
+            manager.close(kept)
+            while manager.closedTabs.first.map({ [older.id, kept.id].contains($0.id) }) == true {
+                manager.removeFirstForTesting()
+            }
+        }
+
+        // a slept pin unpinned is no longer ⇧⌘T's to wake, nor the Reopen row's to name
+        do {
+            let older = manager.newTab(url: nil, select: true)
+            await load(older, html: "<html><title>Older than the unpinned pin</title><body>o</body></html>")
+            try? await Task.sleep(for: .milliseconds(300))
+            manager.close(older)
+            let kept = manager.newTab(url: nil, select: true)
+            await load(kept, html: "<html><title>Unpinned pin</title><body>u</body></html>")
+            manager.togglePin(kept)
+            manager.selectedTabID = kept.id
+            try? await Task.sleep(for: .milliseconds(300))
+            manager.closeSelectedTab()
+            await settle(.seconds(2)) { kept.pendingURL != nil }
+            manager.togglePin(kept)
+            let row = reopenRow()
+            let back = manager.reopenLastClosedTab()
+            record(
+                "pinned: after a slept pin is unpinned, the Reopen row names what ⇧⌘T reopens",
+                !kept.isPinned && back?.id == older.id && row?.contains("Older than the unpinned pin") == true,
+                "row \(row ?? "nil"), reopened \(back?.displayTitle ?? "nil")")
+            if let back, back !== kept { manager.close(back) }
+            manager.close(kept)
+            while manager.closedTabs.first.map({ [older.id, kept.id].contains($0.id) }) == true {
+                manager.removeFirstForTesting()
+            }
+        }
+
         // ✕ removes the pin and files it in the archive
         manager.close(tab)
         record("pinned: ✕ removes the pinned tab",

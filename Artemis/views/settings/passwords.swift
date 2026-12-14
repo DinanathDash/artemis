@@ -563,7 +563,7 @@ extension PasswordSiteDetail {
 /// an NSMenu at the pointer, so its items look and behave like the system's
 @MainActor
 enum NativeMenu {
-    private final class Item: NSObject {
+    final class Item: NSObject {
         let run: () -> Void
         init(_ run: @escaping () -> Void) { self.run = run }
         @objc func fire() { run() }
@@ -617,6 +617,27 @@ extension NSPasteboard {
 private struct DraftName: Identifiable {
     let id = UUID()
     var text: String
+}
+
+extension PasswordsSettings {
+    /// a self-test's stand-in for a tab that can't be captured: the scan throws it
+    nonisolated(unsafe) static var tabReadFailure: (any Error)?
+
+    /// the first verification-code QR code showing in `webView`, nil if none shows; throws when the page couldn't be captured or read
+    static func oneTimeCodeQR(in webView: WKWebView) async throws -> String? {
+        if let tabReadFailure { throw tabReadFailure }
+        let image = try await webView.takeSnapshot(configuration: nil)
+        guard let picture = image.cgImage(forProposedRect: nil, context: nil, hints: nil) else { throw CocoaError(.fileReadCorruptFile) }
+        return try oneTimeCodeQR(in: picture)
+    }
+
+    /// the first verification-code QR code in `picture`, nil if none shows; throws Vision's error when it couldn't look
+    static func oneTimeCodeQR(in picture: CGImage) throws -> String? {
+        let request = VNDetectBarcodesRequest()
+        request.symbologies = [.qr]
+        try VNImageRequestHandler(cgImage: picture).perform([request])
+        return request.results?.lazy.compactMap(\.payloadStringValue).first { OneTimeCode($0) != nil }
+    }
 }
 
 /// one account, Passwords-style: values copy on click; Edit turns the card into fields
@@ -867,15 +888,10 @@ private struct AccountCard: View {
 
     /// the first verification-code QR code showing in the frontmost browser tab
     private func scanCode() async {
-        guard let webView = BrowserWindows.shared.browserScope?.selectedTab?.webView,
-            let image = try? await webView.takeSnapshot(configuration: nil),
-            let picture = image.cgImage(forProposedRect: nil, context: nil, hints: nil)
-        else { return scanNote = "No page is open to scan." }
-        let request = VNDetectBarcodesRequest()
-        request.symbologies = [.qr]
-        try? VNImageRequestHandler(cgImage: picture).perform([request])
-        guard let found = request.results?.lazy.compactMap(\.payloadStringValue).first(where: { OneTimeCode($0) != nil })
-        else { return scanNote = "No verification-code QR code is showing in the current tab." }
+        guard let webView = BrowserWindows.shared.browserScope?.selectedTab?.webView else { return scanNote = "No page is open to scan." }
+        let found: String?
+        do { found = try await PasswordsSettings.oneTimeCodeQR(in: webView) } catch { return scanNote = "Couldn't read the current tab. Try scanning again." }
+        guard let found else { return scanNote = "No verification-code QR code is showing in the current tab." }
         draftCode = found
         scanNote = "Scanned from the current tab."
     }

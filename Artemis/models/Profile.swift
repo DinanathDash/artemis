@@ -81,8 +81,15 @@ final class Profile: Identifiable {
     @ObservationIgnored private(set) lazy var certificateTrust = CertificateTrust(
         fileURL: file("certificate-exceptions.json"), strictURL: file("strict-transport.json"))
     @ObservationIgnored private(set) lazy var pageIndex = FullTextIndex(fileURL: file("pagetext.sqlite"))
+
+    /// drops the indexed text of every page history says was visited in one of `spaces`
+    func forgetPageText(visitedIn spaces: Set<UUID>) async {
+        let urls = history.entries.filter { !$0.spaces.isDisjoint(with: spaces) }.map(\.url)
+        if !urls.isEmpty { await pageIndex.forget(urls) }
+    }
     @ObservationIgnored private(set) lazy var translationRules = TranslationRules(
         fileURL: file("translation-rules.json"))
+    @ObservationIgnored private(set) lazy var pageWatches = PageWatchStore(fileURL: file("page-watches.json"))
 
     /// unset settings start from the app-wide ones, which are the default profile's
     init(
@@ -165,20 +172,22 @@ final class Profile: Identifiable {
 /// and mints the throwaway stores incognito windows browse in
 enum ProfileStore {
     private static var stores: [UUID: WKWebsiteDataStore] = [:]
-    /// live incognito stores and the profile each was opened from
+    /// live throwaway stores and the profile each was made from
     private static let privateStores = NSMapTable<WKWebsiteDataStore, NSUUID>.weakToStrongObjects()
+    /// those of them that go through their profile's proxy whatever its incognito rule
+    private static let followingStores = NSHashTable<WKWebsiteDataStore>.weakObjects()
 
-    /// each profile's proxy (the chrome.proxy compat bridge), set by a VPN enabled
-    /// in it; its incognito windows inherit it, as Chrome's do
-    private static var proxyConfigurations: [UUID: [ProxyConfiguration]] = [:]
+    /// each profile's proxy (the chrome.proxy compat bridge), set by a VPN enabled in it, and
+    /// whether its incognito windows browse through it too: only when that VPN is allowed there
+    private static var proxyConfigurations: [UUID: (configs: [ProxyConfiguration], incognito: Bool)] = [:]
 
-    static func setProxyConfigurations(_ configs: [ProxyConfiguration], for profile: UUID) {
-        proxyConfigurations[profile] = configs
+    static func setProxyConfigurations(_ configs: [ProxyConfiguration], incognito: Bool, for profile: UUID) {
+        proxyConfigurations[profile] = (configs, incognito)
         dataStore(for: profile).proxyConfigurations = configs
-        WebRTCRelay.shared.setActive(!configs.isEmpty, in: profile)
+        WebRTCRelay.shared.setActive(!configs.isEmpty, incognito: incognito, in: profile)
         for case let store as WKWebsiteDataStore in privateStores.keyEnumerator()
         where privateStores.object(forKey: store) as UUID? == profile {
-            store.proxyConfigurations = configs
+            store.proxyConfigurations = incognito || followingStores.contains(store) ? configs : []
         }
     }
 
@@ -186,20 +195,22 @@ enum ProfileStore {
         guard id != Profile.defaultID else { return .default() }
         if let store = stores[id] { return store }
         let store = WKWebsiteDataStore(forIdentifier: id)
-        store.proxyConfigurations = proxyConfigurations[id] ?? []
+        store.proxyConfigurations = proxyConfigurations[id]?.configs ?? []
         stores[id] = store
         return store
     }
 
-    /// a fresh non-persistent jar; whoever holds it decides how long it lives
-    static func makePrivate(parent: UUID) -> WKWebsiteDataStore {
+    /// a fresh non-persistent jar; whoever holds it decides how long it lives. One that `followsProfile`
+    /// goes through the profile's proxy as the profile's own pages do, not by incognito's rule
+    static func makePrivate(parent: UUID, followsProfile: Bool = false) -> WKWebsiteDataStore {
         let store = WKWebsiteDataStore.nonPersistent()
-        store.proxyConfigurations = proxyConfigurations[parent] ?? []
+        store.proxyConfigurations = proxyConfigurations[parent].flatMap { followsProfile || $0.incognito ? $0.configs : nil } ?? []
         privateStores.setObject(parent as NSUUID, forKey: store)
+        if followsProfile { followingStores.add(store) }
         return store
     }
 
-    /// the profile whose proxy a store browses through: its own, or its incognito window's parent
+    /// the profile whose proxy a store browses through: its own, or the one a throwaway store was made from
     static func proxyProfile(of store: WKWebsiteDataStore) -> UUID {
         profileID(of: store) ?? (privateStores.object(forKey: store) as UUID?) ?? Profile.defaultID
     }
@@ -216,20 +227,21 @@ enum ProfileStore {
             ofTypes: WKWebsiteDataStore.allWebsiteDataTypes(), modifiedSince: .distantPast)
     }
 
-    /// drop a deleted profile's jar from disk, after a delay: removal fails while a
-    /// web view or the cached store still holds it. `reconcile` is the backstop
+    /// drop a deleted profile's jar from disk once nothing holds it: removal fails while a
+    /// web view or the cached store still does. `reconcile` at launch finishes what this gives up on
     static func destroy(_ id: UUID) {
         guard id != Profile.defaultID else { return }
         stores[id] = nil
         proxyConfigurations[id] = nil
         Task {
-            try? await Task.sleep(for: .milliseconds(600))
-            do {
-                try await WKWebsiteDataStore.remove(forIdentifier: id)
-                debugLog("profile store destroyed: \(id)")
-            } catch {
-                debugLog("profile store removal failed (\(id)): \(error)")
+            for _ in 0..<20 {
+                try? await Task.sleep(for: .milliseconds(600))
+                if (try? await WKWebsiteDataStore.remove(forIdentifier: id)) != nil {
+                    debugLog("profile store destroyed: \(id)")
+                    return
+                }
             }
+            debugLog("profile store still in use after 12 s, left to reconcile: \(id)")
         }
     }
 

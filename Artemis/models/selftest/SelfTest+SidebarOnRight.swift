@@ -130,12 +130,21 @@ extension SelfTest {
             data: nil, width: 8, height: 8, bitsPerComponent: 8, bytesPerRow: 0, space: CGColorSpace(name: CGColorSpace.sRGB)!,
             bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue)?.makeImage()
         {
-            for file in seededCaptures { try? await CaptureLibrary.write(pixel, scale: 2, to: file, source: nil) }
+            let png = NSBitmapImageRep(cgImage: pixel).representation(using: .png, properties: [:])
+            for file in seededCaptures { try? png?.write(to: file) }
+        }
+        let easelFolder = EaselPages.folder(of: manager.currentProfile)
+        let seededEasel = Addons.easels?.create(in: easelFolder)
+        // a row's "edited … ago" ticks between the two sides' readings unless it is days old
+        if let seededEasel {
+            try? FileManager.default.setAttributes(
+                [.modificationDate: Date(timeIntervalSinceNow: -3 * 86_400)],
+                ofItemAtPath: easelFolder.appendingPathComponent("\(seededEasel.id)/easel.json").path)
         }
         let modes = LibraryMode.allCases
         let seededRow: [LibraryMode: String] = [
             .downloads: "selftest-library", .captures: "selftest-captured 2", .archive: "selftest-archived", .history: "selftest-visited",
-        ]
+        ].merging([.easels: seededEasel?.name ?? "no seeded easel"]) { $1 }
         for state in ["pinned", "overlay", "hidden"] + modes.map(\.rawValue) {
             let mode = LibraryMode(rawValue: state)
             var captured: [[String: CGRect]] = []
@@ -222,6 +231,7 @@ extension SelfTest {
         UserDefaults.standard.set(pickedMode, forKey: LibraryMode.storageKey)
         try? FileManager.default.removeItem(at: seeded)
         seededCaptures.forEach { try? FileManager.default.removeItem(at: $0) }
+        if let seededEasel { try? FileManager.default.removeItem(at: easelFolder.appendingPathComponent(seededEasel.id, isDirectory: true)) }
         manager.archive.forget { $0.url == seedURL }
         manager.history.forget { $0.url == seedURL }
 

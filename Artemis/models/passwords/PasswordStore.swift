@@ -161,7 +161,8 @@ final class PasswordStore {
     private static let neverSaveKey = "passwordsNeverSave"
     private nonisolated static let queue = DispatchQueue(label: "Artemis.Passwords")
 
-    private(set) var logins: [SavedLogin] = []
+    private(set) var logins: [SavedLogin] = [] { didSet { revision &+= 1 } }
+    @ObservationIgnored private var revision = 0
     private(set) var passkeys: [SavedPasskey] = []
     private(set) var recipes: [PasswordRecipe] = []
     /// profiles whose recipes item couldn't be read; nothing is written over it
@@ -234,11 +235,10 @@ final class PasswordStore {
     /// the new index was kept.
     private func persist(_ service: String, writing items: [(String, Data)] = [], deleting gone: [String] = []) {
         guard !isUnreadable else { return }
-        let index: Data? =
-            service == Keychain.passwords ? try? JSONEncoder().encode(logins) : try? JSONEncoder().encode(passkeys)
+        let snapshot: any Encodable & Sendable = if service == Keychain.passwords { logins } else { passkeys }
         Self.queue.async {
             for (account, data) in items { Keychain.put(service, account, data) }
-            guard let index, Keychain.put(service, Keychain.nextIndex, index) == errSecSuccess,
+            guard let index = try? JSONEncoder().encode(snapshot), Keychain.put(service, Keychain.nextIndex, index) == errSecSuccess,
                 Keychain.put(service, Keychain.index, index) == errSecSuccess
             else { return }
             Keychain.delete(service, Keychain.nextIndex)
@@ -337,9 +337,15 @@ final class PasswordStore {
     }
 
     private func replace(_ login: SavedLogin, password: String?) {
-        logins.removeAll { $0.id == login.id }
-        logins.append(login)
-        logins.sort(by: Self.loginOrder)
+        var sorted = logins.filter { $0.id != login.id }
+        // after every login that sorts equal, as a stable sort of it appended would
+        var (low, high) = (0, sorted.count)
+        while low < high {
+            let mid = (low + high) / 2
+            if Self.loginOrder(login, sorted[mid]) { high = mid } else { low = mid + 1 }
+        }
+        sorted.insert(login, at: low)
+        logins = sorted
         persist(Keychain.passwords, writing: password.map { [(login.id.uuidString, Data($0.utf8))] } ?? [])
     }
 
@@ -400,12 +406,31 @@ final class PasswordStore {
         return recipes(in: profile).filter(\.isUsable)
     }
 
-    /// the registrable domain of a saved login `host` imitates without being: the same name under another
+    private static func recipeSitesKey(_ profile: UUID) -> String { "passwordRecipeSites." + profile.uuidString }
+
+    /// the registrable domains a recipe's password has been filled on
+    func recipeSites(in profile: UUID) -> Set<String> {
+        Set(UserDefaults.standard.stringArray(forKey: Self.recipeSitesKey(profile)) ?? [])
+    }
+
+    func recipeFilled(on host: String, in profile: UUID) {
+        guard let domain = Self.registrableDomain(host.lowercased()), !recipeSites(in: profile).contains(domain) else { return }
+        UserDefaults.standard.set(recipeSites(in: profile).union([domain]).sorted(), forKey: Self.recipeSitesKey(profile))
+    }
+
+    /// what a new-password field on `host` is offered of `recipes`: none on a lookalike, which is named instead
+    func offer(_ recipes: [PasswordRecipe], on host: String, in profile: UUID) -> (recipes: [PasswordRecipe], lookalike: String?) {
+        guard !recipes.isEmpty, let lookalike = lookalike(of: host, in: profile) else { return (recipes, nil) }
+        return ([], lookalike)
+    }
+
+    /// the registrable domain of a saved login or recipe site `host` imitates without being: the same name under another
     /// suffix or with hyphens, confusable characters, one edit away, or the saved domain inside `host`
     func lookalike(of host: String, in profile: UUID) -> String? {
         let host = host.lowercased()
         guard let domain = Self.registrableDomain(host) else { return nil }
         let known = Set(logins(in: profile).filter { Self.isSecure($0.origin) }.compactMap { Self.registrableDomain($0.host) })
+            .union(recipeSites(in: profile))
         guard !known.contains(domain) else { return nil }
         let name = Self.skeleton(PasswordRecipe.siteName(domain))
         let dotted = "." + host.replacingOccurrences(of: "-", with: ".") + "."
@@ -520,9 +545,9 @@ final class PasswordStore {
     /// profile holds under another key is kept as it is unless `replacing`; an ID another profile owns is skipped.
     func importPasskeys(
         _ items: [ImportedPasskey], replacing: Bool = false
-    ) async -> (added: Int, kept: [ImportedPasskey], skipped: Int)? {
+    ) async -> (added: [SavedPasskey], kept: [ImportedPasskey], skipped: Int)? {
         guard !isUnreadable else { return nil }
-        var added = 0, kept: [ImportedPasskey] = [], skipped = 0, gone: [String] = []
+        var added: [SavedPasskey] = [], kept: [ImportedPasskey] = [], skipped = 0, gone: [String] = []
         for item in items {
             let passkey = item.passkey
             guard !passkeys.contains(where: { $0.id == passkey.id && $0.profile != passkey.profile }) else {
@@ -539,12 +564,12 @@ final class PasswordStore {
             switch outcome {
             case true?:
                 gone += settle(passkey)
-                added += 1
+                added.append(passkey)
             case false? where !held.isEmpty && !replacing: kept.append(item)
             default: skipped += 1
             }
         }
-        if added > 0 { persist(Keychain.passkeys, deleting: gone) }
+        if !added.isEmpty { persist(Keychain.passkeys, deleting: gone) }
         return (added, kept, skipped)
     }
 
@@ -567,6 +592,7 @@ final class PasswordStore {
         }
         recipes.removeAll { $0.profile == profile }
         persistRecipes(of: profile)
+        UserDefaults.standard.removeObject(forKey: Self.recipeSitesKey(profile))
     }
 
     /// what a record stores for `profile`: the default profile is nil, as before profiles
@@ -616,6 +642,8 @@ final class PasswordStore {
         var appOnly = 0
         /// entries left unwritten because they differ from a login at least as new as the file's copy
         var kept: [ImportEntry] = []
+        /// the ids of the logins this import added
+        var written: Set<UUID> = []
     }
 
     /// one login an import offers; it describes itself without its secrets
@@ -659,15 +687,33 @@ final class PasswordStore {
     ) async -> ImportSummary? {
         guard !isUnreadable else { return nil }
         var summary = counted
-        var known = Dictionary(logins(in: profile).map { ($0.origin + "\n" + $0.username, $0) }) { first, _ in first }
+        var (known, seen, dropped) = ([String: SavedLogin](), revision &- 1, [String]())
+        // logins saved, edited or deleted while an entry is written are seen from the next look
+        func look() {
+            guard seen != revision else { return }
+            (known, seen) = (Dictionary(logins(in: profile).map { ($0.origin + "\n" + $0.username, $0) }) { first, _ in first }, revision)
+        }
         for (n, entry) in entries.enumerated() {
             if n % 64 == 0 { progress?(Double(n) / Double(entries.count)) }
             let key = entry.origin + "\n" + entry.username
-            let existing = known[key]
-            let (written, kept) = await withCheckedContinuation { continuation in
-                Self.queue.async {
-                    continuation.resume(returning: Self.write(entry, over: existing, in: profile, replacing: replacing))
+            let put = { (existing: SavedLogin?) async -> (login: SavedLogin?, kept: Bool) in
+                await withCheckedContinuation { continuation in
+                    Self.queue.async {
+                        continuation.resume(returning: Self.write(entry, over: existing, in: profile, replacing: replacing))
+                    }
                 }
+            }
+            look()
+            var existing = known[key]
+            var (written, kept) = await put(existing)
+            look()
+            if known[key]?.id != existing?.id, existing.map({ old in !logins.contains { $0.id == old.id } }) ?? true {
+                // a login saved here, or the one written over deleted, while the entry was written: it goes over the
+                // current one. One renamed meanwhile keeps the write as its update
+                if existing == nil, let stray = written { dropped += [stray.id.uuidString, Keychain.code(stray.id)] }
+                existing = known[key]
+                (written, kept) = await put(existing)
+                look()
             }
             if kept { summary.kept.append(entry) }
             guard let written else {
@@ -680,17 +726,19 @@ final class PasswordStore {
                 if written.hasOneTimeCode == true { logins[i].hasOneTimeCode = true }
                 if written.notes != existing.notes { logins[i].notes = written.notes }
                 if written.title != existing.title { logins[i].title = written.title }
-                known[key] = logins[i]
+                if logins[i].username == entry.username { known[key] = logins[i] }
                 summary.updated += 1
             } else if existing == nil {
                 logins.append(written)
                 known[key] = written
+                summary.written.insert(written.id)
                 summary.added += 1
             }
+            seen = revision
         }
         progress?(1)
         logins.sort(by: Self.loginOrder)
-        persist(Keychain.passwords)
+        persist(Keychain.passwords, deleting: dropped)
         return summary
     }
 
@@ -712,7 +760,11 @@ final class PasswordStore {
         let userColumn = column([
             "username", "login_username", "user name", "login name", "login", "email", "e-mail",
         ])
-        let codeColumn = column(["otpauth", "login_totp", "totp", "otp", "one-time password", "otpauth url", "2fa"])
+        let emailColumn = column(["email", "e-mail"])
+        let moreColumn = column(["additional_urls"])
+        let codeColumn = column([
+            "otpauth", "login_totp", "totp", "otp", "one-time password", "otpauth url", "2fa", "otpurl", "otpsecret",
+        ])
         let titleColumn = column(["title", "name", "account", "service"])
         let notesColumn = column(["notes", "note", "extra", "comment", "comments"])
         let changedColumn = column(["timepasswordchanged"])
@@ -728,7 +780,9 @@ final class PasswordStore {
                 counted.skipped += 1
                 continue
             }
-            let found = addresses(cell(urlColumn))
+            // NordPass writes its further addresses as a JSON array
+            let more = (try? JSONSerialization.jsonObject(with: Data(cell(moreColumn).utf8))) as? [String] ?? []
+            let found = addresses(cell(urlColumn)) + more
             var seen = Set<String>()
             let origins = found.compactMap(importOrigin).filter { seen.insert($0).inserted }.prefix(16)
             guard !origins.isEmpty else {
@@ -748,7 +802,8 @@ final class PasswordStore {
             for origin in origins {
                 entries.append(
                     ImportEntry(
-                        origin: origin, username: cell(userColumn), password: password, code: code,
+                        origin: origin, username: cell(userColumn).isEmpty ? cell(emailColumn) : cell(userColumn),
+                        password: password, code: code,
                         title: URL(string: origin)?.host() == title ? nil : title,
                         notes: cell(notesColumn).replacingOccurrences(of: "\r\n", with: "\n"),
                         modified: modified))
@@ -894,7 +949,8 @@ final class PasswordStore {
     func exportCSV(_ logins: [SavedLogin]) async -> (text: String, count: Int)? {
         guard await OwnerUnlock.check("export your saved passwords") else { return nil }
         let rows = await secrets(of: logins).map {
-            (name: $0.login.host, url: $0.login.origin, username: $0.login.username, password: $0.password, code: $0.code ?? "")
+            (name: $0.login.host, url: $0.login.origin, username: $0.login.username, password: $0.password, code: $0.code ?? "",
+                notes: $0.login.notes ?? "")
         }
         return (Self.csv(rows), rows.count)
     }
@@ -902,14 +958,16 @@ final class PasswordStore {
     /// Chrome's export shape, which every password manager reads, with an `otpauth` column
     /// when any row has a code
     nonisolated static func csv(
-        _ rows: [(name: String, url: String, username: String, password: String, code: String)]
+        _ rows: [(name: String, url: String, username: String, password: String, code: String, notes: String)]
     ) -> String {
         func field(_ text: String) -> String { "\"" + text.replacingOccurrences(of: "\"", with: "\"\"") + "\"" }
         let codes = rows.contains { !$0.code.isEmpty }
+        let notes = rows.contains { !$0.notes.isEmpty }
         let lines = rows.map {
-            ([$0.name, $0.url, $0.username, $0.password] + (codes ? [$0.code] : [])).map(field).joined(separator: ",")
+            ([$0.name, $0.url, $0.username, $0.password] + (codes ? [$0.code] : []) + (notes ? [$0.notes] : []))
+                .map(field).joined(separator: ",")
         }
-        return ([codes ? "name,url,username,password,otpauth" : "name,url,username,password"] + lines)
-            .joined(separator: "\n") + "\n"
+        let head = ["name", "url", "username", "password"] + (codes ? ["otpauth"] : []) + (notes ? ["notes"] : [])
+        return ([head.joined(separator: ",")] + lines).joined(separator: "\n") + "\n"
     }
 }

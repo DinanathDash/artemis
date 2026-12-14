@@ -3,7 +3,7 @@
 # Copyright (c) 2026 Fin. Additional terms under GPL section 7 apply: see LICENSE-ADDITIONAL-TERMS.
 
 # shots.sh: the add-on store's screenshots. Builds a Debug lab, runs its `addonshots` self-test in the foreground
-# with Fin away, captures each scene it stages, and writes Artemis/Assets.xcassets/Addons/addon-<id>.imageset.
+# with Fin away, which images each scene it stages, and writes Artemis/Assets.xcassets/Addons/addon-<id>.imageset.
 # The full-size captures stay in /private/tmp/artemis-perf/addonshots for checking.
 set -u
 cd "$(dirname "$0")/../.."
@@ -24,10 +24,6 @@ run='id=$1 fg=$2 log=$3 work=$4 exe=$5
 	while (( SECONDS < 900 )); do
 		fin-away || { rc=75; break; }
 		grep -q "^done" $log 2>/dev/null && { rc=0; break; }
-		for line in ${(f)"$(grep "^shot " $log 2>/dev/null)"}; do
-			read -r _ name x y w h <<<$line
-			[[ -e $work/$name && ! -e $work/$name.png ]] && screencapture -x -R$x,$y,$w,$h $work/$name.png && rm $work/$name
-		done
 		sleep 0.5
 	done
 	for pid in $(pgrep -f "^$exe"); do kill $pid; done

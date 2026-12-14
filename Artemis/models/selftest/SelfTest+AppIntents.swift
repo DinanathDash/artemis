@@ -334,6 +334,16 @@ extension SelfTest {
             _ = try? await close.perform()
             record("intents: Close Tab closes it", !work.tabs.contains { $0 === blankTab })
         }
+        let scoutPage = ScoutWindow.open(URL(string: "about:blank")!)
+        await settle { BrowserWindows.shared.manager(for: scoutPage)?.selectedTab != nil }
+        if let scoutTab = BrowserWindows.shared.manager(for: scoutPage)?.selectedTab {
+            let close = CloseTabIntent()
+            close.target = TabEntity(scoutTab)
+            _ = try? await close.perform()
+            await settle { !scoutPage.isVisible }
+        }
+        record("intents: Close Tab on a Scout's page closes its window", !scoutPage.isVisible)
+        if scoutPage.isVisible { scoutPage.close() }
 
         // Search History
         let visit = URL(string: "https://intents-history.selftest.example/page")!

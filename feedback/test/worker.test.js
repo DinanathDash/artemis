@@ -30,7 +30,7 @@ function fakeGitHub() {
     refuse: () => false,
   };
   globalThis.fetch = async (url, init = {}) => {
-    const full = new URL(url).pathname;
+    const { pathname: full, searchParams } = new URL(url);
     const method = init.method ?? "GET";
     const body = init.body && JSON.parse(init.body);
     if (full.startsWith(`/repos/${PUBLIC}/`)) {
@@ -68,8 +68,17 @@ function fakeGitHub() {
         Object.assign(issue, body, { state_reason: "reopened" });
       return Response.json(issue);
     }
-    if (method === "POST" && (m = path.match(/^\/issues\/(\d+)\/comments$/))) {
-      state.comments.push({ issue: Number(m[1]), ...body });
+    if ((m = path.match(/^\/issues\/(\d+)\/comments$/))) {
+      if (method === "GET") {
+        const since = searchParams.get("since") ?? "";
+        return Response.json(
+          state.comments.filter(
+            (c) => c.issue === Number(m[1]) && c.updated_at >= since,
+          ),
+        );
+      }
+      const at = new Date().toISOString();
+      state.comments.push({ issue: Number(m[1]), ...body, updated_at: at });
       return Response.json({ id: state.comments.length }, { status: 201 });
     }
     if ((m = path.match(/^\/contents\/(.+)$/))) {
@@ -172,6 +181,16 @@ const crashReport = (build, sig = "c0ffee") => ({
     },
   ],
 });
+
+// the released list, oldest first, as feedback/released.sh writes it
+const RELEASED = ["0698e2b3", "4b732a64", "93791f98", "a5f01c22"];
+const released = (r, commit) => ({ ...r, app: { ...r.app, commit } });
+// closed after the fix shipped, its closer naming the first released build with it
+function closeWithFix(n, sha, at = "2026-12-10T20:00:00Z") {
+  env.kv.set("released", RELEASED.join("\n"));
+  Object.assign(gh.issues[n - 1], { state: "closed", state_reason: "completed", closed_at: at });
+  gh.comments.push({ issue: n, body: `Fixed in ${sha}\n\nShipped in the nightly.`, updated_at: at });
+}
 
 function post(body, headers = {}) {
   return worker.fetch(
@@ -696,6 +715,89 @@ describe("signature grouping", () => {
     assert.match(gh.comments[0].body, /^Build ` 101 ` hits this\.\n/);
     assert.equal(gh.issues[0].state, "closed");
     assert.ok(!gh.calls.some((c) => c.method === "PATCH"));
+  });
+
+  test("a released build from before the fix is counted and leaves the issue closed", async () => {
+    await post(released(errors("100", ev("ab")), "0698e2b3"));
+    closeWithFix(1, "93791f98");
+    await post(released(errors("101", ev("ab")), "4b732a64"));
+    const [, note] = gh.comments;
+    assert.match(note.body, /^Build ` 101 ` hits this, from before the fix\.\n/);
+    assert.equal(gh.issues[0].state, "closed");
+    assert.ok(!gh.calls.some((c) => c.method === "PATCH"));
+  });
+
+  test("a report giving a fixed build's id with an older commit can't mute that build", async () => {
+    await post(released(errors("100", ev("ab")), "0698e2b3"));
+    closeWithFix(1, "93791f98");
+    await post(released(errors("103", ev("ab")), "4b732a64"));
+    await post(released(errors("103", ev("ab")), "4b732a64"));
+    assert.equal(gh.issues[0].state, "closed");
+    assert.equal(gh.comments.length, 2);
+    await post(released(errors("103", ev("ab")), "93791f98"));
+    assert.equal(gh.issues[0].state, "open");
+  });
+
+  test("a released build at or after the fix reopens the issue", async () => {
+    for (const commit of ["93791f98", "A5F01C22"]) {
+      await post(released(errors("100", ev("ab")), "0698e2b3"));
+      closeWithFix(1, "93791f98");
+      await post(released(errors(commit, ev("ab")), commit));
+      assert.equal(gh.issues[0].state, "open", commit);
+    }
+  });
+
+  test("a build it can't place reopens as before", async () => {
+    const cases = {
+      "a build not in the released list": (r) => released(r, "deadbeef"),
+      "a build without a commit": (r) => r,
+      "no marker": (r, n) => (gh.comments.length = 0, released(r, "4b732a64")),
+      "a marker naming no released build": (r) => (
+        gh.comments[0].body = "Fixed in 1234abcd", released(r, "4b732a64")),
+      "a marker from before the last close": (r) => (
+        gh.comments[0].updated_at = "2026-12-01T00:00:00Z", released(r, "4b732a64")),
+      "no released list": (r) => (env.kv.delete("released"), released(r, "4b732a64")),
+      "a failed comment read": (r) => (
+        gh.refuse = (m, p) => m === "GET" && p.includes("/comments"),
+        released(r, "4b732a64")),
+    };
+    env.ADDRESS_LIMITER = limiter(100);
+    let build = 101;
+    for (const [name, report] of Object.entries(cases)) {
+      await post(released(errors("100", ev(name.length.toString(16))), "0698e2b3"));
+      const n = gh.issues.length;
+      gh.comments.length = 0;
+      closeWithFix(n, "93791f98");
+      await post(report(errors(String(build++), ev(name.length.toString(16))), n));
+      gh.refuse = () => false;
+      assert.equal(gh.issues[n - 1].state, "open", name);
+    }
+  });
+
+  test("only a comment opening with the marker counts, the latest since the close", async () => {
+    await post(released(errors("100", ev("ab")), "0698e2b3"));
+    closeWithFix(1, "4b732a64");
+    gh.comments.push(
+      { issue: 1, body: "Build ` 9 ` hits this.\n\nFixed in 4b732a64", updated_at: "2026-12-10T21:00:00Z" },
+      { issue: 1, body: "Fixed in a5f01c22", updated_at: "2026-12-10T21:00:00Z" },
+    );
+    await post(released(errors("101", ev("ab")), "93791f98"));
+    assert.equal(gh.issues[0].state, "closed");
+
+    closeWithFix(1, "4b732a64");
+    gh.comments.push({ issue: 1, body: "Build ` 9 ` hits this.\n\nFixed in a5f01c22", updated_at: "2026-12-10T21:00:00Z" });
+    await post(released(errors("102", ev("ab")), "93791f98"));
+    assert.equal(gh.issues[0].state, "open");
+  });
+
+  test("a report reaching twelve closed issues stays within 50 GitHub calls", async () => {
+    const events = Array.from({ length: 12 }, (_, i) => ev(i.toString(16).padStart(2, "0")));
+    await post(released(errors("100", ...events), "0698e2b3"));
+    for (let n = 1; n <= 12; n++) closeWithFix(n, "4b732a64");
+    gh.calls.length = 0;
+    await post(released(errors("101", ...events), "a5f01c22"));
+    assert.ok(gh.issues.every((i) => i.state === "open"));
+    assert.ok(gh.calls.length <= 50, `${gh.calls.length} calls`);
   });
 
   test("a deleted issue is replaced by a new one", async () => {

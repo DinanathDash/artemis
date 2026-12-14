@@ -4,16 +4,13 @@
 import SwiftUI
 
 /// where links open: rules sending a site to a space, links handed over by
-/// other apps, the Peek and Scout previews, and installed apps. A rule is a glob over
+/// other apps, and the Peek and Scout previews. A rule is a glob over
 /// `host/path`, and the first one that matches wins, so the list is reorderable.
 struct LinksSettings: View {
-    @State private var removingApp: UUID?
     @Environment(TabManager.self) private var tabManager
     @AppStorage("externalLinkRouting") private var externalRaw = ExternalLinkRouting.scout.rawValue
     @AppStorage(PeekControlsCorner.storageKey) private var peekControlsCornerRaw = PeekControlsCorner.topTrailing.rawValue
     @State private var routing = RoutingStore.shared
-    @State private var webApps = WebApps.shared
-    @State private var addons = Addons.shared
     @State private var draftPattern = ""
     @State private var draftSpaceID: UUID?
     @State private var sentence = ""
@@ -93,23 +90,6 @@ struct LinksSettings: View {
                     .settingsAnchor(.externalLinks)
             }
 
-            if addons.installed.contains(.webApps) {
-                SettingsCard(
-                    title: "Apps",
-                    info: "File › Install as App… gives the site you're on a window of its own. An app signs in as the space it was installed from, and opens links to other sites here. Drag its launcher from Applications › Artemis Apps to the Dock to keep it there."
-                ) {
-                    if webApps.apps.isEmpty {
-                        Text("No apps yet.")
-                            .foregroundStyle(.secondary)
-                            .frame(maxWidth: .infinity, alignment: .leading)
-                            .settingsAnchor(.webApps)
-                    }
-                    ForEach(webApps.apps) { app in
-                        appRow(app).settingsAnchor(app.id == webApps.apps.first?.id ? .webApps : nil)
-                    }
-                }
-            }
-
             SettingsCard(title: "Peek") {
                 SettingsTiles(
                     title: "Controls corner",
@@ -182,14 +162,18 @@ struct LinksSettings: View {
         proposal = nil
         declined = nil
         let names = tabManager.spaces.map(\.name)
-        Intelligence.refreshReadiness()
-        guard Intelligence.canRun(Intelligence.routingRulesKey) else {
+        Addons.intelligence?.refreshReadiness()
+        guard Addons.canRun(IntelligenceKeys.routingRules) else {
             propose(RoutingRule.suggest(from: request, spaces: names))
             return
         }
         thinking = true
         Task {
-            let answer = await Intelligence.shared.routingRule(from: request, spaces: names)
+            let answer = await Addons.intelligence?.routingRule(from: request, spaces: names).map {
+                RoutingProposal(
+                    pattern: $0.pattern, spaceName: $0.spaceName, examples: $0.examples, counterExamples: $0.counterExamples,
+                    problem: $0.problem, revised: $0.revised)
+            }
             thinking = false
             propose(answer ?? RoutingRule.suggest(from: request, spaces: names))
         }
@@ -227,59 +211,6 @@ struct LinksSettings: View {
             .tooltip("Remove rule")
             .accessibilityLabel("Remove rule")
             .foregroundStyle(.secondary)
-        }
-    }
-
-    private func appRow(_ app: WebApp) -> some View {
-        HStack(spacing: 10) {
-            Group {
-                if let icon = FaviconStore.shared.icon(for: app.url.host()) {
-                    Image(nsImage: icon).resizable().scaledToFit()
-                } else {
-                    Image(systemName: "globe")
-                }
-            }
-            .frame(width: 16, height: 16)
-            Text(app.name).lineLimit(1)
-            Text(app.url.host() ?? "")
-                .foregroundStyle(.secondary)
-                .lineLimit(1)
-            Spacer(minLength: 8)
-            if let space = app.space(in: tabManager.spaces) {
-                SpaceGlyph(icon: space.icon, size: 12)
-                    .foregroundStyle(space.appearance.accent)
-                Text(space.name)
-                    .foregroundStyle(.secondary)
-            } else {
-                Label("Profile deleted", systemImage: "exclamationmark.triangle")
-                    .foregroundStyle(.warning)
-                    .labelStyle(.titleAndIcon)
-            }
-            Button("Open") { webApps.open(app) }
-                .disabled(app.space(in: tabManager.spaces) == nil)
-            Button {
-                NSWorkspace.shared.activateFileViewerSelecting([webApps.launcher(of: app)])
-            } label: {
-                Image(systemName: "folder")
-            }
-            .buttonStyle(.plain)
-            .foregroundStyle(.secondary)
-            .tooltip("Show launcher in Finder")
-            .accessibilityLabel("Show \(app.name)’s launcher in Finder")
-            Button {
-                removingApp = app.id
-            } label: {
-                Image(systemName: "minus.circle")
-            }
-            .buttonStyle(.plain)
-            .foregroundStyle(.secondary)
-            .tooltip("Remove app")
-            .accessibilityLabel("Remove \(app.name)")
-            .confirmationDialog(
-                "Remove \(app.name) and its launcher?", isPresented: Binding { removingApp == app.id } set: { if !$0 { removingApp = nil } }
-            ) {
-                Button("Remove", role: .destructive) { webApps.remove(app) }
-            }
         }
     }
 

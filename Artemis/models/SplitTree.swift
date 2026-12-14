@@ -297,7 +297,11 @@ final class SplitGroup: Identifiable {
     /// the explicit pane those links open in (chosen via the link-target picker)
     var linkTargetID: UUID?
     /// the pane focused when this split last showed, restored on reopening it
-    var lastFocusedID: UUID?
+    var lastFocusedID: UUID? {
+        didSet { if oldValue != lastFocusedID { previousFocusedID = oldValue } }
+    }
+    /// the pane focused before `lastFocusedID`; not saved
+    private(set) var previousFocusedID: UUID?
 
     /// the owning space dissolves a split that drops below this
     nonisolated static let minPanes = 2
@@ -348,6 +352,14 @@ final class SplitGroup: Identifiable {
     var isLinked: Bool {
         guard let s = linkSourceID, let t = linkTargetID, s != t else { return false }
         return contains(s) && contains(t)
+    }
+
+    /// where `leader`'s links open: the other pane focused most recently, else the next one
+    func follower(of leader: UUID) -> UUID? {
+        let ids = tabIDs
+        guard let i = ids.firstIndex(of: leader), ids.count >= 2 else { return nil }
+        return [lastFocusedID, previousFocusedID].compactMap { $0 }.first { $0 != leader && contains($0) }
+            ?? ids[(i + 1) % ids.count]
     }
 
     // MARK: - Mutations

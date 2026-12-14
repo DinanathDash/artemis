@@ -70,6 +70,13 @@ extension SelfTest {
             return
         }
         let context = ext.context(in: manager.currentProfile.id)
+        manager.peek(URL(string: "https://selftest.example/peek")!)
+        let peeked = manager.peekTab
+        let knownOpen = peeked.map { page in context.openTabs.contains { ($0 as? BrowserTab) === page } } ?? false
+        manager.closePeek()
+        let knownAfter = peeked.map { page in context.openTabs.contains { ($0 as? BrowserTab) === page } } ?? true
+        record("incognito extensions: a Peek page is a tab the extension knows until the Peek closes",
+            knownOpen && !knownAfter, "known \(knownOpen), after close \(knownAfter)")
         // WebKit's own lists ignore access; what the extension may see follows hasAccessToPrivateData
         let announced = {
             context.openWindows.contains { ($0 as? ExtensionWindow)?.tabManager === incognito && $0.isPrivate?(for: context) == true }

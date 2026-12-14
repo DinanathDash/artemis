@@ -62,6 +62,47 @@ extension SelfTest {
             "boosts: restoring that backup brings it back switched off, otherwise unchanged",
             same(BoostStore.shared.boosts.first { $0.id == boost.id }, on: false))
         BoostStore.shared.setEnabled(boost, true)
+        if let stored = BoostStore.shared.boosts.first(where: { $0.id == boost.id }) {
+            BoostStore.shared.edit(stored, unsaved: true) {
+                $0.zaps = ["#private"]
+                $0.zapNames = ["#private": "Private page text"]
+            }
+        }
+        do {
+            let onDisk = AppStorageLocation.loadDurable([Boost].self, from: AppStorageLocation.file("boosts.json"))?
+                .first { $0.id == boost.id }
+            let held = BoostStore.shared.boosts.first { $0.id == boost.id }
+            record(
+                "boosts: an incognito edit leaves a saved Boost as it is, on disk and in this run",
+                onDisk != nil && onDisk?.zaps == nil && held?.zaps == nil && same(held),
+                "\(onDisk?.zaps ?? []) \(held?.zaps ?? [])")
+        }
+        if let incognito = await Scripting.openWindow(incognito: true), let window = BrowserWindows.shared.window(of: incognito) {
+            let made = Boost(host: "incognito-" + host)
+            BoostStore.shared.put(made, unsaved: true)
+            window.close()
+            await settle { incognito.privateSpace == nil }
+            record(
+                "boosts: a Boost made in incognito is gone once the last incognito window closes",
+                !BoostStore.shared.boosts.contains { $0.id == made.id } && BoostStore.shared.unsaved.isEmpty,
+                "\(BoostStore.shared.boosts.map(\.host))")
+        } else {
+            record("boosts: an incognito window opens", false)
+        }
+        BoostStore.shared.merge([Boost(host: "arrived-" + host, js: "document.title = 'arrived'")])
+        let typed = BoostStore.shared.create(host: "typed-" + host)
+        for site in ["arrived-", "typed-"] {
+            guard var open = BoostStore.shared.boosts.first(where: { $0.host == site + host }) else { continue }
+            if site == "typed-" { open.js = "document.title = 'typed'" }
+            BoostStore.shared.save(open)
+        }
+        let arrived = BoostStore.shared.boosts.first { $0.host == "arrived-" + host }
+        let written = BoostStore.shared.boosts.first { $0.host == "typed-" + host }
+        record(
+            "boosts: the editor's Save approves code typed there, never code that arrived unapproved",
+            typed != nil && written.map(BoostInjection.isTrusted) == true && arrived.map(BoostInjection.isTrusted) == false,
+            "typed \(written.map(BoostInjection.isTrusted) ?? false) arrived \(arrived.map(BoostInjection.isTrusted) ?? true)")
+        [arrived, written].compactMap { $0 }.forEach(BoostStore.shared.remove)
 
         // `parsed`: the body's margin as the page's own parser-time script saw it, before first paint
         func load(_ tab: BrowserTab, _ site: String) async -> (title: String?, margin: String?, parsed: String?) {

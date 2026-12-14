@@ -203,16 +203,48 @@ extension SelfTest {
             styleMask: [.titled, .closable], backing: .buffered, defer: false)
         incognitoWindow.isReleasedWhenClosed = false
         BrowserWindows.shared.register(incognito, for: incognitoWindow)
+        let scoutWindow = ScoutWindow.open(URL(string: "about:blank")!, like: space)
+        await settle { BrowserWindows.shared.manager(for: scoutWindow) != nil }
+        let scout = BrowserWindows.shared.manager(for: scoutWindow)
+        let scoutInWork = scout?.currentSpace.profileID == work.id
+        // a popup is themed like the front browser window's space, here Work's, whatever jar it runs in
+        let popupPage = ScoutWindow.openPopup(
+            configuration: BrowserTab.defaultConfiguration(dataStore: WKWebsiteDataStore.default()),
+            features: WKWindowFeatures())
+        // a popup that has loaded nothing mounts no page: its window comes through its manager
+        func popupWindowNow() -> NSWindow? {
+            BrowserWindows.shared.allManagers.first { $0.selectedTab?.webView === popupPage }.flatMap { BrowserWindows.shared.window(of: $0) }
+        }
+        await settle { popupWindowNow() != nil }
+        let popupWindow = popupWindowNow()
+        let popupInWork = popupWindow.flatMap { BrowserWindows.shared.manager(for: $0) }?.currentSpace.profileID == work.id
+        // a page of it that outlives the first removal try
+        var lingering: WKWebView? = {
+            let configuration = WKWebViewConfiguration()
+            configuration.websiteDataStore = work.dataStore
+            return WKWebView(frame: .zero, configuration: configuration)
+        }()
         manager.deleteProfile(work)
         record(
             "profiles: deleting one closes the incognito windows opened from it",
             BrowserWindows.shared.manager(for: incognitoWindow) == nil && incognito.privateSpace == nil)
+        record(
+            "profiles: deleting one closes the Scout windows browsing in it, and no popup browsing in another",
+            scoutInWork && BrowserWindows.shared.manager(for: scoutWindow) == nil && scout?.privateSpace == nil
+                && popupInWork && popupWindow.flatMap { BrowserWindows.shared.manager(for: $0) } != nil,
+            "in work \(scoutInWork), privateSpace \(scout?.privateSpace?.profileID.uuidString ?? "nil"), "
+                + "popup themed work \(popupInWork) open \(popupWindow.flatMap { BrowserWindows.shared.manager(for: $0) } != nil)")
+        if BrowserWindows.shared.manager(for: scoutWindow) != nil { scoutWindow.close() }
+        popupWindow?.close()
         record("profiles: deleting one drops its extension controller",
             WebExtensionRuntime.controllers[work.id] == nil)
         record(
             "profiles: deleting one moves its spaces to the default profile",
             manager.core.profile(work.id) == nil && space.profileID == Profile.defaultID
                 && tab.dataStore === WKWebsiteDataStore.default())
+        try? await Task.sleep(for: .seconds(1.5))
+        lingering?.removeFromSuperview()
+        lingering = nil
         func onDisk() async -> Bool { await WKWebsiteDataStore.allDataStoreIdentifiers.contains(work.id) }
         await settle(.seconds(5)) { await !onDisk() }
         record("profiles: deleting one removes its jar from disk", await !onDisk())
@@ -434,9 +466,11 @@ extension SelfTest {
         var nested: Bool?
         asked = 0
         OwnerUnlock.check = { _ in
-            asked += 1
-            if asked == 1 { nested = await SpaceLock.shared.unlock(twice) }
-            return true
+            await OwnerUnlock.prompting {
+                asked += 1
+                if asked == 1 { nested = await SpaceLock.shared.unlock(twice) }
+                return true
+            }
         }
         let opened = await SpaceLock.shared.unlock(twice)
         record(

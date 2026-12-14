@@ -95,7 +95,8 @@ final class StripView: NSView {
     private func observe() {
         let next = withObservationTracking {
             _ = manager.selectedTab?.id
-            let rows = manager.currentSpace.rows(in: .today)
+            let space = manager.currentSpace
+            let rows = SpaceLock.shared.isLocked(space) ? [] : space.rows(in: .today)
             for case .folder(let folder) in rows.map(\.kind) { _ = folder.name }
             return rows
         } onChange: { [weak self] in
@@ -573,7 +574,7 @@ final class StripView: NSView {
     func close(_ tab: BrowserTab) {
         thaw?.cancel()
         frozen = placement
-        manager.close(tab)
+        manager.requestClose(tab)
     }
 
     override func mouseEntered(with event: NSEvent) { thaw?.cancel() }
@@ -631,7 +632,7 @@ final class StripCell: NSView {
     private let fill = CALayer()
     private var watching: String?
     /// a split's panes as last drawn; its row id outlives a change of members
-    private var members: [BrowserTab.ID] = []
+    private(set) var members: [BrowserTab.ID] = []
 
     var ink: NSColor = .labelColor { didSet { restyle() } }
     var isSelected = false { didSet { if isSelected != oldValue { restyle() } } }
@@ -650,7 +651,7 @@ final class StripCell: NSView {
     /// a folder chip's width, or its icon alone's without a name; its trailing room matches a tab's ✕
     static func chipWidth(_ name: String?) -> CGFloat {
         guard let name else { return padding * 2 + iconSize }
-        return ceil((name as NSString).size(withAttributes: [.font: font]).width) + padding * 1.5 + iconSize + 6 + closeSize
+        return ceil((name as NSString).size(withAttributes: NSFont.attribute(font)).width) + padding * 1.5 + iconSize + 6 + closeSize
     }
 
     init() {
@@ -676,7 +677,6 @@ final class StripCell: NSView {
             let icon = CALayer(), title = CATextLayer()
             title.font = Self.font
             title.fontSize = Self.font.pointSize
-            title.truncationMode = .end
             title.foregroundColor = ink.cgColor
             for sub in [icon, title] {
                 sub.contentsScale = scale
@@ -749,9 +749,11 @@ final class StripCell: NSView {
         fill.frame = bounds.insetBy(dx: 0, dy: Self.highlightInset)
         let showsClose = !isFolder && !isGroup && (isSelected || isHovered)
         closeMark.isHidden = !showsClose
-        closeMark.frame = CGRect(x: bounds.width - p / 2 - c, y: mid - c / 2, width: c, height: c)
+        // the ✕ box as far in from the fill's end as from its top, and the title as far again before it
+        let inset = (bounds.height - 2 * Self.highlightInset - c) / 2
+        closeMark.frame = CGRect(x: bounds.width - inset - c, y: mid - c / 2, width: c, height: c)
         let lineHeight = ceil(Self.font.ascender - Self.font.descender)
-        let end = isFolder ? bounds.width - p : closeMark.frame.minX
+        let end = isFolder ? bounds.width - p : closeMark.frame.minX - inset
         let pane = bounds.width / CGFloat(panes)
         for index in icons.indices {
             let shown = index < panes
@@ -764,9 +766,27 @@ final class StripCell: NSView {
             let titleX = x + p + s + 6
             let titleEnd = panes > 1 ? x + pane - p / 2 : end
             titles[index].frame = CGRect(x: titleX, y: mid - lineHeight / 2, width: max(0, titleEnd - titleX), height: lineHeight)
+            fade(titles[index])
             if index > 0 { dividers[index - 1].frame = CGRect(x: x - 0.5, y: mid - 8, width: 1, height: 16) }
         }
         CATransaction.commit()
+    }
+
+    /// a soft fade where `title` runs past its room, at the end its words run to; none while it fits
+    private func fade(_ title: CATextLayer) {
+        let width = title.bounds.width
+        let overflows = width > 0 && title.preferredFrameSize().width > width + 0.5
+        let leftward = overflows && (title.string as? String)?.startsRightToLeft == true
+        // a right-to-left title keeps its start in view
+        title.alignmentMode = leftward ? .right : .natural
+        guard overflows else { return title.mask = nil }
+        let mask = title.mask as? CAGradientLayer ?? CAGradientLayer()
+        mask.frame = title.bounds
+        mask.colors = [NSColor.black.cgColor, NSColor.black.cgColor, NSColor.clear.cgColor]
+        mask.locations = [0, NSNumber(value: max(0, 1 - 20 / width)), 1]
+        mask.startPoint = CGPoint(x: leftward ? 1 : 0, y: 0.5)
+        mask.endPoint = CGPoint(x: leftward ? 0 : 1, y: 0.5)
+        title.mask = mask
     }
 
     /// the ✕'s 20×20 target, at every width

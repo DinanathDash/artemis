@@ -1615,6 +1615,18 @@ struct PiPGesture {
         return .to(Self.clamp(scaled, anchor: NSPoint(x: scaled.midX, y: scaled.midY), in: screens))
     }
 
+    /// two fingers' spread on the trackpad since they touched; `began` once it is a pinch
+    struct Spread { var start: Double, mid: CGPoint, last: Double, began = false }
+
+    /// the spread after one frame; a click-drag with a resting finger spreads them too, so a pinch
+    /// never begins with the button down and counts again from its release
+    static func spread(_ p: Spread?, to d: Double, mid: CGPoint, pressed: Bool) -> Spread {
+        guard var p, p.began || !pressed else { return Spread(start: d, mid: mid, last: d) }
+        if !p.began { p.began = isPinch(spread: d, from: p.start, midpointMoved: hypot(mid.x - p.mid.x, mid.y - p.mid.y)) }
+        p.last = d
+        return p
+    }
+
     /// two touching fingers are a pinch once their spread has changed by more than 0.04 of the
     /// trackpad and by more than their midpoint has moved since they touched
     static func isPinch(spread: Double, from start: Double, midpointMoved: Double) -> Bool {
@@ -1756,7 +1768,7 @@ private final class PiPPanel: NSPanel {
     private var pendingDown: NSEvent?
     private var dragStart: NSPoint?
     /// a pinch over the panel: the fingers' spread and midpoint as it began, and spread last
-    private var rawPinch: (start: Double, mid: CGPoint, last: Double, began: Bool)?
+    private var rawPinch: PiPGesture.Spread?
 
     override init(
         contentRect: NSRect, styleMask style: NSWindow.StyleMask, backing: NSWindow.BackingStoreType, defer flag: Bool
@@ -1831,18 +1843,13 @@ private final class PiPPanel: NSPanel {
             rawPinch = nil
             return
         }
-        let (d, mid) = contacts
-        // a click-drag with a resting finger spreads them too; the count starts again from its release
-        guard var p = rawPinch, p.began || !(pressed ?? (NSEvent.pressedMouseButtons != 0)) else {
-            return rawPinch = (d, mid, d, false)
-        }
-        if p.began {
-            pinch(.changed, by: d / max(p.last, 0.01) - 1, time: now)
-        } else if PiPGesture.isPinch(spread: d, from: p.start, midpointMoved: hypot(mid.x - p.mid.x, mid.y - p.mid.y)) {
-            p.began = true
+        let (d, mid) = contacts, was = rawPinch
+        let p = PiPGesture.spread(was, to: d, mid: mid, pressed: pressed ?? (NSEvent.pressedMouseButtons != 0))
+        if let was, was.began {
+            pinch(.changed, by: d / max(was.last, 0.01) - 1, time: now)
+        } else if p.began {
             pinch(.began, by: d / max(p.start, 0.01) - 1, time: now)
         }
-        p.last = d
         rawPinch = p
     }
     private var dragging = false

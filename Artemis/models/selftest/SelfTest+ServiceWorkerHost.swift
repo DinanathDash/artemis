@@ -126,12 +126,23 @@ extension SelfTest {
         } else {
             record("swhost: a loopback server starts for the SameSite check", false)
         }
-        let stuck = BrowserTab()
-        stuck.webViewWebProcessDidBecomeUnresponsive(stuck.webView)
-        let said = Diagnostics.recent.last { $0.area == "webcontent" }?.message ?? ""
+        func hangs() -> [String] { Diagnostics.recent.map(\.message).filter { $0.hasPrefix("page stopped answering") } }
+        let before = hangs().count
+        let quick = BrowserTab(), stuck = BrowserTab()
+        stuck.webView.loadHTMLString("<title>stuck</title>", baseURL: nil)
+        await stuck.settle()
+        quick.webViewWebProcessDidBecomeUnresponsive(quick.webView)
+        stuck.webView.evaluateJavaScript("setTimeout(() => { for (;;) {} }, 0); 0", completionHandler: nil)
+        try? await Task.sleep(for: .milliseconds(200))
+        stuck.webView.reload()
+        await settle(.seconds(20)) { hangs().count > before }
+        try? await Task.sleep(for: BrowserTab.hangGrace + .seconds(1))
+        let said = Array(hangs().dropFirst(before))
         record(
-            "swhost: a page that stops answering is logged with its state",
-            said.hasPrefix("page stopped answering: in the background, unmounted, "), said)
+            "swhost: a page silent past the grace is logged with its state, and one that answers is not",
+            said.count == 1 && said[0].hasPrefix("page stopped answering: in the background, unmounted, "), "\(said)")
+        let kill = Selector(("_killWebContentProcess"))
+        if stuck.webView.responds(to: kill) { stuck.webView.perform(kill) }
     }
 
     /// each switch installs its own lists and no other's. leaves ads on, the rest off

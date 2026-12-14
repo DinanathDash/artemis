@@ -3,8 +3,8 @@
 
 import Foundation
 
-/// another browser's bookmarks as spaces: each top-level folder becomes a space
-/// with its links as pinned tabs, and deeper folders flatten into it
+/// another browser's bookmarks, nested as the source kept them (`tree`) and as one link list per
+/// top-level folder (`folders`), deeper folders flattened into it
 nonisolated enum BookmarkImport {
     struct Link: Equatable {
         var title: String
@@ -25,6 +25,8 @@ nonisolated enum BookmarkImport {
         var loose: [Link]
         /// links the source kept above every space, which become the profile's favourites
         var favourites: [Link] = []
+        /// every folder and link in the source's order, nesting kept
+        var tree: [Node] = []
 
         var linkCount: Int { folders.reduce(loose.count + favourites.count) { $0 + $1.links.count } }
         var isEmpty: Bool { linkCount == 0 }
@@ -68,9 +70,9 @@ nonisolated enum BookmarkImport {
     static func parse(_ data: Data) -> Result? {
         switch format(of: data) {
         case .html: parseHTML(data)
-        case .chromeJSON: parseChrome(data)
+        case .chromeJSON: parseChrome(data) ?? parseLists(data)
         case .safariPlist: parseSafari(data)
-        case nil: nil
+        case nil: parseLists(data)
         }
     }
 
@@ -85,6 +87,7 @@ nonisolated enum BookmarkImport {
         else { return nil }
 
         var top: [Node] = []
+        var favourites: [Link] = []
         /// the folders we are inside, outermost first
         var open: [(name: String, isRoot: Bool, children: [Node])] = []
         func add(_ node: Node) {
@@ -102,18 +105,22 @@ nonisolated enum BookmarkImport {
         for token in tags(in: text) {
             switch token {
             case .folder(let name, let isRoot): open.append((name, isRoot, []))
-            case .link(let link): add(.link(link))
+            case .link(let link, let favourite):
+                add(.link(link))
+                if favourite { favourites.append(link) }
             case .closeFolder: close()
             }
         }
         // an unclosed folder still counts
         while !open.isEmpty { close() }
-        return result([top])
+        var out = result([top])
+        out?.favourites = favourites
+        return out
     }
 
     private enum Token {
         case folder(String, isRoot: Bool)
-        case link(Link)
+        case link(Link, favourite: Bool)
         case closeFolder
     }
 
@@ -140,7 +147,10 @@ nonisolated enum BookmarkImport {
                 let url = URL(string: href), isWeb(url)
             {
                 let title = innerText(of: text, from: after, until: "</a")
-                out.append(.link(Link(title: title.isEmpty ? (url.host() ?? href) : title, url: url)))
+                out.append(
+                    .link(
+                        Link(title: title.isEmpty ? (url.host() ?? href) : title, url: url),
+                        favourite: attribute("duckduckgo:favorite", in: tag) == "true"))
             } else if lower.hasPrefix("/dl") {
                 out.append(.closeFolder)
             }
@@ -183,7 +193,7 @@ nonisolated enum BookmarkImport {
     // MARK: - Trees
 
     /// a bookmark tree as every format holds it, before the translation
-    indirect enum Node {
+    indirect enum Node: Equatable {
         case folder(String, [Node])
         case link(Link)
     }
@@ -201,7 +211,7 @@ nonisolated enum BookmarkImport {
                 if !links.isEmpty { folders.append(Folder(name: name.isEmpty ? "Imported" : name, links: links)) }
             }
         }
-        let result = Result(folders: folders, loose: loose)
+        let result = Result(folders: folders, loose: loose, tree: Array(roots.joined()))
         return result.isEmpty ? nil : result
     }
 
@@ -275,5 +285,142 @@ nonisolated enum BookmarkImport {
             default: nil
             }
         }
+    }
+
+    // MARK: - Tab lists
+
+    /// Tab Session Manager and Session Buddy JSON, Session Buddy and Pocket CSV, and lines of links
+    /// such as OneTab's `URL | Title`, where a blank line starts the next folder
+    private static func parseLists(_ data: Data) -> Result? {
+        let json = try? JSONSerialization.jsonObject(with: data)
+        if let sessions = json as? [[String: Any]] { return result([sessions.compactMap(session)]) }
+        if let collections = (json as? [String: Any])?["collections"] as? [[String: Any]] {
+            return result([
+                collections.map { collection in
+                    Node.folder(
+                        collection["title"] as? String ?? "",
+                        (collection["folders"] as? [[String: Any]] ?? []).enumerated().map { index, folder in
+                            Node.folder(
+                                folder["title"] as? String ?? "Window \(index + 1)",
+                                (folder["links"] as? [[String: Any]] ?? []).compactMap {
+                                    link($0["url"] as? String, title: $0["title"] as? String).map(Node.link)
+                                })
+                        })
+                }
+            ])
+        }
+        guard json == nil else { return nil }
+        let text = String(decoding: data, as: UTF8.self).replacingOccurrences(of: "\u{FEFF}", with: "")
+            .replacingOccurrences(of: "\r\n", with: "\n").replacingOccurrences(of: "\r", with: "\n")
+        let lines = text.split(separator: "\n", omittingEmptySubsequences: false).map { $0.trimmingCharacters(in: .whitespaces) }
+        guard let first = lines.first, first.contains(","), web(first) == nil else { return parseText(lines) }
+        let rows = csv(text)
+        let header = rows.first?.map { $0.trimmingCharacters(in: .whitespaces).lowercased() } ?? []
+        guard let url = header.firstIndex(of: "url") else { return nil }
+        func cell(_ row: [String], _ name: String) -> String? {
+            header.firstIndex(of: name).flatMap { $0 < row.count ? row[$0] : nil }
+        }
+        // Session Buddy: Collection, Folder, Title, URL; Pocket: title, url, time_added, tags, status
+        let keys = header.contains("collection") ? ["collection", "folder"] : header.contains("time_added") ? ["status"] : []
+        guard !keys.isEmpty else { return nil }
+        var groups: [(path: [String], links: [Node])] = []
+        for row in rows.dropFirst() where url < row.count {
+            guard let link = link(row[url], title: cell(row, "title")) else { continue }
+            let path = keys.map { key in
+                let value = cell(row, key) ?? ""
+                return key == "status" ? (value == "archive" ? "Pocket archive" : "Pocket") : value
+            }
+            if let index = groups.firstIndex(where: { $0.path == path }) {
+                groups[index].links.append(.link(link))
+            } else {
+                groups.append((path, [.link(link)]))
+            }
+        }
+        var tree: [Node] = []
+        for (path, links) in groups {
+            guard path.count == 2 else {
+                tree.append(.folder(path[0], links))
+                continue
+            }
+            let folder = Node.folder(path[1].isEmpty ? "Window" : path[1], links)
+            if let index = tree.firstIndex(where: { if case .folder(path[0], _) = $0 { true } else { false } }),
+                case .folder(let name, let children) = tree[index]
+            {
+                tree[index] = .folder(name, children + [folder])
+            } else {
+                tree.append(.folder(path[0], [folder]))
+            }
+        }
+        return result([tree])
+    }
+
+    /// a Tab Session Manager session as a folder, its windows as folders inside when there are several
+    private static func session(_ session: [String: Any]) -> Node? {
+        guard let windows = session["windows"] as? [String: [String: [String: Any]]] else { return nil }
+        let date = (session["date"] as? Double).map { Date(timeIntervalSince1970: $0 / 1000) }
+        let name = session["name"] as? String ?? date?.formatted(date: .abbreviated, time: .shortened) ?? "Session"
+        let tabs = windows.sorted { (Int($0.key) ?? 0) < (Int($1.key) ?? 0) }.map { _, tabs in
+            tabs.values.sorted { ($0["index"] as? Int ?? 0) < ($1["index"] as? Int ?? 0) }.compactMap {
+                link($0["url"] as? String, title: $0["title"] as? String).map(Node.link)
+            }
+        }
+        return .folder(name, tabs.count == 1 ? tabs[0] : tabs.enumerated().map { Node.folder("Window \($0 + 1)", $1) })
+    }
+
+    /// A line's first web address is a link, titled by what follows a `|` or by the line above it.
+    /// A first line that is neither a link nor a title names its group.
+    private static func parseText(_ lines: [String]) -> Result? {
+        var groups: [(name: String?, links: [Node])] = [(nil, [])]
+        for (index, line) in lines.enumerated() {
+            guard !line.isEmpty else {
+                if !groups[groups.count - 1].links.isEmpty || groups[groups.count - 1].name != nil { groups.append((nil, [])) }
+                continue
+            }
+            if let range = web(line) {
+                let rest = line[range.upperBound...].trimmingCharacters(in: .whitespaces)
+                let above = index > 0 && !lines[index - 1].isEmpty && web(lines[index - 1]) == nil ? lines[index - 1] : nil
+                let title = rest.hasPrefix("|") ? rest.dropFirst().trimmingCharacters(in: .whitespaces) : above
+                if let link = link(String(line[range]), title: title) { groups[groups.count - 1].links.append(.link(link)) }
+            } else if groups[groups.count - 1].links.isEmpty, groups[groups.count - 1].name == nil,
+                index + 1 < lines.count, web(lines[index + 1]) == nil
+            {
+                groups[groups.count - 1].name = line
+            }
+        }
+        let full = groups.filter { !$0.links.isEmpty }
+        if full.count == 1, full[0].name == nil { return result([full[0].links]) }
+        return result([full.enumerated().map { Node.folder($1.name ?? "Group \($0 + 1)", $1.links) }])
+    }
+
+    private static func web(_ line: String) -> Range<String.Index>? {
+        line.range(of: #"https?://[^\s|]+"#, options: [.regularExpression, .caseInsensitive])
+    }
+
+    /// quoted cells may hold commas, line breaks and doubled quotes
+    private static func csv(_ text: String) -> [[String]] {
+        var rows: [[String]] = []
+        var row: [String] = []
+        var cell = ""
+        var quoted = false
+        var previous: Character?
+        for character in text {
+            if quoted {
+                if character == "\"" { quoted = false } else { cell.append(character) }
+            } else if character == "\"" {
+                if previous == "\"" { cell.append("\"") }
+                quoted = true
+            } else if character == "," {
+                row.append(cell)
+                cell = ""
+            } else if character == "\n" {
+                rows.append(row + [cell])
+                (row, cell) = ([], "")
+            } else {
+                cell.append(character)
+            }
+            previous = character
+        }
+        if !cell.isEmpty || !row.isEmpty { rows.append(row + [cell]) }
+        return rows
     }
 }

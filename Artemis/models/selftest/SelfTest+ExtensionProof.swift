@@ -118,6 +118,12 @@ extension SelfTest {
                 light.first as? Double == 765 && !dark(light) && dark(state), "\(reader.version ?? "no version"): \(light) then \(state)")
             manager.remove(reader)
         } catch { record("proof: Dark Reader installs from the store", false, error.localizedDescription) }
+        do {
+            let offered = try await ExtensionStores.release(of: "nngceckbapebfimnlniiiahkandclblb", from: .chrome)
+            record("proof: the Chrome Web Store offers Bitwarden 2026.11.1, which needs Chrome 134",
+                offered.map { $0.version.compare("2026.11.1", options: .numeric) != .orderedAscending } == true,
+                offered?.version ?? "nothing offered")
+        } catch { record("proof: the Chrome Web Store answers", false, error.localizedDescription) }
         strays()
     }
 }

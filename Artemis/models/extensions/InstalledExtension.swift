@@ -127,10 +127,23 @@ final class InstalledExtension: Identifiable {
         return Set(matches.compactMap { try? WKWebExtension.MatchPattern(string: $0) })
     }
 
-    /// the sites the user agreed to
+    /// the sites its manifest asks for; a host permission's path is ignored, as in Chrome
+    var hostMatchPatterns: Set<WKWebExtension.MatchPattern> {
+        Set(webExtension.requestedPermissionMatchPatterns.map { pattern in
+            guard !pattern.matchesAllURLs, let scheme = pattern.scheme, let host = pattern.host else { return pattern }
+            return (try? WKWebExtension.MatchPattern(scheme: scheme, host: host, path: "/*")) ?? pattern
+        })
+    }
+
+    /// the sites the user agreed to, without those another covers: WebKit runs a content script once
+    /// per granted pattern that reaches its page
     var consentedMatchPatterns: Set<WKWebExtension.MatchPattern> {
-        webExtension.requestedPermissionMatchPatterns.union(scriptSitesAllowed == true ? scriptMatchPatterns : [])
+        let all = hostMatchPatterns
+            .union(scriptSitesAllowed == true ? scriptMatchPatterns : [])
             .union(extraSites.compactMap { try? WKWebExtension.MatchPattern(string: $0) })
+        return all.filter { pattern in
+            !all.contains { $0 != pattern && $0.matches(pattern) && !(pattern.matches($0) && pattern.string < $0.string) }
+        }
     }
 
     /// a permission's name or a match pattern the user has already agreed to
@@ -143,7 +156,7 @@ final class InstalledExtension: Identifiable {
 
     /// host match patterns the extension wants to read/modify
     var requestedHostLabels: [String] {
-        Set(webExtension.requestedPermissionMatchPatterns.union(scriptMatchPatterns).map(\.string)).sorted()
+        Set(hostMatchPatterns.union(scriptMatchPatterns).map(\.string)).sorted()
     }
 
     /// what it will be able to do, in plain words, for the install consent
@@ -224,4 +237,43 @@ struct ExtensionRecord: Codable {
     var extraPermissions: Set<String>?
     var extraSites: Set<String>?
     var refusesMoreSites: Bool?
+    var name: String?
+    var geckoID: String?
+}
+
+/// a saved extension that didn't load, kept on record so it can be removed or fetched again
+struct NotLoadedExtension: Identifiable {
+    let record: ExtensionRecord
+    /// why, in a sentence for Settings
+    let cause: String
+    let name: String
+    /// what its store knows it as, when the store can send it again: a Chrome id, or a Firefox add-on id
+    let storeID: String?
+    var id: String { record.id }
+
+    init(record: ExtensionRecord, cause: String) {
+        let root = ExtensionInstaller.manifestRoot(
+            under: ExtensionInstaller.storageRoot.appendingPathComponent(record.id, isDirectory: true))
+        let manifest = root.flatMap { Self.json($0.appendingPathComponent("manifest.json")) }
+        var name = record.name ?? manifest?["name"] as? String
+        if let key = name?.wholeMatch(of: /__MSG_(\w+)__/)?.1.lowercased(), let root {
+            let locale = manifest?["default_locale"] as? String ?? "en"
+            name = Self.json(root.appendingPathComponent("_locales/\(locale)/messages.json"))?
+                .first { $0.key.lowercased() == key }.flatMap { ($0.value as? [String: Any])?["message"] as? String }
+        }
+        var kept = record
+        kept.name = name
+        self.record = kept
+        self.cause = cause
+        self.name = name ?? record.id
+        storeID = switch record.source {
+        case .chrome: record.id.wholeMatch(of: /[a-p]{32}/) != nil ? record.id : nil
+        case .firefox: record.geckoID
+        case .disk, .catalog: nil
+        }
+    }
+
+    private static func json(_ url: URL) -> [String: Any]? {
+        (try? Data(contentsOf: url)).flatMap { try? JSONSerialization.jsonObject(with: $0) as? [String: Any] }
+    }
 }

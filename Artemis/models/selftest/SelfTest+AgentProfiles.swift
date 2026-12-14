@@ -97,6 +97,7 @@ extension SelfTest {
         let source = """
             #!/bin/sh
             printf '%s\\n' "$*" > args
+            printf '%s\\0' "$@" > argv
             n=0
             while IFS= read -r line; do
               printf '%s\\n' "$line" >> input

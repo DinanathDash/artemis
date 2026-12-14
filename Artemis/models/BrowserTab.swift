@@ -36,7 +36,7 @@ private final class RetiredPage: NSObject, WKNavigationDelegate {
 
 /// private WKPreferences SPI: off keeps WebKit's own PiP out of pages, so only the mini-player floats video.
 /// called via `unsafeBitCast`; KVC can't reach an underscored setter
-@objc private protocol WKPreferencesPiPSPI {
+@objc protocol WKPreferencesPiPSPI {
     func _setAllowsPictureInPictureMediaPlayback(_ enabled: Bool)
 }
 
@@ -88,6 +88,8 @@ final class BrowserTab: NSObject, Identifiable {
     /// the url last asked of `load`, or the main-frame url that last failed;
     /// survives failed loads, unlike `webView.url`
     private(set) var lastAttemptedURL: URL?
+    /// `lastAttemptedURL` is a failed address a page sent the tab to, not one asked of `load`
+    @ObservationIgnored private var attemptFromPage = false
     /// the url `load` asked for, until that navigation commits or otherwise ends
     private(set) var requestedURL: URL?
     /// the requested load reopens the tab, at launch or from sleep, so a file it turns into asks first
@@ -102,6 +104,8 @@ final class BrowserTab: NSObject, Identifiable {
     /// the newest navigation the app asked for and how to ask again, until it commits, is refused or loading ends.
     /// WebKit drops one asked for as a cross-site load commits, yet reports it pending for good
     @ObservationIgnored private var asked: (navigation: WKNavigation, again: () -> Void)?
+    /// times `asked` was asked again since the app last asked for a load
+    @ObservationIgnored private var lostStarts = 0
     /// a navigation held open by a download's unanswered question shows as loaded, until loading ends or another starts
     @ObservationIgnored private var heldForDownload = false
     /// the main frame's newest provisional navigation
@@ -140,7 +144,10 @@ final class BrowserTab: NSObject, Identifiable {
     static let webArchiveError = "Web archives open only from a file on this Mac. Download it, then open the file."
     /// set while the tab shows a local web archive, in a web view of the reader's own
     private(set) var reader: WebArchiveReader?
-    private(set) var canGoBack = false
+    private var historyGoesBack = false
+    /// an error page for another address covers the committed page, one step back from it
+    private var errorCoversPage: Bool { url != nil && loadError != nil && lastAttemptedURL != url }
+    var canGoBack: Bool { historyGoesBack || errorCoversPage }
     private(set) var canGoForward = false
 
     /// the page's `<meta name="theme-color">`, if any
@@ -236,6 +243,11 @@ final class BrowserTab: NSObject, Identifiable {
 
     /// a page finished loading
     @ObservationIgnored var onDidNavigate: ((URL, String) -> Void)?
+    /// a page just reached by pushState; history takes each title it settles on for 1.5 s
+    @ObservationIgnored var pushedURL: URL?
+    @ObservationIgnored private var pushes = 0
+    /// the address after the last finished load or same-document move; nil while a load is in flight
+    @ObservationIgnored private var recordedURL: URL?
 
     /// the page settled on a real title, possibly well after it finished loading
     @ObservationIgnored var onDidSettleTitle: ((URL, String) -> Void)?
@@ -570,7 +582,10 @@ final class BrowserTab: NSObject, Identifiable {
             playingFrames.remove(frame)
         }
         let now = !playingFrames.isEmpty
-        if now != isPlayingMediaContent { isPlayingMediaContent = now }
+        guard now != isPlayingMediaContent else { return }
+        isPlayingMediaContent = now
+        // the archive clock restarts as playback ends
+        if !now { touch() }
     }
 
     /// mute or unmute every media element (and Web Audio) in this tab
@@ -675,6 +690,8 @@ final class BrowserTab: NSObject, Identifiable {
 
     /// the page-zoom factor, seeded from `ZoomStore` for the site shown
     private(set) var zoomLevel: Double = ZoomStore.defaultZoom
+    /// the `ZoomStore` key of the page `syncZoomToSite` last ran for
+    @ObservationIgnored private var zoomSite: String?
 
     /// set the zoom for the site shown; `remember: false` applies a stored value
     @MainActor
@@ -706,6 +723,10 @@ final class BrowserTab: NSObject, Identifiable {
     /// adopt the stored zoom for the page now showing; runs on every commit
     @MainActor
     func syncZoomToSite() {
+        let site = ZoomStore.key(for: url ?? lastAttemptedURL ?? pendingURL)
+        defer { zoomSite = site }
+        // incognito stores no zoom, so its level holds while the tab stays on one site
+        if isPrivate, site != nil, site == zoomSite { return }
         let stored = ZoomStore.shared.zoom(for: url ?? lastAttemptedURL ?? pendingURL)
         guard abs(stored - zoomLevel) > 0.001 else { return }
         setZoom(stored, remember: false)
@@ -869,6 +890,7 @@ final class BrowserTab: NSObject, Identifiable {
         endPageTranslation()
         dropAgentUploads()
         guard let webView = madeWebView else { return }
+        Self.retiredPages.setObject(self, forKey: webView)
         webView.navigationDelegate = RetiredPage.shared
         webView.uiDelegate = nil
         webView.stopLoading()
@@ -879,6 +901,10 @@ final class BrowserTab: NSObject, Identifiable {
             if webView?.responds(to: close) == true { webView?.perform(close) }
         }
     }
+
+    /// the tab each dropped page came from, while the page lives on
+    private static let retiredPages = NSMapTable<WKWebView, BrowserTab>.weakToWeakObjects()
+    static func tab(retiring page: WKWebView) -> BrowserTab? { retiredPages.object(forKey: page) }
 
     private func dropAgentUploads() {
         for folder in agentUploads { try? FileManager.default.removeItem(at: folder) }
@@ -968,6 +994,7 @@ final class BrowserTab: NSObject, Identifiable {
         guard let pendingURL else { return }
         self.pendingURL = nil
         isHibernated = false
+        manager?.forgetSleep(of: id)
         if let image = sleepImage {
             wakeStill = image
             sleepFrame = nil
@@ -1034,8 +1061,13 @@ final class BrowserTab: NSObject, Identifiable {
     /// the web content process the committed page lives in; 0 before a commit
     @ObservationIgnored private var committedProcess: Int32 = 0
 
-    private(set) var cameraCapture: WKMediaCaptureState = .none
-    private(set) var microphoneCapture: WKMediaCaptureState = .none
+    /// the archive clock restarts as either capture ends
+    private(set) var cameraCapture: WKMediaCaptureState = .none {
+        didSet { if oldValue != .none, cameraCapture == .none { touch() } }
+    }
+    private(set) var microphoneCapture: WKMediaCaptureState = .none {
+        didSet { if oldValue != .none, microphoneCapture == .none { touch() } }
+    }
     var usesCamera: Bool { cameraCapture != .none }
     var isCapturing: Bool { usesCamera || microphoneCapture != .none }
 
@@ -1060,14 +1092,18 @@ final class BrowserTab: NSObject, Identifiable {
 
     /// blocked requests for the current document, oldest first
     @ObservationIgnored private(set) var blockedRequests: [BlockedRequest] = []
+    /// the latest `at` of each URL in `blockedRequests`
+    @ObservationIgnored private var lastBlocked: [URL: Date] = [:]
 
     /// several lists can report the same request; only the first counts
     private func recordBlockedRequest(_ url: URL, list: String) {
         let now = Date()
-        if blockedRequests.contains(where: {
-            $0.url == url && now.timeIntervalSince($0.at) < 5
-        }) { return }
-        if blockedRequests.count >= 2000 { blockedRequests.removeFirst(500) }
+        if let seen = lastBlocked[url], now.timeIntervalSince(seen) < 5 { return }
+        if blockedRequests.count >= 2000 {
+            blockedRequests.removeFirst(500)
+            lastBlocked = Dictionary(blockedRequests.lazy.map { ($0.url, $0.at) }, uniquingKeysWith: max)
+        }
+        lastBlocked[url] = now
         blockedRequests.append(
             BlockedRequest(
                 url: url, at: now, isTracker: ContentBlocker.shared.isTracker(url), list: list))
@@ -1137,7 +1173,7 @@ final class BrowserTab: NSObject, Identifiable {
         if title.isEmpty || title == "New Tab", let host = Self.hostTitle(of: current) { title = host }
         url = current
         addressText = current.absoluteString
-        canGoBack = false
+        historyGoesBack = false
         canGoForward = false
         debugLog("tab hibernated: \(current.absoluteString)")
     }
@@ -1253,7 +1289,7 @@ final class BrowserTab: NSObject, Identifiable {
 
         addressText = target.absoluteString
         if let shown = title ?? Self.hostTitle(of: target) { self.title = shown }
-        canGoBack = false
+        historyGoesBack = false
         canGoForward = false
     }
 
@@ -1397,6 +1433,7 @@ final class BrowserTab: NSObject, Identifiable {
         // an incognito page takes its parent profile's controllers; WebKit lets in
         // only the extensions with private access
         let isPrivate = dataStore?.isPersistent == false
+        if !isPrivate { configuration.setURLSchemeHandler(EaselPages.shared, forURLScheme: EaselPages.scheme) }
         let profile = dataStore.map(ProfileStore.proxyProfile(of:)) ?? Profile.defaultID
         configuration.webExtensionController = WebExtensionRuntime.controller(for: profile)
         configuration.userContentController = SharedWebContent.userContentController(for: profile, isPrivate: isPrivate)
@@ -1439,6 +1476,7 @@ final class BrowserTab: NSObject, Identifiable {
         debugLog("tab load: \(url.absoluteString)")
         launchOwed = Date()
         lastAttemptedURL = url
+        attemptFromPage = false
         requestedURL = url
         requestReopens = reopening
         loadError = nil
@@ -1467,7 +1505,8 @@ final class BrowserTab: NSObject, Identifiable {
             url.isFileURL
             ? webView.loadFileURL(url, allowingReadAccessTo: reach)
             : webView.load(URLRequest(url: url))
-        asked = requestedNavigation.map { ($0, { [weak self] in self?.load(url) }) }
+        asked = requestedNavigation.map { ($0, { [weak self] in self?.load(url, reopening: reopening) }) }
+        lostStarts = 0
         traceLoad("load", requestedNavigation)
     }
 
@@ -1503,10 +1542,11 @@ final class BrowserTab: NSObject, Identifiable {
             .extensionContext(for: url)?.pageConfiguration
     }
 
+    private var retryURL: URL? { lastAttemptedURL.flatMap { attemptFromPage && !mayOpen($0) ? nil : $0 } }
+
     func retry() {
-        if let lastAttemptedURL {
-            load(reloadable(lastAttemptedURL))
-        }
+        guard let retryURL else { return reload() }
+        load(reloadable(retryURL))
     }
 
     /// an extension's page can't load once its extension is off; the page it covered stands in
@@ -1577,13 +1617,26 @@ final class BrowserTab: NSObject, Identifiable {
         NSPasteboard.general.setString(asMarkdown ? "[\(displayTitle)](\(clean))" : clean, forType: .string)
     }
 
-    func goBack() { go(to: webView.backForwardList.backItem) }
+    func goBack() {
+        if errorCoversPage, let url {
+            lastAttemptedURL = url
+            loadError = nil
+            title = webView.title.flatMap { $0.isEmpty ? nil : $0 } ?? url.host() ?? "New Tab"
+            return
+        }
+        go(to: webView.backForwardList.backItem)
+    }
     func goForward() { go(to: webView.backForwardList.forwardItem) }
-    private func go(to item: WKBackForwardListItem?) {
+    func go(to item: WKBackForwardListItem?) {
         guard let item else { return }
         asked = webView.go(to: item).map { ($0, { [weak self] in self?.go(to: item) }) }
     }
     func reload() {
+        if easelID != nil, let canvas = EaselPages.canvas(over: self) {
+            Task { await Addons.easels?.refresh(canvas) }
+            return
+        }
+        if loadError != nil, retryURL != nil { return retry() }
         if let url, reloadable(url) != url { return load(reloadable(url)) }
         asked = webView.reload().map { ($0, { [weak self] in self?.reload() }) }
     }
@@ -1607,12 +1660,34 @@ final class BrowserTab: NSObject, Identifiable {
         loadTicket += 1
         stopRequested = true
         endRequestedLoad()
+        if pendingDialog?.hidesPage == true { abandonDialog() }
         madeWebView?.stopLoading()
         userAgentDecisions += 1
         if madeWebView != nil { matchUserAgent() }
     }
 
     // MARK: - State mirroring
+
+    /// WebKit loses a navigation whose new process dies before it starts, yet reports it pending for good:
+    /// a plain load not started 2 s after it was allowed is asked again, twice at most, then the tab's load ends
+    private func watchStart(of navigation: WKNavigation) {
+        let generation = webViewGeneration
+        DispatchQueue.main.asyncAfter(deadline: .now() + 2) { [weak self, weak navigation] in
+            guard let self, let navigation, let asked, let webView = madeWebView, webView.navigationDelegate === self,
+                asked.navigation === navigation, requestedNavigation === navigation, webViewGeneration == generation,
+                latestNavigation !== navigation, webView.isLoading
+            else { return }
+            guard lostStarts < 2 else {
+                traceLoad("start lost, load ended", navigation)
+                outlivedLoad = true
+                return mirrorLoading(of: webView)
+            }
+            let tries = lostStarts + 1, typed = addressText
+            traceLoad("start lost, asked again", navigation)
+            asked.again()
+            (lostStarts, addressText) = (tries, typed)
+        }
+    }
 
     /// notes an event with the load bar's inputs; `ended`: the main frame's navigation is over
     func traceLoad(_ event: String, _ navigation: WKNavigation? = nil, ended: Bool? = nil) {
@@ -1721,7 +1796,7 @@ final class BrowserTab: NSObject, Identifiable {
                 if webView.estimatedProgress >= 1 { self.traceLoad("progress 1") }
             },
             webView.observe(\.canGoBack, options: [.initial, .new]) { [weak self] webView, _ in
-                self?.canGoBack = webView.canGoBack
+                self?.historyGoesBack = webView.canGoBack
             },
             webView.observe(\.canGoForward, options: [.initial, .new]) { [weak self] webView, _ in
                 self?.canGoForward = webView.canGoForward
@@ -1734,6 +1809,9 @@ final class BrowserTab: NSObject, Identifiable {
             },
             webView.observe(\.microphoneCaptureState, options: [.initial, .new]) { [weak self] webView, _ in
                 self?.microphoneCapture = webView.microphoneCaptureState
+            },
+            webView.observe(\.fullscreenState, options: [.new]) { [weak self] _, _ in
+                if let self { FullscreenNotice.update(for: self) }
             },
         ]
     }
@@ -1823,6 +1901,7 @@ extension BrowserTab: WKNavigationDelegate {
         debugLog("didStartProvisionalNavigation url=\(webView.url?.absoluteString ?? "nil")")
         mainHTTPResponse = nil
         traceLoad("didStartProvisional", navigation, ended: false)
+        if pendingDialog?.kind.stallsPage == false { abandonDialog() }
         latestNavigation = navigation
         if heldForDownload || outlivedLoad {
             heldForDownload = false
@@ -1832,6 +1911,7 @@ extension BrowserTab: WKNavigationDelegate {
         if navigation !== requestedNavigation { endRequestedLoad() }
         needsReload = false
         blockedRequests.removeAll()
+        lastBlocked.removeAll()
         // the old page's frames are gone; anything they were playing has stopped
         resetFrameState()
         // dialog silencing is per page; reset here because `didCommit` can arrive
@@ -1853,15 +1933,20 @@ extension BrowserTab: WKNavigationDelegate {
     func webView(_ webView: WKWebView, didCommit navigation: WKNavigation!) {
         traceLoad("didCommit", navigation)
         dropAgentUploads()
-        if let asked, asked.navigation !== navigation { DispatchQueue.main.async(execute: asked.again) }
+        if let asked, asked.navigation !== navigation {
+            traceLoad("commit re-asks", asked.navigation)
+            DispatchQueue.main.async(execute: asked.again)
+        }
         asked = nil
         committedAt = Date()
+        recordedURL = nil
         onceZaps = []
         committedDisguised = !(webView.customUserAgent ?? "").isEmpty
         BrowserWindows.shared.manager(for: webView.window)?.dropStaleHoveredLink(navigating: webView)
         endRequestedLoad()
         manager?.denyPermissions(of: self)
         adoptCommittedURL()
+        EaselPages.shared.cover(self)
         adoptHomeLanding(own: navigatingAsHome)
         navigatingAsHome = false
         // every response before this commit has been decided
@@ -1893,10 +1978,27 @@ extension BrowserTab: WKNavigationDelegate {
     @objc(_webView:navigation:didSameDocumentNavigation:)
     func webView(_ webView: WKWebView, navigation: WKNavigation?, didSameDocumentNavigation type: Int) {
         traceLoad("sameDocument \(type)", navigation)
+        if let navigation, asked?.navigation === navigation { asked = nil }
         if type == 3 { holdHistoryScroll() }
         adoptCommittedURL()
         // 3 is a step through history, which is the person's
         adoptHomeLanding(own: type != 3 && movedFromHome && movesUnpressed)
+        // 1 is a pushState, a page of its own; a replaceState only tweaks the one already recorded.
+        // during a load the page is recorded where it finishes
+        if type == 1, reader == nil, !webView.isLoading, let url = webView.url, url != recordedURL,
+            url.scheme == "http" || url.scheme == "https"
+        {
+            pushedURL = url
+            pushes += 1
+            let push = pushes
+            recordedURL = url
+            onDidNavigate?(url, webView.title?.isEmpty == false ? webView.title! : (url.host() ?? url.absoluteString))
+            Task { [weak self] in
+                try? await Task.sleep(for: .milliseconds(1500))
+                if self?.pushes == push { self?.pushedURL = nil }
+            }
+        }
+        recordedURL = webView.url
     }
 
     /// WebKit restores a history item's scroll once, clamped to the page as it stands then, and a clamped
@@ -1952,6 +2054,7 @@ extension BrowserTab: WKNavigationDelegate {
         PasswordAutofill.shared.pageDidFinish(in: self)
         Task { await translateIfRuled() }
         if let url = webView.url, url.scheme == "http" || url.scheme == "https" {
+            recordedURL = url
             onDidNavigate?(url, webView.title?.isEmpty == false ? webView.title! : (url.host() ?? url.absoluteString))
             // focus the loaded page, as Safari does, so `document.hasFocus()` holds;
             // never the hidden tab, or while a field editor holds first responder
@@ -2020,19 +2123,26 @@ extension BrowserTab: WKNavigationDelegate {
         webViewWebContentProcessDidTerminate(webView)
     }
 
-    /// WebKit's own timer: the page's process has left a message unanswered for about 3 s
+    /// how long past WebKit's own 3 s a process must stay silent to count as hung: one still
+    /// starting, or stalled for a moment, answers again within it
+    static let hangGrace: Duration = .seconds(5)
+
     @objc(_webViewWebProcessDidBecomeUnresponsive:)
     func webViewWebProcessDidBecomeUnresponsive(_ webView: WKWebView) {
-        let pid = webView.spiValue(forKey: "_webProcessIdentifier") as? Int32 ?? 0
-        let sharing = BrowserWindows.shared.allManagers.lazy.flatMap(\.allTabs).filter { pid != 0 && $0.committedProcess == pid }.count
-        let isShown = BrowserWindows.shared.allManagers.contains { $0.onScreenTabIDs.contains(id) }
-        let workers = BrowserTab.processPool.spiValue(forKey: "_serviceWorkerProcessCount") as? Int ?? 0
-        Diagnostics.record(
-            area: "webcontent",
-            message: "page stopped answering: \(isShown ? "on screen" : "in the background"), "
-                + "\(webView.window == nil ? "unmounted" : "in a window"), \(webView.isLoading ? "loading" : "loaded"), "
-                + "pid \(pid) holding \(sharing) tabs, \(workers) worker processes",
-            level: .warning, inPrivate: isPrivate)
+        Task { [weak self, weak webView] in
+            try? await Task.sleep(for: Self.hangGrace)
+            guard let self, let webView, webView.spiValue(forKey: "_webProcessIsResponsive") as? Bool == false else { return }
+            let pid = webView.spiValue(forKey: "_webProcessIdentifier") as? Int32 ?? 0
+            let sharing = BrowserWindows.shared.allManagers.lazy.flatMap(\.allTabs).filter { pid != 0 && $0.committedProcess == pid }.count
+            let isShown = BrowserWindows.shared.allManagers.contains { $0.onScreenTabIDs.contains(self.id) }
+            let workers = BrowserTab.processPool.spiValue(forKey: "_serviceWorkerProcessCount") as? Int ?? 0
+            Diagnostics.record(
+                area: "webcontent",
+                message: "page stopped answering: \(isShown ? "on screen" : "in the background"), "
+                    + "\(webView.window == nil ? "unmounted" : "in a window"), \(webView.isLoading ? "loading" : "loaded"), "
+                    + "pid \(pid) holding \(sharing) tabs, \(workers) worker processes",
+                level: .warning, inPrivate: self.isPrivate)
+        }
     }
 
     /// a page on screen reloads at once; one off screen reloads when next shown.
@@ -2041,6 +2151,7 @@ extension BrowserTab: WKNavigationDelegate {
     func webViewWebContentProcessDidTerminate(_ webView: WKWebView) {
         debugLog("web content process terminated: \(url?.absoluteString ?? "-")")
         traceLoad("process ended", ended: true)
+        UserScriptWorld.processEnded(webView)
         abandonDialog()
         resetFrameState()
         let now = Date()
@@ -2070,6 +2181,7 @@ extension BrowserTab: WKNavigationDelegate {
         // a link, redirect or back/forward fails without passing through `load`
         if let failing = nsError.userInfo[NSURLErrorFailingURLErrorKey] as? URL, failing != lastAttemptedURL {
             lastAttemptedURL = failing
+            attemptFromPage = true
             // with nothing committed, `lastAttemptedURL` is where the tab reads as being
             if url == nil, navigatingAsHome { homeLanding = failing }
         }
@@ -2117,6 +2229,10 @@ extension BrowserTab: WKNavigationDelegate {
             // refused, or the page has started a navigation of its own since
             if own ? decided.0 == .cancel || decided.0 == .download : Self.sourceFrame(of: navigationAction) != nil {
                 self.asked = nil
+            } else if own, decided.0 == .allow, navigationAction.navigationType == .other,
+                navigationAction.request.httpMethod == "GET", navigationAction.request.httpBody == nil
+            {
+                watchStart(of: asked.navigation)
             }
         }
         return decided
@@ -2126,6 +2242,7 @@ extension BrowserTab: WKNavigationDelegate {
         for navigationAction: WKNavigationAction, preferences: WKWebpagePreferences, in webView: WKWebView
     ) async -> (WKNavigationActionPolicy, WKWebpagePreferences) {
         if let reader { return (decide(navigationAction, in: reader), preferences) }
+        guard EaselPages.allows(navigationAction, in: self) else { return (.cancel, preferences) }
         let source = Self.sourceFrame(of: navigationAction)
         let userInitiated = navigationAction.spiValue(forKey: "_isUserInitiated") as? Bool == true
         if let frame = Self.handle(of: navigationAction.targetFrame) {
@@ -2156,7 +2273,10 @@ extension BrowserTab: WKNavigationDelegate {
         // only a person's click is re-routed (new tab, Scout, a linked pane): those loads count as the
         // app's own. a scripted click runs as a plain navigation; without the SPI every click routes
         let routable = userInitiated || !navigationAction.responds(to: Selector(("_isUserInitiated")))
-        if navigationAction.navigationType == .linkActivated, routable, let url = navigationAction.request.url {
+        // a page reaches a data: address only as WebKit lets it, never as the app's own load
+        if navigationAction.navigationType == .linkActivated, routable, let url = navigationAction.request.url,
+            url.scheme != "data"
+        {
             // WebKit reports the button as a mask bit: 1 << 2 is the middle one
             let middle = navigationAction.buttonNumber == 1 << 2
             if let click = LinkClick.route(navigationAction.modifierFlags, middle: middle) {
@@ -2435,9 +2555,7 @@ extension BrowserTab: WKNavigationDelegate {
     ) {
         debugLog("navigationAction didBecome download")
         traceLoad("action became download")
-        let armed = agentDownload.flatMap { $0.granted && download.originalRequest?.url == $0.link ? $0.folder : nil }
-        DownloadManager.shared.register(download, into: armed)
-        if armed != nil { agentDownload = nil }
+        shelve(download)
     }
 
     func webView(
@@ -2447,6 +2565,14 @@ extension BrowserTab: WKNavigationDelegate {
     ) {
         debugLog("navigationResponse didBecome download")
         traceLoad("response became download")
+        shelve(download)
+        // a tab a page opened only to fetch this file closes
+        if isOpenedByPage, madeWebView?.backForwardList.currentItem == nil {
+            DispatchQueue.main.async { [weak self] in self?.onRequestClose?() }
+        }
+    }
+
+    private func shelve(_ download: WKDownload) {
         let armed = agentDownload.flatMap { $0.granted && download.originalRequest?.url == $0.link ? $0.folder : nil }
         DownloadManager.shared.register(download, into: armed)
         if armed != nil { agentDownload = nil }
@@ -2728,7 +2854,7 @@ extension BrowserTab: WKUIDelegate {
         pendingDialog = nil
     }
 
-    /// camera or microphone: a remembered per-site answer; WebKit treats no handler as deny
+    /// camera or microphone: a remembered per-site answer
     func webView(
         _ webView: WKWebView,
         requestMediaCapturePermissionFor origin: WKSecurityOrigin,
@@ -2761,6 +2887,9 @@ extension BrowserTab: WKUIDelegate {
         decisionHandler: @escaping (WKPermissionDecision) -> Void
     ) {
         guard let manager else { return decisionHandler(.deny) }
+        #if ARTEMIS_LAB
+            if ExtensionLab.isRequested { return decisionHandler(.deny) }
+        #endif
         manager.requestPermission(
             permissions, origin: SitePermissionStore.originString(origin), tab: self
         ) { decision in
@@ -2780,28 +2909,42 @@ extension BrowserTab: WKWebExtensionTab {
 
     func indexInWindow(for context: WKWebExtensionContext) -> Int {
         guard let manager else { return 0 }
-        return (manager.tabs + manager.essentials).firstIndex { $0.id == id } ?? 0
+        let shown = SpaceLock.shared.isLocked(manager.currentSpace) ? [] : manager.tabs
+        return (shown + manager.essentials).firstIndex { $0.id == id } ?? 0
     }
 
-    func webView(for context: WKWebExtensionContext) -> WKWebView? { madeWebView }
+    /// a locked space's tab doesn't exist to an extension until the space opens
+    var isLockedAway: Bool { SpaceLock.shared.unlocked(self, in: manager?.space(of: self)) == nil }
 
-    func url(for context: WKWebExtensionContext) -> URL? { url ?? lastAttemptedURL }
+    private func refuseIfLocked() throws { if isLockedAway { throw ExtensionManager.tabLocked } }
 
-    func pendingURL(for context: WKWebExtensionContext) -> URL? { pendingURL }
+    func webView(for context: WKWebExtensionContext) -> WKWebView? { isLockedAway ? nil : madeWebView }
 
-    func title(for context: WKWebExtensionContext) -> String? { title }
+    func url(for context: WKWebExtensionContext) -> URL? { isLockedAway ? nil : url ?? lastAttemptedURL }
+
+    func pendingURL(for context: WKWebExtensionContext) -> URL? { isLockedAway ? nil : pendingURL }
+
+    func title(for context: WKWebExtensionContext) -> String? { isLockedAway ? nil : title }
 
     func isPinned(for context: WKWebExtensionContext) -> Bool { isPinned }
 
     func isSelected(for context: WKWebExtensionContext) -> Bool {
-        manager?.selectedTab?.id == id
+        !isLockedAway && manager?.selectedTab?.id == id
     }
 
     func isLoadingComplete(for context: WKWebExtensionContext) -> Bool { !isLoading }
 
     @MainActor
     func activate(for context: WKWebExtensionContext) async throws {
-        manager?.focus(self)
+        try refuseIfLocked()
+        guard let manager else { return }
+        // another profile's locked space stays on screen; the tab is picked in its own space
+        let profile = context.webExtensionController.flatMap(WebExtensionRuntime.profile(of:))
+        if SpaceLock.shared.isLocked(manager.currentSpace), manager.currentSpace.profileID != profile {
+            manager.space(of: self)?.selectedTabID = id
+        } else {
+            manager.focus(self)
+        }
     }
 
     @MainActor
@@ -2811,34 +2954,57 @@ extension BrowserTab: WKWebExtensionTab {
 
     @MainActor
     func setPinned(_ pinned: Bool, for context: WKWebExtensionContext) async throws {
+        try refuseIfLocked()
         guard isPinned != pinned, let manager else { return }
         manager.togglePin(self)
+    }
+
+    /// waits out `context`'s held rule writes, then refuses a tab locked away, or gone from the extension's tabs meanwhile
+    @MainActor
+    private func awaitHeldRules(of context: WKWebExtensionContext) async throws {
+        let known = { context.openTabs.contains { ($0 as? BrowserTab) === self } }
+        let knew = known()
+        let waited = await ExtensionAPIBridge.shared.landHeld(before: context)
+        try refuseIfLocked()
+        if waited, knew, !known() { throw ExtensionManager.tabLocked }
     }
 
     @MainActor
     func loadURL(_ url: URL, for context: WKWebExtensionContext) async throws {
         if url.isFileURL { throw ExtensionManager.fileURLRefused }
+        try await awaitHeldRules(of: context)
         load(url)
     }
 
     @MainActor
     func reload(fromOrigin: Bool, for context: WKWebExtensionContext) async throws {
+        try await awaitHeldRules(of: context)
         fromOrigin ? webView.reloadFromOrigin() : webView.reload()
     }
 
     @MainActor
-    func goBack(for context: WKWebExtensionContext) async throws { webView.goBack() }
+    func goBack(for context: WKWebExtensionContext) async throws {
+        try await awaitHeldRules(of: context)
+        webView.goBack()
+    }
 
     @MainActor
-    func goForward(for context: WKWebExtensionContext) async throws { webView.goForward() }
+    func goForward(for context: WKWebExtensionContext) async throws {
+        try await awaitHeldRules(of: context)
+        webView.goForward()
+    }
 
     func zoomFactor(for context: WKWebExtensionContext) -> Double { zoomLevel }
 
     @MainActor
-    func setZoomFactor(_ zoomFactor: Double, for context: WKWebExtensionContext) async throws { setZoom(zoomFactor) }
+    func setZoomFactor(_ zoomFactor: Double, for context: WKWebExtensionContext) async throws {
+        try refuseIfLocked()
+        setZoom(zoomFactor)
+    }
 
     @MainActor
     func close(for context: WKWebExtensionContext) async throws {
+        try refuseIfLocked()
         manager?.close(self)
     }
 }

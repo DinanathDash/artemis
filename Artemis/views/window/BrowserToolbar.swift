@@ -28,7 +28,7 @@ struct BrowserToolbar: View {
             HStack(spacing: 6) {
                 // the lights and toggle ride the sidebar off-window; with tabs on top the Library opens it
                 if tabManager.tabsOnTop {
-                    LibraryButton { tabManager.isLibraryOpen = true }
+                    if tabManager.kind == .main { LibraryButton { tabManager.isLibraryOpen = true } }
                 } else if tabManager.isSidebarCollapsed {
                     SidebarToggleButton()
                 }

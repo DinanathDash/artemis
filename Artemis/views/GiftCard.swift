@@ -83,7 +83,9 @@ struct GiftCard: View {
 
 extension View {
     /// a card over `manager`'s window, in the gift card's glass and width; Esc closes it
-    func windowCard(_ manager: TabManager) -> some View { modifier(WindowCardGlass(manager: manager)) }
+    func windowCard(_ manager: TabManager) -> some View {
+        modifier(WindowCardGlass(manager: manager))
+    }
 }
 
 private struct WindowCardGlass: ViewModifier {

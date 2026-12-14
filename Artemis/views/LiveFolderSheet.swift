@@ -23,10 +23,13 @@ final class LiveFolderDraft {
             guard address != oldValue else { return }
             found = nil
             chosen = nil
+            isUnreachable = false
         }
     }
     /// the feeds the last search of `address` confirmed, in page order; nil before one
     var found: [Found]?
+    /// the last search couldn't load `address`
+    var isUnreachable = false
     var chosen: URL?
     var isSearching = false
     let container: SidebarContainer
@@ -68,11 +71,12 @@ final class LiveFolderDraft {
     func find(in space: Space) async {
         guard !isSearching, let url = addressURL else { return }
         isSearching = true
-        let feeds = await Feeds.discover(from: url, in: space).map { Found(url: $0.url, title: $0.title) }
+        let feeds = try? await Feeds.discover(from: url, in: space).map { Found(url: $0.url, title: $0.title) }
         isSearching = false
         guard addressURL == url else { return }
-        found = feeds
-        chosen = feeds.first?.url
+        isUnreachable = feeds == nil
+        found = feeds ?? []
+        chosen = feeds?.first?.url
     }
 
     func create(in manager: TabManager) {
@@ -191,6 +195,8 @@ struct LiveFolderSheet: View {
 
         if draft.isSearching {
             note("Looking for a feed…")
+        } else if draft.isUnreachable {
+            note("Couldn't load that address. Try again.")
         } else if let found = draft.found {
             if found.isEmpty {
                 note("No feed found at that address.")

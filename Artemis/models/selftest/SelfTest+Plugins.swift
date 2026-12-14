@@ -30,6 +30,22 @@ extension SelfTest {
         let (catalogueURL, catalogueKey, seen) = (Addons.catalogueURL, Addons.catalogueKey, defaults.object(forKey: Addons.seenKey))
         let (pending, fresh) = (Addons.pending, Addons.freshUntil)
         let stored = AppStorageLocation.directory.appending(path: "Addons/catalogue.json")
+        let keys = ["ArtemisAddonKey", "SUPublicEDKey"].compactMap { Bundle.main.object(forInfoDictionaryKey: $0) as? String }
+        record("add-on catalogue: signed with a key of its own, not the update key", keys.count == 2 && keys[0] != keys[1], "\(keys)")
+
+        let probe = "plugins-\(UUID().uuidString)", engines = "\(Keychain.owner) Intelligence"
+        let (capture, intelligence) = (IntelligenceHosting(.capture), IntelligenceHosting(.intelligence))
+        Keychain.put(Keychain.passwords, probe, Data("p".utf8))
+        Keychain.put(engines, probe, Data("i".utf8))
+        capture.putSecret(Keychain.cards, probe, Data("c".utf8))
+        let reach = [
+            capture.secret(Keychain.passwords, probe), capture.secret(engines, probe),
+            intelligence.secret(Keychain.passwords, probe), intelligence.secret(engines, probe), Keychain.secret(Keychain.cards, probe),
+        ].map { $0.map { String(decoding: $0, as: UTF8.self) } ?? "-" }
+        for service in [Keychain.passwords, engines, Keychain.cards] { Keychain.delete(service, probe) }
+        record(
+            "plugins: an add-on reaches no keychain item but the Intelligence add-on's own engine keys",
+            reach == ["-", "-", "-", "i", "-"], "\(reach)")
         let work = FileManager.default.temporaryDirectory.appending(path: "plugins-\(UUID().uuidString)")
         defer {
             addons.uninstall(.devTools)
@@ -39,7 +55,14 @@ extension SelfTest {
             defaults.set(added, forKey: Addons.addedKey)
             defaults.set(seen, forKey: Addons.seenKey)
             try? FileManager.default.removeItem(at: stored)
-            try? FileManager.default.removeItem(at: stored.appendingPathExtension("sig"))
+            try? FileManager.default.removeItem(at: stored.appendingPathExtension(Addons.signatureExtension))
+            for id in Addons.ID.allCases { defaults.removeObject(forKey: Addons.withdrawnKey(id)) }
+            for id in [Addons.ID.devTools, .boosts] {
+                defaults.removeObject(forKey: Addons.runningKey(id))
+                for name in ["running-\(id.rawValue).json", "running-\(id.rawValue).json.\(Addons.signatureExtension)"] {
+                    try? FileManager.default.removeItem(at: stored.deletingLastPathComponent().appending(path: name))
+                }
+            }
             try? FileManager.default.removeItem(at: work)
         }
         addons.uninstall(.devTools)
@@ -77,42 +100,52 @@ extension SelfTest {
         else { return record("plugins: a second zip of the plug-in", false) }
         let rezippedSHA = SHA256.hash(data: rezipped).map { String(format: "%02x", $0) }.joined()
         let key = Curve25519.Signing.PrivateKey()
-        func catalogue(_ serial: Int, _ entry: AddonDownload.Entry, channel: String = "") -> Data {
-            Data(#"{"serial":\#(serial),\#(channel)"addons":{"devtools":{"ArtemisDevTools.zip":\#(String(decoding: try! JSONEncoder().encode(entry), as: UTF8.self))}}}"#.utf8)
+        let lapse = Int(Date().timeIntervalSince1970) + 86400
+        func catalogue(_ serial: Int, _ entry: AddonDownload.Entry, channel: String = "", expires: Int? = lapse) -> Data {
+            Data(#"{"serial":\#(serial),\#(channel)\#(expires.map { "\"expires\":\($0)," } ?? "")"addons":{"devtools":{"ArtemisDevTools.zip":\#(String(decoding: try! JSONEncoder().encode(entry), as: UTF8.self))}}}"#.utf8)
         }
         let newer = AddonDownload.Entry(sha256: rezippedSHA, size: rezipped.count, cdhash: cdhash, kit: artemisKitAPI)
         let newerCatalogue = catalogue(Addons.serial + 2, newer)
         var files = [
             "/devtools/ArtemisDevTools-\(rezippedSHA.prefix(8)).zip": rezipped,
             "/newer.json": newerCatalogue,
-            "/newer.json.sig": Data(try! key.signature(for: newerCatalogue).base64EncodedString().utf8),
+            "/newer.json.addonsig": Data(try! key.signature(for: newerCatalogue).base64EncodedString().utf8),
             "/forged.json": catalogue(Addons.serial + 5, newer),
-            "/forged.json.sig": Data(try! Curve25519.Signing.PrivateKey().signature(for: newerCatalogue).base64EncodedString().utf8),
+            "/forged.json.addonsig": Data(try! Curve25519.Signing.PrivateKey().signature(for: newerCatalogue).base64EncodedString().utf8),
         ]
         let older = catalogue(Addons.serial + 1, newer)
         files["/older.json"] = older
-        files["/older.json.sig"] = Data(try! key.signature(for: older).base64EncodedString().utf8)
+        files["/older.json.addonsig"] = Data(try! key.signature(for: older).base64EncodedString().utf8)
         let equal = catalogue(Addons.serial + 2, entry)
         files["/equal.json"] = equal
-        files["/equal.json.sig"] = Data(try! key.signature(for: equal).base64EncodedString().utf8)
-        let tooNew = catalogue(Addons.serial + 3, .init(sha256: rezippedSHA, size: rezipped.count, cdhash: cdhash, kit: artemisKitAPI + 1))
+        files["/equal.json.addonsig"] = Data(try! key.signature(for: equal).base64EncodedString().utf8)
+        let tooNew = Data(
+            String(decoding: catalogue(Addons.serial + 3, .init(sha256: rezippedSHA, size: rezipped.count, cdhash: cdhash, kit: artemisKitAPI + 1)), as: UTF8.self)
+                .replacingOccurrences(of: #""addons":{"#, with: #""addons":{"webapps":{},"#).utf8)
         files["/toonew.json"] = tooNew
-        files["/toonew.json.sig"] = Data(try! key.signature(for: tooNew).base64EncodedString().utf8)
+        files["/toonew.json.addonsig"] = Data(try! key.signature(for: tooNew).base64EncodedString().utf8)
         let elsewhere = catalogue(Addons.serial + 6, newer, channel: #""channel":"elsewhere","#)
         files["/elsewhere.json"] = elsewhere
-        files["/elsewhere.json.sig"] = Data(try! key.signature(for: elsewhere).base64EncodedString().utf8)
+        files["/elsewhere.json.addonsig"] = Data(try! key.signature(for: elsewhere).base64EncodedString().utf8)
         let rebuilt = catalogue(Addons.serial + 4, .init(sha256: rezippedSHA, size: rezipped.count, cdhash: String(repeating: "0", count: 40), kit: artemisKitAPI))
         files["/rebuilt.json"] = rebuilt
-        files["/rebuilt.json.sig"] = Data(try! key.signature(for: rebuilt).base64EncodedString().utf8)
+        files["/rebuilt.json.addonsig"] = Data(try! key.signature(for: rebuilt).base64EncodedString().utf8)
         let extras = [
-            "data": #"{"serial":\#(Addons.serial + 7),"addons":{"boosts":{"editor.js":{"sha256":"\#(rezippedSHA)","size":3}}}}"#,
-            "expired": String(decoding: catalogue(Addons.serial + 8, newer, channel: #""expires":1,"#), as: UTF8.self),
-            "withdrawn": #"{"serial":\#(Addons.serial + 9),"addons":{"devtools":{}}}"#,
+            "data": #"{"serial":\#(Addons.serial + 7),"expires":\#(lapse),"addons":{"boosts":{"editor.js":{"sha256":"\#(rezippedSHA)","size":3}}}}"#,
+            "expired": String(decoding: catalogue(Addons.serial + 8, newer, expires: 1), as: UTF8.self),
+            "undated": String(decoding: catalogue(Addons.serial + 8, newer, expires: nil), as: UTF8.self),
+            "lapsed": #"{"serial":\#(Addons.serial + 8),"expires":1,"addons":{"boosts":{}}}"#,
+            "withdrawn": #"{"serial":\#(Addons.serial + 9),"expires":\#(lapse),"addons":{"devtools":{}}}"#,
+            "later": String(decoding: catalogue(Addons.serial + 100, newer), as: UTF8.self),
+            "latest": String(decoding: catalogue(Addons.serial + 110, newer), as: UTF8.self),
+            "newkit": String(
+                decoding: catalogue(Addons.serial + 200, .init(sha256: rezippedSHA, size: rezipped.count, cdhash: cdhash, kit: artemisKitAPI + 1)), as: UTF8.self
+            ).replacingOccurrences(of: #""addons":{"devtools":"#, with: #""addons":{"devtools":{},"boosts":"#),
             "fresh": String(decoding: catalogue(Addons.serial + 10, newer), as: UTF8.self),
         ]
         for (name, text) in extras {
             files["/\(name).json"] = Data(text.utf8)
-            files["/\(name).json.sig"] = Data(try! key.signature(for: Data(text.utf8)).base64EncodedString().utf8)
+            files["/\(name).json.addonsig"] = Data(try! key.signature(for: Data(text.utf8)).base64EncodedString().utf8)
         }
         // the same signed bundle with a link beside it that points out of the folder
         let hostile = work.appending(path: "hostile")
@@ -271,8 +304,9 @@ extension SelfTest {
         let elsewhereTaken = await offer("elsewhere.json")
         let tooNewTaken = await offer("toonew.json")
         record(
-            "plugins: a catalogue signed with another key, for another channel, an older one, and a plug-in for a newer kit are refused",
-            !forged && !elsewhereTaken && newerTaken && !olderTaken && !tooNewTaken && Addons.manifest[.devTools]?.first?.value == newer
+            "plugins: a catalogue signed with another key, for another channel, an older one, and a plug-in for a newer kit are refused, though a newer kit's still takes an add-on back",
+            !forged && !elsewhereTaken && newerTaken && !olderTaken && !tooNewTaken && Addons.withdrawn(.webApps)
+                && Addons.manifest[.devTools]?.first?.value == newer
                 && Addons.serial == defaults.integer(forKey: Addons.seenKey)
                 && (try? Data(contentsOf: stored)) == newerCatalogue)
         _ = await offer("rebuilt.json")
@@ -293,9 +327,23 @@ extension SelfTest {
         record(
             "plugins: a fetched catalogue can't re-pin an add-on's plain files, only the app can",
             dataTaken && Addons.manifest[.boosts] == boostPins && Addons.pending[.boosts] == nil)
+        Addons.freshUntil = nil
         let expiredTaken = await offer("expired.json")
         record("plugins: a catalogue past its expiry is refused, and Settings says updates couldn't be checked", !expiredTaken && addons.stale)
         Addons.freshUntil = fresh
+        let undatedTaken = await offer("undated.json")
+        record("plugins: a fetched catalogue that doesn't say when it expires is refused", !undatedTaken)
+        let (serialBefore, seenBefore) = (Addons.serial, defaults.integer(forKey: Addons.seenKey))
+        let appBoosts = Addons.manifest[.boosts]
+        _ = await offer("lapsed.json")
+        record(
+            "plugins: a newer catalogue past its date still takes an add-on back, without being kept or raising the serial",
+            Addons.withdrawn(.boosts) && Addons.serial == serialBefore && defaults.integer(forKey: Addons.seenKey) == seenBefore)
+        Addons.manifest[.boosts] = appBoosts
+        Addons.applyStored()
+        record(
+            "plugins: a withdrawal from a catalogue past its date holds after a relaunch, over the app's pin and the kept catalogue",
+            appBoosts?.isEmpty == false && Addons.withdrawn(.boosts))
         let withdrawnTaken = await offer("withdrawn.json")
         record(
             "plugins: a catalogue that takes an add-on back stops it at once and no longer offers it, without a failure",
@@ -309,12 +357,12 @@ extension SelfTest {
             addons.installed.contains(.devTools) && Addons.manifest[.devTools]?.first?.value == newer
                 && plugins.commands.contains { $0.owner == .devTools })
 
-        func kept(_ serial: Int, signedBy signer: Curve25519.Signing.PrivateKey) -> Bool {
-            let data = catalogue(serial, entry)
+        func kept(_ serial: Int, signedBy signer: Curve25519.Signing.PrivateKey, pinning pin: AddonDownload.Entry? = nil, expires: Int? = lapse) -> Bool {
+            let data = catalogue(serial, pin ?? entry, expires: expires)
             try? data.write(to: stored)
-            try? signer.signature(for: data).write(to: stored.appendingPathExtension("sig"))
+            try? signer.signature(for: data).write(to: stored.appendingPathExtension(Addons.signatureExtension))
             Addons.applyStored()
-            return Addons.manifest[.devTools]?.first?.value == entry
+            return Addons.manifest[.devTools]?.first?.value == pin ?? entry
         }
         let top = Addons.serial
         defer { Addons.resetSerial(top) }
@@ -325,6 +373,75 @@ extension SelfTest {
         record(
             "plugins: at launch a stored catalogue applies only when signed and no older than any seen",
             !forgedKept && !rolledBack && kept(top + 1, signedBy: key) && Addons.serial == top + 1)
+        let unfetched = AddonDownload.Entry(sha256: rezippedSHA, size: rezipped.count, cdhash: String(repeating: "1", count: 40), kit: artemisKitAPI)
+        Addons.freshUntil = nil
+        let updateStaged = !kept(top + 4, signedBy: key, pinning: unfetched, expires: 1) && Addons.pending[.devTools]?.first?.value == unfetched
+        let installedKept = kept(top + 5, signedBy: key, pinning: newer, expires: 1)
+        record(
+            "plugins: at launch a stored catalogue past its date keeps the installed build and stages its update, not the built-in one, and Settings says updates couldn't be checked",
+            updateStaged && installedKept && addons.stale)
+
+        // a launch: the app's own pin, the catalogue kept in devtools' name for the build it runs, then the last
+        let folder = stored.deletingLastPathComponent()
+        let (lent, other) = (folder.appending(path: "running-devtools.json"), folder.appending(path: "running-boosts.json"))
+        func write(_ data: Data, to url: URL) {
+            try? data.write(to: url)
+            try? key.signature(for: data).write(to: url.appendingPathExtension(Addons.signatureExtension))
+        }
+        func relaunch(lending running: Data, keptAs serial: Int, _ last: Data) {
+            write(running, to: lent)
+            write(last, to: stored)
+            defaults.set(serial, forKey: Addons.runningKey(.devTools))
+            (Addons.manifest[.devTools], Addons.pending[.devTools]) = (["ArtemisDevTools.zip": entry], nil)
+            Addons.applyStored()
+        }
+        relaunch(lending: catalogue(top + 6, newer, expires: 1), keptAs: top + 6, catalogue(top + 7, unfetched))
+        record(
+            "plugins: at launch an add-on whose update hasn't landed runs the build it ran, even from a catalogue past its date",
+            Addons.manifest[.devTools]?.first?.value == newer && Addons.pending[.devTools]?.first?.value == unfetched)
+        // lent is anything other than what the newest alone leaves: the app's build, and the newest's pin waiting unless it's that build
+        func lends(_ running: Data, keptAs serial: Int, newest: Int, pinning pin: AddonDownload.Entry = unfetched) -> Bool {
+            relaunch(lending: running, keptAs: serial, catalogue(newest, pin))
+            return Addons.manifest[.devTools]?.first?.value != entry || Addons.pending[.devTools]?.first?.value != (pin == entry ? nil : pin)
+        }
+        let boostsOnly = String(decoding: catalogue(top + 11, newer), as: UTF8.self).replacingOccurrences(of: #""devtools":"#, with: #""boosts":"#)
+        let lentNothing = [
+            lends(catalogue(top + 8, newer), keptAs: top + 5, newest: top + 9),
+            lends(catalogue(top + 9, newer), keptAs: top + 9, newest: top + 10),
+            lends(Data(boostsOnly.utf8), keptAs: top + 11, newest: top + 12),
+            lends(catalogue(top + 13, unfetched), keptAs: top + 13, newest: top + 14, pinning: entry),
+        ]
+        record(
+            "plugins: a kept catalogue lends nothing when its serial isn't the one recorded, it's no newer than the app's, it pins another add-on, or its build isn't on disk",
+            lentNothing == [false, false, false, false], "\(lentNothing)")
+        write(catalogue(top + 16, newer), to: other)
+        defaults.set(top + 16, forKey: Addons.runningKey(.boosts))
+        relaunch(lending: catalogue(top + 16, newer), keptAs: top + 16, Data(#"{"serial":\#(top + 17),"expires":\#(lapse),"addons":{"devtools":{}}}"#.utf8))
+        record(
+            "plugins: a withdrawal wins over the build kept for that add-on and forgets it, and only it",
+            Addons.withdrawn(.devTools) && !FileManager.default.fileExists(atPath: lent.path) && defaults.object(forKey: Addons.runningKey(.devTools)) == nil
+                && FileManager.default.fileExists(atPath: other.path) && defaults.integer(forKey: Addons.runningKey(.boosts)) == top + 16)
+        _ = kept(top + 18, signedBy: key, pinning: newer)
+        _ = kept(top + 19, signedBy: key, pinning: unfetched)
+        try? FileManager.default.removeItem(at: lent)
+        defaults.removeObject(forKey: Addons.runningKey(.devTools))
+        _ = await offer("later.json")
+        let keptOther = FileManager.default.fileExists(atPath: lent.path) || defaults.object(forKey: Addons.runningKey(.devTools)) != nil
+        let before = try? Data(contentsOf: stored)
+        _ = await offer("latest.json")
+        record(
+            "plugins: a newer catalogue keeps the one before it in the name of an added add-on, only when it pins the build that runs",
+            !keptOther && before != nil && (try? Data(contentsOf: lent)) == before && defaults.integer(forKey: Addons.runningKey(.devTools)) == top + 90,
+            "kept another \(keptOther)")
+        _ = await offer("newkit.json")
+        let withdrawnLive = Addons.withdrawn(.devTools)
+        relaunch(lending: catalogue(top + 140, newer), keptAs: top + 140, catalogue(top + 150, newer))
+        record(
+            "plugins: a withdrawal from a catalogue for a newer kit holds after a relaunch, over the app's pin, an older signed catalogue and a kept build",
+            withdrawnLive && Addons.withdrawn(.devTools) && !FileManager.default.fileExists(atPath: lent.path))
+        record(
+            "plugins: a catalogue at or past that withdrawal pins the add-on again and ends it",
+            kept(top + 190, signedBy: key, pinning: newer) && defaults.object(forKey: Addons.withdrawnKey(.devTools)) == nil)
     }
 
     /// serves `files` by request path from loopback until `socket` is closed; anything else is a 404

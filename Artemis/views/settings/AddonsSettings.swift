@@ -1,10 +1,11 @@
 // SPDX-License-Identifier: GPL-3.0-only
 // Copyright (c) 2026 Fin. Additional terms under GPL section 7 apply: see LICENSE-ADDITIONAL-TERMS.
 
+import AVFoundation
 import SwiftUI
 
 extension Addons.ID {
-    var title: String {
+    nonisolated var title: String {
         switch self {
         case .boosts: "Boosts"
         case .devTools: "Developer tools"
@@ -12,9 +13,10 @@ extension Addons.ID {
         case .intelligence: "Intelligence"
         case .agent: "Agent"
         case .capture: "Capture"
+        case .easels: "Easels"
         }
     }
-    var symbol: String {
+    nonisolated var symbol: String {
         switch self {
         case .boosts: "bolt.fill"
         case .devTools: "curlybraces"
@@ -22,6 +24,7 @@ extension Addons.ID {
         case .intelligence: "sparkles"
         case .agent: "cursorarrow.rays"
         case .capture: "camera.viewfinder"
+        case .easels: "rectangle.3.group"
         }
     }
     var detail: String {
@@ -32,10 +35,11 @@ extension Addons.ID {
         case .intelligence: "Ask about the page you're on, tidy tab names and more, on Apple's model or your own."
         case .agent: "An agent that works in your tabs when you ask, and lets Claude Code or Codex drive Artemis."
         case .capture: "Screenshot a page, an element or an area, then mark it up, redact it and export it."
+        case .easels: "A board in your sidebar for links, pictures, notes and drawings."
         }
     }
     /// what the store's detail view lists it adding
-    var points: [String] {
+    @MainActor var points: [String] {
         switch self {
         case .boosts: ["Restyle any site with your own CSS.", "Hide the parts of a page you don't want.", "Run your own scripts on a site."]
         case .devTools: ["The Web Inspector, on ⌥⌘I and F12.", "Elements, console, network and more."]
@@ -47,6 +51,11 @@ extension Addons.ID {
                 "Capture an element, an area or the full page, on ⇧⌘2.", "Arrows, text, counters, blur, spotlight and crop, each on one key.",
                 "Finds emails, cards and keys on this Mac and covers them.", "Export as PNG, JPEG, HEIC or PDF, to a size limit.",
             ]
+        case .easels:
+            [
+                "New Easel in the sidebar's menu and ⌘T. Each easel is a pinned tab.", "Drag in links, pictures and text from any page, or paste them.",
+                "Draw with a pen, boxes, ovals, lines and arrows.",
+            ] + (Addons.shared.arcEaselImport ? ["Bring your easels over from Arc's Export All Easels."] : [])
         }
     }
     /// "Included", or what adding it downloads
@@ -62,6 +71,7 @@ extension Addons.ID {
         case .intelligence: .intelligenceAddon
         case .agent: .agentAddon
         case .capture: .captureAddon
+        case .easels: .easelsAddon
         }
     }
 }
@@ -94,7 +104,7 @@ struct AddonsSettings: View {
     var body: some View {
         SettingsPage {
             SettingsHero(
-                symbol: SettingsPane.addons.symbol, title: "Add-ons",
+                symbol: SettingsPane.addons.symbol, title: "Add-on Store",
                 sentence: "Add what you want. Downloads come from artemisbrowser.app and are checked before they're used.")
             LazyVGrid(columns: [GridItem(.flexible(), spacing: 14), GridItem(.flexible())], spacing: 14) {
                 ForEach(Addons.ID.offered, id: \.self) { id in
@@ -137,6 +147,87 @@ struct AddonScreenshot: View {
     }
 }
 
+/// the add-on's pinned demo, looping, over its picture until the demo is on disk
+struct AddonDemo: View {
+    let id: Addons.ID
+    var radius: CGFloat = Radius.row
+    @State private var video: URL?
+
+    var body: some View {
+        AddonScreenshot(id: id, radius: radius)
+            .overlay {
+                if let video {
+                    LoopingVideo(url: video)
+                        .clipShape(.rect(cornerRadius: radius, style: .continuous))
+                        .allowsHitTesting(false)
+                        .accessibilityElement()
+                        .accessibilityLabel("\(id.title) demo")
+                }
+            }
+            .task { video = await Addons.shared.video(id) }
+    }
+}
+
+private struct LoopingVideo: NSViewRepresentable {
+    let url: URL
+
+    func makeNSView(context: Context) -> DemoPlayerView { DemoPlayerView(url) }
+
+    func updateNSView(_ view: DemoPlayerView, context: Context) { view.isStill = context.environment.accessibilityReduceMotion }
+
+    static func dismantleNSView(_ view: DemoPlayerView, coordinator: ()) { view.end() }
+}
+
+/// a file played muted, without controls, over and over, only while some of it shows in a window on screen;
+/// held on a frame otherwise, and on its first under Reduce Motion
+final class DemoPlayerView: NSView {
+    private let player = AVQueuePlayer()
+    private let looper: AVPlayerLooper
+    var isStill = false { didSet { sync() } }
+
+    init(_ url: URL) {
+        looper = AVPlayerLooper(player: player, templateItem: AVPlayerItem(url: url))
+        super.init(frame: .zero)
+        player.isMuted = true
+        player.preventsDisplaySleepDuringVideoPlayback = false
+        let film = AVPlayerLayer(player: player)
+        film.videoGravity = .resizeAspectFill
+        layer = film
+        wantsLayer = true
+    }
+
+    @available(*, unavailable) required init?(coder: NSCoder) { fatalError() }
+
+    var isPlaying: Bool { player.rate > 0 }
+    var shows: Bool { window?.occlusionState.contains(.visible) == true && !visibleRect.isEmpty }
+
+    override func viewDidMoveToWindow() {
+        let center = NotificationCenter.default
+        center.removeObserver(self)
+        if let window { center.addObserver(self, selector: #selector(sync), name: NSWindow.didChangeOcclusionStateNotification, object: window) }
+        if let clip = enclosingScrollView?.contentView {
+            clip.postsBoundsChangedNotifications = true
+            center.addObserver(self, selector: #selector(sync), name: NSView.boundsDidChangeNotification, object: clip)
+        }
+        sync()
+    }
+
+    override func layout() {
+        super.layout()
+        sync()
+    }
+
+    @objc private func sync() {
+        if shows, !isStill { player.play() } else { player.pause() }
+    }
+
+    func end() {
+        NotificationCenter.default.removeObserver(self)
+        player.pause()
+        looper.disableLooping()
+    }
+}
+
 private struct AddonTile: View {
     let id: Addons.ID
     let open: () -> Void
@@ -146,7 +237,7 @@ private struct AddonTile: View {
         VStack(alignment: .leading, spacing: 10) {
             Button(action: open) {
                 VStack(alignment: .leading, spacing: 8) {
-                    AddonScreenshot(id: id)
+                    AddonDemo(id: id)
                     VStack(alignment: .leading, spacing: 2) {
                         Text(id.title).font(.body.weight(.semibold))
                         Text(addons.failure(id) ?? id.detail)
@@ -181,7 +272,7 @@ struct AddonDetail: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 16) {
-            AddonScreenshot(id: id, radius: Radius.card)
+            AddonDemo(id: id, radius: Radius.card)
             HStack(alignment: .firstTextBaseline) {
                 Text(id.title).font(.title.bold())
                 Spacer()

@@ -232,7 +232,7 @@ enum PwnedPasswords {
     static let enabledKey = "passwordsCheckLeaks"
     private static let session = URLSession(configuration: .ephemeral)
 
-    /// nil when the service can't be reached
+    /// nil when the service can't be reached or its reply doesn't parse
     static func count(for password: String) async -> Int? {
         let hash = Insecure.SHA1.hash(data: Data(password.utf8)).map { String(format: "%02X", $0) }.joined()
         var request = URLRequest(url: URL(string: "https://api.pwnedpasswords.com/range/" + hash.prefix(5))!)
@@ -243,13 +243,17 @@ enum PwnedPasswords {
         return count(of: String(hash.dropFirst(5)), in: String(decoding: data, as: UTF8.self))
     }
 
-    /// the count beside `suffix` in a range response's `SUFFIX:COUNT` lines; padding lines say 0
-    static func count(of suffix: String, in body: String) -> Int {
-        for line in body.split(whereSeparator: \.isNewline) {
+    /// the count beside `suffix` in a range response's `SUFFIX:COUNT` lines, 0 when it isn't listed;
+    /// nil when any line isn't one, as a captive portal's page isn't
+    static func count(of suffix: String, in body: String) -> Int? {
+        let lines = body.split(whereSeparator: \.isNewline)
+        var count = 0
+        for line in lines {
             let parts = line.split(separator: ":")
-            if parts.count == 2, parts[0] == suffix { return Int(parts[1]) ?? 0 }
+            guard parts.count == 2, let n = Int(parts[1]) else { return nil }
+            if parts[0] == suffix { count = n }
         }
-        return 0
+        return lines.isEmpty ? nil : count
     }
 }
 

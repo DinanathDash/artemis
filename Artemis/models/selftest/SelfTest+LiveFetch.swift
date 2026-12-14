@@ -241,24 +241,31 @@ extension SelfTest {
             await source.load(in: scout.currentSpace), await source.load(in: space, maxAge: 60),
             await LiveSource.history(host: "selftest.example").load(in: space),
         ]
-        let discoveredLocked = await Feeds.discover(from: url("/page.html"), in: space)
+        let discoveredLocked = try? await Feeds.discover(from: url("/page.html"), in: space)
         space.requiresUnlock = wasLocked
         incognito.windowWillClose()
         scout.windowWillClose()
         record(
             "live sources: an incognito, Scout, locked or unlisted space is refused before anything is read",
-            lockedNow && refused.allSatisfy { liveFailure($0) == .refused } && discoveredLocked.isEmpty
+            lockedNow && refused.allSatisfy { liveFailure($0) == .refused } && discoveredLocked?.isEmpty == true
                 && server.heads.count == before,
             refused.map(describe).joined(separator: "; "))
 
-        let viaLink = await Feeds.discover(from: url("/page.html"), in: space)
-        let viaPath = await Feeds.discover(from: url("/bare.html"), in: space)
-        let itself = await Feeds.discover(from: url("/feed.xml"), in: space)
+        let viaLink = (try? await Feeds.discover(from: url("/page.html"), in: space)) ?? []
+        let viaPath = (try? await Feeds.discover(from: url("/bare.html"), in: space)) ?? []
+        let itself = (try? await Feeds.discover(from: url("/feed.xml"), in: space)) ?? []
         record(
             "feeds: discovery finds a declared feed, else one at a common path, else the page is the feed",
             viaLink.map { $0.url } == [url("/feed.xml")] && viaLink.first?.title == "Loopback"
                 && viaPath.map { $0.url } == [url("/feed.xml")] && itself.map { $0.url } == [url("/feed.xml")],
             "\(viaLink.map { $0.url }) \(viaPath.map { $0.url }) \(itself.map { $0.url })")
+        let missing = LiveFolderDraft(page: url("/missing.html")), closedPort = LiveFolderDraft(page: URL(string: "http://127.0.0.1:1/")!)
+        await missing.find(in: space)
+        await closedPort.find(in: space)
+        record(
+            "feeds: an address that won't load says so, not that no feed is there",
+            missing.isUnreachable && closedPort.isUnreachable && missing.chosen == nil,
+            "missing \(missing.isUnreachable) \(missing.found?.count ?? -1), closed port \(closedPort.isUnreachable) \(closedPort.found?.count ?? -1)")
         await forgetTestCookies()
     }
 }

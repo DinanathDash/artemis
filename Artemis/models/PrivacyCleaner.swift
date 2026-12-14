@@ -72,16 +72,24 @@ enum PrivacyCleaner {
         WKWebsiteDataTypeFetchCache,
     ]
 
+    /// the line under Clear once a clear that left `failed` behind has run
+    static func outcome(of failed: ClearTargets, at date: Date) -> String {
+        failed.isEmpty ? "Cleared \(date.formatted(date: .omitted, time: .shortened))." : "Couldn't clear page text. Try again."
+    }
+
+    /// the targets that couldn't be cleared
+    @discardableResult
     static func clear(
         _ targets: ClearTargets, range: ClearRange, in profile: Profile, manager: TabManager
-    ) async {
+    ) async -> ClearTargets {
         let since = range.since
+        var failed: ClearTargets = []
         SpotlightIndex.forget(.profile(profile.id))
         LiveSource.forget(profile.id)
 
         if targets.contains(.history) {
             profile.history.clear(since: since)
-            await Intelligence.shared.reset()
+            await Addons.intelligence?.reset()
             // the recently closed stack names pages too; a space since deleted counts as this profile's
             func isCleared(_ space: UUID, _ closedAt: Date) -> Bool {
                 closedAt >= since && (manager.spaces.first { $0.id == space }?.profileID ?? profile.id) == profile.id
@@ -95,12 +103,9 @@ enum PrivacyCleaner {
                 manager.clearAllUndo()
                 profile.inputHistory.clear()
                 TabNameStore.shared.clearAllGenerated()
-                for tab in profile.essentials { tab.forgetSessionHistory() }
-                for space in manager.spaces where space.profileID == profile.id {
-                    for tab in space.tabs {
-                        tab.forgetSessionHistory()
-                        TabStateStore.remove(tab.id, immediately: true)
-                    }
+                for tab in profile.essentials + manager.spaces.filter({ $0.profileID == profile.id }).flatMap(\.tabs) {
+                    tab.forgetSessionHistory()
+                    TabStateStore.remove(tab.id, immediately: true)
                 }
             }
         }
@@ -115,17 +120,19 @@ enum PrivacyCleaner {
             profile.forgetSites()
             profile.certificateTrust.forgetAll()
         }
-        if targets.contains(.pageText) { await profile.pageIndex.clear(since: since) }
+        // the page text is what those visits said, and the command bar lists it as history
+        if !targets.isDisjoint(with: [.history, .pageText]), await !profile.pageIndex.clear(since: since) { failed.insert(.pageText) }
         if targets.contains(.autofill) { AutofillStore.shared.deleteAll(in: profile.id, since: since) }
         if targets.contains(.agentChats) { AgentChats.shared.delete(since: since, in: profile) }
 
         var types: Set<String> = []
         if targets.contains(.siteData) { types.formUnion(storageTypes) }
         if targets.contains(.cache) { types.formUnion(cacheTypes) }
-        guard !types.isEmpty else { return }
+        guard !types.isEmpty else { return failed }
 
         await profile.dataStore.removeData(ofTypes: types, modifiedSince: since)
         debugLog("privacy: cleared \(types.count) data types since \(since) in \(profile.name)")
+        return failed
     }
 
     /// how many sites hold data in a profile's jar. a count, not a size: WebKit

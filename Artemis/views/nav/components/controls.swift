@@ -12,6 +12,8 @@ struct NavigationControls: View {
     @Environment(TabManager.self) private var tabManager
     var isCompact = false
     var onToggleSidebar: (() -> Void)? = nil
+    @State private var backMenu = HistoryMenu(forward: false)
+    @State private var forwardMenu = HistoryMenu(forward: true)
 
     var body: some View {
         let tab = tabManager.unlockedContentTab
@@ -39,8 +41,9 @@ struct NavigationControls: View {
             "chevron.left", size: 14, weight: .semibold, boxSize: SidebarMetrics.glassSide,
             enabled: tab?.canGoBack == true
         ) {
-            tab?.goBack()
+            if !backMenu.takeHeld() { tab?.goBack() }
         }
+        .historyMenu(backMenu, tab: tab)
         .tooltip("Back", keys: ["⌘", "["])
     }
 
@@ -49,8 +52,9 @@ struct NavigationControls: View {
             "chevron.right", size: 14, weight: .semibold, boxSize: SidebarMetrics.glassSide,
             enabled: tab?.canGoForward == true
         ) {
-            tab?.goForward()
+            if !forwardMenu.takeHeld() { tab?.goForward() }
         }
+        .historyMenu(forwardMenu, tab: tab)
         .tooltip("Forward", keys: ["⌘", "]"])
     }
 
@@ -117,6 +121,7 @@ struct HoverIconButton<Icon: View>: View {
     private let boxSize: CGFloat
     private let enabled: Bool
     private let standalone: Bool
+    private let inRow: Bool
     private let action: () -> Void
     private let icon: Icon
     @State private var isHovering = false
@@ -127,6 +132,7 @@ struct HoverIconButton<Icon: View>: View {
         boxSize: CGFloat = 28,
         enabled: Bool = true,
         standalone: Bool = false,
+        inRow: Bool = false,
         action: @escaping () -> Void,
         @ViewBuilder icon: () -> Icon
     ) {
@@ -135,6 +141,7 @@ struct HoverIconButton<Icon: View>: View {
         self.boxSize = boxSize
         self.enabled = enabled
         self.standalone = standalone
+        self.inRow = inRow
         self.action = action
         self.icon = icon()
     }
@@ -146,10 +153,12 @@ struct HoverIconButton<Icon: View>: View {
         boxSize: CGFloat = 28,
         enabled: Bool = true,
         standalone: Bool = false,
+        inRow: Bool = false,
         action: @escaping () -> Void
     ) where Icon == Image {
         self.init(
-            size: size, weight: weight, boxSize: boxSize, enabled: enabled, standalone: standalone, action: action
+            size: size, weight: weight, boxSize: boxSize, enabled: enabled, standalone: standalone, inRow: inRow,
+            action: action
         ) {
             Image(systemName: systemName)
         }
@@ -160,7 +169,7 @@ struct HoverIconButton<Icon: View>: View {
             icon
                 .font(.system(size: size, weight: weight))
                 .modifier(ChromeButtonFace(
-                    isHovering: isHovering, enabled: enabled, standalone: standalone, boxSize: boxSize))
+                    isHovering: isHovering, enabled: enabled, standalone: standalone, boxSize: boxSize, inRow: inRow))
         }
         .buttonStyle(.plain)
         .disabled(!enabled)
@@ -171,18 +180,33 @@ struct HoverIconButton<Icon: View>: View {
 }
 
 /// "–" and "✕" as two bars sized for a 13pt semibold glyph: stacked flat they
-/// read as the minus, turned ±45° they cross
+/// read as the minus, turned ±45° they cross. one path, so where they overlap takes the ink once
 struct MinusCrossGlyph: View {
     let isCross: Bool
 
     var body: some View {
-        ZStack {
-            ForEach([45.0, -45.0], id: \.self) { angle in
-                Capsule()
-                    .frame(width: isCross ? 11.5 : 9.5, height: 1.75)
-                    .rotationEffect(.degrees(isCross ? angle : 0))
-            }
+        Bars(angle: isCross ? .pi / 4 : 0, length: isCross ? 11.5 : 9.5)
+            .frame(width: 12, height: 1.75)
+            .animation(Motion.pop, value: isCross)
+    }
+
+    private struct Bars: Shape {
+        var angle: CGFloat
+        var length: CGFloat
+
+        var animatableData: AnimatablePair<CGFloat, CGFloat> {
+            get { AnimatablePair(angle, length) }
+            set { (angle, length) = (newValue.first, newValue.second) }
         }
-        .animation(Motion.pop, value: isCross)
+
+        func path(in rect: CGRect) -> Path {
+            let bar = Capsule().path(in: CGRect(x: rect.midX - length / 2, y: rect.minY, width: length, height: rect.height))
+            var path = Path()
+            for turn in [angle, -angle] {
+                path.addPath(bar.applying(
+                    CGAffineTransform(translationX: rect.midX, y: rect.midY).rotated(by: turn).translatedBy(x: -rect.midX, y: -rect.midY)))
+            }
+            return path
+        }
     }
 }

@@ -110,12 +110,17 @@ extension SelfTest {
             crossOrigin.0 == .cancelAuthenticationChallenge && tab.pendingDialog == nil, "\(crossOrigin.0)")
 
         // a link's load the server challenges: the pill names who asks, not the page still shown
-        _ = try? await tab.webView.evaluateJavaScript("location = 'https://192.0.2.1:81/'")
-        await settle { tab.webView.url?.host() == "192.0.2.1" }
-        guard tab.webView.url?.host() == "192.0.2.1" else {
-            tab.stopLoading()
-            return note("auth: skipped the pending-load sign-in; the load ended at once")
+        func followChallengedLink() async -> Bool {
+            _ = try? await tab.webView.evaluateJavaScript("location = 'https://192.0.2.1:81/'")
+            await settle { tab.webView.url?.host() == "192.0.2.1" }
+            guard tab.webView.url?.host() == "192.0.2.1" else {
+                tab.stopLoading()
+                note("auth: skipped the pending-load sign-in; the load ended at once")
+                return false
+            }
+            return true
         }
+        guard await followChallengedLink() else { return }
         async let pending = ask(NSURLAuthenticationMethodHTTPBasic, host: "192.0.2.1", port: 81)
         await settle { tab.pendingDialog != nil }
         record(
@@ -126,10 +131,38 @@ extension SelfTest {
             "auth: and its prompt names the port when it isn't the scheme's",
             tab.pendingDialog?.host == "192.0.2.1:81", tab.pendingDialog?.host ?? "no login")
         record("auth: and covers the page it has yet to replace", tab.pendingDialog?.hidesPage == true)
-        tab.answerDialog(false)
+        tab.webView.loadHTMLString("<html></html>", baseURL: URL(string: "https://router.selftest.example/"))
+        await settle { tab.pendingDialog == nil && !tab.isLoading }
+        record(
+            "auth: a new load takes the old load's sign-in down",
+            tab.pendingDialog == nil && UrlField.displayText(for: tab) != "192.0.2.1:81", UrlField.displayText(for: tab))
+        if tab.pendingDialog != nil { tab.answerDialog(false) }
         _ = await pending
+
+        guard await followChallengedLink() else { return }
+        async let stopped = ask(NSURLAuthenticationMethodHTTPBasic, host: "192.0.2.1", port: 81)
+        await settle { tab.pendingDialog != nil }
+        let raisedBeforeStop = tab.pendingDialog?.hidesPage == true
         tab.stopLoading()
-        record("auth: cancelling puts the pill back", UrlField.displayText(for: tab) == "router.selftest.example")
+        let stopTookItDown = tab.pendingDialog == nil
+        if !stopTookItDown { tab.answerDialog(false) }
+        let stopAnswer = await stopped
+        record(
+            "auth: Stop takes a pending load's sign-in down and cancels it",
+            raisedBeforeStop && stopTookItDown && stopAnswer.0 == .cancelAuthenticationChallenge,
+            "raised \(raisedBeforeStop), down \(stopTookItDown), \(stopAnswer.0)")
+
+        guard await followChallengedLink() else { return }
+        async let cancelling = ask(NSURLAuthenticationMethodHTTPBasic, host: "192.0.2.1", port: 81)
+        await settle { tab.pendingDialog != nil }
+        let raisedBeforeCancel = UrlField.displayText(for: tab) == "192.0.2.1:81"
+        tab.answerDialog(false)
+        _ = await cancelling
+        let pillAfterCancel = UrlField.displayText(for: tab)
+        tab.stopLoading()
+        record(
+            "auth: cancelling puts the pill back",
+            raisedBeforeCancel && pillAfterCancel == "router.selftest.example", pillAfterCancel)
     }
 }
 #endif

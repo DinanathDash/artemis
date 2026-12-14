@@ -41,10 +41,15 @@ def surface_problem(state):
     if not state:
         return None
     if state.get("error"):
-        return state["error"]
+        # it closed itself for a site tab it brought forward, as it does in Chrome
+        return None if state.get("handoff", "").startswith("http") else state["error"]
     text = (state.get("text") or "").strip()
-    if state.get("chars", 0) == 0 and state.get("elements", 0) < 30:
-        return "blank"
+    # a closed shadow root's drawing shows only in the snapshot's inks
+    if state.get("chars", 0) == 0 and state.get("elements", 0) < 30 and not state.get("controls"):
+        if state.get("spinners"):
+            return "stuck loading"
+        if state.get("inks", 0) < 4:
+            return "blank"
     if LOADING.match(text):
         return "stuck loading"
     return None
@@ -61,6 +66,19 @@ def status(v):
     if surface_problem(v.get("popup")) or surface_problem(v.get("options")):
         return "ui"
     return "pass"
+
+def reopened(v):
+    return bool((v.get("popup") or {}).get("reopened"))
+
+def report_reopened(rows, before=None):
+    names = sorted((v.get("name") or v["key"])[:40] for v in rows if reopened(v))
+    print(f"popups that needed a second open: {len(names)}" + (": " + ", ".join(names) if names else ""))
+    handed = sorted((v.get("name") or v["key"])[:40] for v in rows if (v.get("popup") or {}).get("handoff"))
+    if handed:
+        print(f"popups that closed for a tab they brought forward: {len(handed)}: " + ", ".join(handed))
+    again = sorted((v.get("name") or v["key"])[:40] for v in rows if reopened(v) and reopened((before or {}).get(v["key"], {})))
+    if again:
+        print("BUG LIST (second open needed two sweeps running): " + ", ".join(again))
 
 def load(file):
     return {v["key"]: v for v in map(json.loads, open(file)) if v.get("key") != "__done__"}
@@ -85,6 +103,7 @@ if "--compare" in sys.argv:
         if delta < 0:
             for e in sorted(set(errors_of(c)) - set(errors_of(b)))[:4]:
                 print("         + " + signature(e))
+    report_reopened(cand.values(), base)
     for k in shared:
         gone, new = set(map(signature, errors_of(base[k]))), set(map(signature, errors_of(cand[k])))
         if new - gone and status(cand[k]) == status(base[k]) != "pass":
@@ -111,6 +130,8 @@ def works(v):
             and not surface_problem(v.get("popup")) and not surface_problem(v.get("options")))
 working = sum(map(works, verdicts))
 print(f"works (loads, background runs, UI renders): {working}/{len(verdicts)} = {working * 100 // max(1, len(verdicts))}%")
+
+report_reopened(verdicts)
 
 groups = collections.defaultdict(set)
 for v in verdicts:

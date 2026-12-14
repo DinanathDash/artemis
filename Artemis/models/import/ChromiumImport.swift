@@ -9,6 +9,7 @@ nonisolated enum ChromiumImport {
         let support = home.appending(path: "Library/Application Support")
         var claimed: Set<String> = [
             support.appending(path: "Arc/User Data").path, home.appending(path: "Library/\(YabImport.chromium)").path,
+            support.appending(path: "Google/Chrome for Testing").path,
         ]
         var found: [ImportedBrowser] = []
         for entry in table {
@@ -19,7 +20,7 @@ nonisolated enum ChromiumImport {
                 found.append(browser(entry, root: root))
             }
         }
-        return found + scan(support, claimed: claimed)
+        return found + scan(support, claimed: claimed, apps: installed(home: home))
     }
 
     static func unlock(_ browser: ImportedBrowser, key: Data) -> ImportedBrowser {
@@ -46,13 +47,15 @@ nonisolated enum ChromiumImport {
         let keychain: [KeychainItem]
         let vendor: Vendor
         let family: Family
+        /// builds that share these roots under another bundle id
+        let aliases: [String]
 
         init(
             _ name: String, _ bundleID: String, _ roots: [String], _ keychain: [KeychainItem],
-            vendor: Vendor = .upstream, family: Family = .chromium
+            vendor: Vendor = .upstream, family: Family = .chromium, aliases: [String] = []
         ) {
             (self.name, self.bundleID, self.roots, self.keychain) = (name, bundleID, roots, keychain)
-            (self.vendor, self.family) = (vendor, family)
+            (self.vendor, self.family, self.aliases) = (vendor, family, aliases)
         }
     }
 
@@ -65,11 +68,18 @@ nonisolated enum ChromiumImport {
         Entry("Chrome Beta", "com.google.Chrome.beta", ["Google/Chrome Beta"], storage("Chrome")),
         Entry("Chrome Dev", "com.google.Chrome.dev", ["Google/Chrome Dev"], storage("Chrome")),
         Entry("Chrome Canary", "com.google.Chrome.canary", ["Google/Chrome Canary"], storage("Chrome")),
-        Entry("Chromium", "org.chromium.Chromium", ["Chromium"], storage("Chromium")),
+        Entry(
+            "Chromium", "org.chromium.Chromium", ["Chromium"], storage("Chromium"),
+            aliases: ["io.ungoogled-software.ungoogled-chromium"]),
         Entry("Brave", "com.brave.Browser", ["BraveSoftware/Brave-Browser"], storage("Brave")),
         Entry("Brave Beta", "com.brave.Browser.beta", ["BraveSoftware/Brave-Browser-Beta"], storage("Brave")),
         Entry("Brave Nightly", "com.brave.Browser.nightly", ["BraveSoftware/Brave-Browser-Nightly"], storage("Brave")),
+        Entry("Brave Dev", "com.brave.Browser.dev", ["BraveSoftware/Brave-Browser-Dev"], storage("Brave")),
         Entry("Brave Origin", "com.brave.Browser.origin", ["BraveSoftware/Brave-Origin"], storage("Brave")),
+        Entry("Brave Origin Beta", "com.brave.Browser.origin.beta", ["BraveSoftware/Brave-Origin-Beta"], storage("Brave")),
+        Entry(
+            "Brave Origin Nightly", "com.brave.Browser.origin.nightly", ["BraveSoftware/Brave-Origin-Nightly"],
+            storage("Brave")),
         Entry("Edge", "com.microsoft.edgemac", ["Microsoft Edge"], storage("Microsoft Edge")),
         Entry("Edge Beta", "com.microsoft.edgemac.Beta", ["Microsoft Edge Beta"], storage("Microsoft Edge")),
         Entry("Edge Dev", "com.microsoft.edgemac.Dev", ["Microsoft Edge Dev"], storage("Microsoft Edge")),
@@ -88,14 +98,16 @@ nonisolated enum ChromiumImport {
         Entry("Opera GX", "com.operasoftware.OperaGX", ["com.operasoftware.OperaGX"], storage("Opera"), vendor: .opera),
         Entry(
             "Opera Air", "com.operasoftware.OperaAir", ["com.operasoftware.OperaAir"], storage("Opera"), vendor: .opera),
-        Entry("Comet", "ai.perplexity.comet", ["Comet", "Perplexity/Comet", "ai.perplexity.comet"], []),
+        Entry("Comet", "ai.perplexity.comet", ["Comet", "Perplexity/Comet", "ai.perplexity.comet"], storage("Comet")),
         Entry(
             "ChatGPT Atlas", "com.openai.atlas", ["com.openai.atlas/browser-data/host", "OpenAI/ChatGPT Atlas"],
             storage("ChatGPT", "Aura")),
         Entry(
             "Helium", "net.imput.helium", ["net.imput.helium"],
             [KeychainItem(service: "Helium Storage Key", account: "Helium")]),
-        Entry("Thorium", "org.chromium.Thorium", ["Thorium"], storage("Chromium")),
+        Entry("Thorium", "org.chromium.Thorium", ["Thorium"], storage("Thorium", "Chromium")),
+        Entry("Wavebox", "io.wavebox.wavebox", ["WaveboxApp"], storage("Wavebox")),
+        Entry("BrowserOS", "com.browseros.BrowserOS", ["BrowserOS"], storage("BrowserOS")),
         Entry("Yandex", "ru.yandex.desktop.yandex-browser", ["Yandex/YandexBrowser"], storage("Yandex")),
         Entry("Whale", "com.naver.Whale", ["Naver/Whale"], storage("Whale")),
         Entry("Dia", "company.thebrowser.dia", ["Dia/User Data"], storage("Dia"), family: .dia),
@@ -108,8 +120,10 @@ nonisolated enum ChromiumImport {
     ]
 
     /// Any other user-data dir up to three folders deep: a `Local State` beside a
-    /// `Default` or `Profile *` folder. Its key is found by name.
-    private static func scan(_ support: URL, claimed: Set<String>) -> [ImportedBrowser] {
+    /// `Default` or `Profile *` folder, named as the app that claims it. Its key is found by name.
+    private static func scan(_ support: URL, claimed: Set<String>, apps: [String: (name: String, bundleID: String)])
+        -> [ImportedBrowser]
+    {
         var found: [ImportedBrowser] = []
         func walk(_ folder: URL, depth: Int) {
             for name in children(folder) {
@@ -120,8 +134,9 @@ nonisolated enum ChromiumImport {
                 let names = children(dir)
                 if names.contains("Local State"), names.contains(where: { $0 == "Default" || $0.hasPrefix("Profile ") }) {
                     let path = String(dir.path.dropFirst(support.path.count + 1))
-                    let label = String(path.prefix { $0 != "/" })
-                    found.append(browser(Entry(label, path, [], []), root: dir))
+                    let app = apps[path]
+                    let label = app?.name ?? String(path.prefix { $0 != "/" })
+                    found.append(browser(Entry(label, app?.bundleID ?? path, [], []), root: dir))
                 } else if depth < 2 {
                     walk(dir, depth: depth + 1)
                 }
@@ -129,6 +144,19 @@ nonisolated enum ChromiumImport {
         }
         walk(support, depth: 0)
         return found
+    }
+
+    /// installed apps by the Application Support path their `CrProductDirName` names
+    private static func installed(home: URL) -> [String: (name: String, bundleID: String)] {
+        var out: [String: (name: String, bundleID: String)] = [:]
+        for app in Importers.apps(home: home) {
+            let info = NSDictionary(contentsOf: app.appending(path: "Contents/Info.plist"))
+            guard let path = info?["CrProductDirName"] as? String, out[path] == nil,
+                let id = info?["CFBundleIdentifier"] as? String
+            else { continue }
+            out[path] = ((info?["CFBundleDisplayName"] ?? info?["CFBundleName"]) as? String ?? app.deletingPathExtension().lastPathComponent, id)
+        }
+        return out
     }
 
     private static func browser(_ entry: Entry, root: URL) -> ImportedBrowser {
@@ -154,11 +182,17 @@ nonisolated enum ChromiumImport {
                 profiles[i].logins = .chromium(logins)
                 profiles[i].loginCount = ChromiumData.loginCount(logins)
             }
+            (profiles[i].searches, profiles[i].addresses, profiles[i].cardCount) = ChromiumData.webData(
+                folder.appending(path: "Web Data"))
+            profiles[i].extensions = ChromiumData.storeExtensions(in: folder)
+            let prefs = json(folder.appending(path: "Preferences"))
+            (profiles[i].permissions, profiles[i].widePermissions) = permissions(prefs)
+            (profiles[i].unblocked, profiles[i].wideUnblocked) = shieldsDown(prefs)
             fill(&profiles[i], entry, card: cards[profiles[i].key] as? [String: Any], key: nil)
         }
         return ImportedBrowser(
             name: entry.name, bundleID: entry.bundleID, family: entry.family, root: root, profiles: profiles,
-            keychain: entry.keychain)
+            keychain: entry.keychain, aliases: entry.aliases)
     }
 
     // MARK: - Profiles
@@ -239,16 +273,18 @@ nonisolated enum ChromiumImport {
 
     /// what `unlock` re-reads; leaves `locked` holding what still needs the key
     private static func fill(_ profile: inout ImportedProfile, _ entry: Entry, card: [String: Any]?, key: Data?) {
-        profile.locked = []
+        (profile.locked, profile.unreadable) = ([], [])
         let namespace = "\(entry.bundleID)/\(profile.key)"
+        let prefs = Importers.read(profile.folder.appending(path: "Preferences"), as: "site settings", unread: &profile.unreadable) {
+            try? JSONSerialization.jsonObject(with: $0)
+        }
         if entry.family == .dia {
-            if let tabs = DiaTabs.read(profile: profile.folder, key: key, namespace: namespace) {
+            if let tabs = DiaTabs.read(profile: profile.folder, key: key, namespace: namespace, unread: &profile.unreadable) {
                 (profile.spaces, profile.favourites) = (tabs.spaces, tabs.favourites)
             } else {
                 profile.locked = [.spaces, .favourites]
             }
         } else {
-            let prefs = json(profile.folder.appending(path: "Preferences"))
             let palette = colors(prefs, card)
             profile.spaces = []
             switch ChromiumSession.pick(profile.folder, .session, key: key) {
@@ -283,7 +319,7 @@ nonisolated enum ChromiumImport {
                 break
             }
         }
-        let read = bookmarks(profile.folder, key: key)
+        let read = bookmarks(profile.folder, key: key, unread: &profile.unreadable)
         profile.bookmarks = read.items
         if read.locked { profile.locked.insert(.bookmarks) }
     }
@@ -450,7 +486,7 @@ nonisolated enum ChromiumImport {
 
     /// (`Bookmarks`, `EncryptedBookmarks2`), then the account pair; the twin is read
     /// only when the cleartext is missing or more than 60 s older
-    private static func bookmarks(_ folder: URL, key: Data?) -> (items: [ImportedItem], locked: Bool) {
+    private static func bookmarks(_ folder: URL, key: Data?, unread: inout [String]) -> (items: [ImportedItem], locked: Bool) {
         var items: [ImportedItem] = []
         var locked = false
         for (clear, twin) in [("Bookmarks", "EncryptedBookmarks2"), ("AccountBookmarks", "EncryptedAccountBookmarks2")] {
@@ -469,6 +505,7 @@ nonisolated enum ChromiumImport {
                 }
                 roots = parse((try? Data(contentsOf: sealed)).flatMap { BrowserKeychain.open($0, key: key) }) ?? roots
             }
+            if roots == nil, exists(plain) || exists(sealed), !unread.contains("bookmarks") { unread.append("bookmarks") }
             for (root, fallback) in [
                 ("bookmark_bar", "Bookmarks Bar"), ("other", "Other Bookmarks"), ("synced", "Mobile Bookmarks"),
             ] {
@@ -496,6 +533,56 @@ nonisolated enum ChromiumImport {
     }
 
     // MARK: - Files
+
+    /// the user's lasting answers; embargoes, policies and extensions keep theirs elsewhere
+    static func permissions(_ prefs: Any?) -> ([String: [SitePermission: Bool]], wide: Int) {
+        let kinds: [String: SitePermission] = [
+            "media_stream_camera": .camera, "media_stream_mic": .microphone, "geolocation": .location,
+            "notifications": .notifications, "automatic_downloads": .downloads,
+        ]
+        let exceptions = value(prefs, "profile.content_settings.exceptions") as? [String: Any] ?? [:]
+        var answers: [String: [SitePermission: Bool]] = [:], wide = 0
+        for (type, kind) in kinds {
+            for (pattern, entry) in exceptions[type] as? [String: Any] ?? [:] {
+                guard let entry = entry as? [String: Any], let setting = entry["setting"] as? Int, setting == 1 || setting == 2,
+                    (entry["expiration"] as? String ?? "0") == "0", (entry["session_model"] as? Int ?? 0) == 0
+                else { continue }
+                guard let origin = origin(pattern) else {
+                    wide += 1
+                    continue
+                }
+                answers[origin, default: [:]][kind] = setting == 1
+            }
+        }
+        return (answers, wide)
+    }
+
+    /// Shields down is a block of `braveShields`; its own panel writes `host,*`, site settings `https://host:443,*`
+    static func shieldsDown(_ prefs: Any?) -> ([String], wide: Int) {
+        let entries = value(prefs, "profile.content_settings.exceptions.braveShields") as? [String: Any] ?? [:]
+        var hosts: [String] = [], wide = 0
+        for (pattern, entry) in entries where (entry as? [String: Any])?["setting"] as? Int == 2 {
+            let parts = pattern.split(separator: ",", omittingEmptySubsequences: false)
+            var host = Substring(parts[0])
+            if let scheme = host.range(of: "://") { host = host[scheme.upperBound...] }
+            host = host.prefix { $0 != ":" && $0 != "/" }
+            if parts.count <= 2, parts.count == 1 || parts[1] == "*", !host.isEmpty, !host.contains("*"), !host.contains("[") {
+                hosts.append(host.lowercased())
+            } else {
+                wide += 1
+            }
+        }
+        return (hosts.sorted(), wide)
+    }
+
+    /// `https://host:443,*` → `https://host`; nil for a pattern covering more than one origin
+    private static func origin(_ pattern: String) -> String? {
+        let parts = pattern.split(separator: ",", omittingEmptySubsequences: false)
+        guard parts.count <= 2, parts.count == 1 || parts[1] == "*", !pattern.contains("[*.]"),
+            let url = URL(string: String(parts[0])), ["http", "https"].contains(url.scheme), url.host()?.contains("*") == false
+        else { return nil }
+        return SitePermissionStore.originString(url)
+    }
 
     private static func json(_ file: URL) -> Any? {
         (try? Data(contentsOf: file)).flatMap { try? JSONSerialization.jsonObject(with: $0) }

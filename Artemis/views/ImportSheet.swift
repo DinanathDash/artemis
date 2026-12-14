@@ -15,7 +15,8 @@ struct ImportSheet: View {
             case .choosing: chooser
             case .working(let step): progress(step)
             case .done(let landed): summary(landed)
-            case .failed(let reason): failure(reason)
+            case .refused: refused
+            case .reviewing: review
             }
         }
         .padding(18)
@@ -31,7 +32,15 @@ struct ImportSheet: View {
         Text("Import from Another Browser")
             .font(.title3.weight(.semibold))
 
-        if model.browsers.isEmpty {
+        if model.looking, model.browsers.isEmpty {
+            HStack(spacing: 8) {
+                ProgressView().controlSize(.small)
+                Text("Looking for browsers…")
+                    .font(.callout)
+                    .foregroundStyle(.primary.opacity(0.6))
+            }
+            .padding(8)
+        } else if model.browsers.isEmpty {
             note("No other browser's data was found on this Mac.")
         } else {
             ScrollView {
@@ -44,6 +53,22 @@ struct ImportSheet: View {
             .frame(maxHeight: 160)
             .fixedSize(horizontal: false, vertical: true)
         }
+        Button { model.importBookmarksFile(into: tabManager) } label: {
+            HStack(spacing: 10) {
+                Image(systemName: "doc.text")
+                    .font(.system(size: 15))
+                    .foregroundStyle(.primary.opacity(0.6))
+                    .frame(width: 20, height: 20)
+                Text("Bookmarks File…")
+                    .font(.system(size: 13))
+                Spacer(minLength: 0)
+            }
+            .padding(.vertical, 5)
+            .padding(.horizontal, 8)
+            .contentShape(RoundedRectangle(cornerRadius: Radius.field, style: .continuous))
+        }
+        .buttonStyle(.plain)
+        .disabled(model.reading || model.looking)
 
         if let browser = model.browser {
             Divider()
@@ -83,17 +108,24 @@ struct ImportSheet: View {
             note(
                 "Nothing in \(browser.name) changes."
                     + (model.available.contains(.passwords)
-                        ? " A password saved here for the same site and username takes \(browser.name)'s." : ""))
+                        ? " A password already saved here is kept unless \(browser.name)'s is newer." : ""))
             VStack(spacing: 2) {
                 ForEach(browser.profiles, id: \.id) { profile in
                     profileRow(profile, alone: browser.profiles.count == 1)
                 }
             }
             categories(browser)
+            let fresh = browser.profiles.filter { profile in
+                model.included.contains(profile.id) && model.destinations[profile.id] == profile.id
+                    && !tabManager.profiles.contains { $0.id == profile.id }
+            }
+            if !fresh.isEmpty {
+                note("\(fresh.map(\.name).formatted(.list(type: .and))) will be new \(fresh.count == 1 ? "profile" : "profiles") here.")
+            }
             if model.needsKey {
                 note(
-                    "macOS will ask for \(browser.name)'s key to read what it keeps sealed."
-                        + (model.loginsFile ? " The password file is plain text, so delete it once it's imported." : ""))
+                    "macOS will ask for your Mac's password so Artemis can read \(browser.name)'s "
+                        + "\(model.keyed.formatted(.list(type: .and))). Choose Allow.")
             }
         }
     }
@@ -180,15 +212,18 @@ struct ImportSheet: View {
             set: { model.destinations[profile.id] = $0 })
     }
 
-    /// "3 spaces · 41 tabs · 6 folders", or what else the profile has
-    private static func contents(_ profile: ImportedProfile) -> String {
+    /// "3 spaces · 41 tabs · 6 folders", or what else the profile has, and what of it couldn't be read
+    static func contents(_ profile: ImportedProfile) -> String {
         let (tabs, folders) = tally(profile.spaces.flatMap { $0.pinned + $0.today })
         var parts: [String] = []
         if !profile.spaces.isEmpty { parts.append(ImportModel.count(profile.spaces.count, "space")) }
         if tabs > 0 { parts.append(ImportModel.count(tabs, "tab")) }
         if folders > 0 { parts.append(ImportModel.count(folders, "folder")) }
         if parts.isEmpty, profile.historyCount > 0 { parts.append(ImportModel.count(profile.historyCount, "page")) }
-        if !profile.locked.isEmpty { parts.append("sealed") }
+        if !profile.locked.isEmpty { parts.append(parts.isEmpty ? "Readable once macOS allows it" : "more once macOS allows it") }
+        if !profile.unreadable.isEmpty {
+            parts.append((parts.isEmpty ? "Couldn't" : "couldn't") + " read " + profile.unreadable.formatted(.list(type: .and)))
+        }
         return parts.isEmpty ? "Nothing to import" : parts.joined(separator: " · ")
     }
 
@@ -213,7 +248,8 @@ struct ImportSheet: View {
     private func categories(_ browser: ImportedBrowser) -> some View {
         let available = model.available
         if available.isEmpty, browser.wall == nil {
-            note("Nothing to import from the profiles chosen.")
+            let unreadable = model.chosen.flatMap(\.unreadable).reduce(into: [String]()) { if !$0.contains($1) { $0.append($1) } }
+            note(unreadable.isEmpty ? "Nothing to import from the profiles chosen." : "Couldn't read \(unreadable.formatted(.list(type: .and))).")
         }
         VStack(spacing: 2) {
             ForEach(available, id: \.self) { category in
@@ -221,16 +257,9 @@ struct ImportSheet: View {
                     passwordFile
                 } else {
                     ImportChoice(
-                        Self.symbol(category), Self.title(category), detail(category, of: browser),
+                        Self.symbol(category), category.title, detail(category, of: browser),
                         isOn: selected(category))
                 }
-            }
-            if model.selection.contains(.passwords), model.chosen.contains(where: {
-                if case .chromium = $0.logins { true } else { false }
-            }) {
-                ImportChoice(
-                    "doc.text", "Also save a plain-text file", "A CSV in Downloads for another password manager",
-                    isOn: Bindable(model).loginsFile)
             }
         }
     }
@@ -243,7 +272,7 @@ struct ImportSheet: View {
 
     private func detail(_ category: ImportCategory, of browser: ImportedBrowser) -> String {
         let profiles = model.chosen
-        let sealed = "Needs \(browser.name)'s key"
+        let sealed = "Readable once macOS allows it"
         func sum(_ value: (ImportedProfile) -> Int) -> Int { profiles.reduce(0) { $0 + value($1) } }
         switch category {
         case .spaces:
@@ -271,20 +300,21 @@ struct ImportSheet: View {
         case .passwords:
             let logins = sum(\.loginCount)
             return logins > 0 ? "\(ImportModel.count(logins, "login")), into Artemis Passwords" : "Into Artemis Passwords"
+        case .searches:
+            return "\(ImportModel.count(sum { $0.searches.count }, "site search")) you made, by keyword"
+        case .addresses:
+            return "\(ImportModel.count(sum { $0.addresses.count }, "address")) for AutoFill"
+        case .cards:
+            return "\(ImportModel.count(sum(\.cardCount), "card")) for AutoFill"
+        case .permissions:
+            return "\(ImportModel.count(Set(profiles.flatMap(\.permissions.keys)).count, "site")): refusals stay, the rest ask again"
+        case .unblocked:
+            return "\(ImportModel.count(Set(profiles.flatMap(\.unblocked).map(ContentBlocker.site(of:))).count, "site")) where you turned \(browser.name)'s blocking off"
+        case .extensions:
+            return "\(ImportModel.count(sum { $0.extensions.count }, "extension")), as links to add them here"
         }
     }
 
-    private static func title(_ category: ImportCategory) -> String {
-        switch category {
-        case .spaces: "Spaces & tabs"
-        case .favourites: "Favourites"
-        case .bookmarks: "Bookmarks"
-        case .archive: "Archive"
-        case .history: "History"
-        case .cookies: "Cookies"
-        case .passwords: "Passwords"
-        }
-    }
 
     private static func symbol(_ category: ImportCategory) -> String {
         switch category {
@@ -295,6 +325,12 @@ struct ImportSheet: View {
         case .history: "clock.arrow.circlepath"
         case .cookies: "person.badge.key"
         case .passwords: "key"
+        case .searches: "magnifyingglass"
+        case .addresses: "person.text.rectangle"
+        case .cards: "creditcard"
+        case .permissions: "hand.raised"
+        case .unblocked: "shield.slash"
+        case .extensions: "puzzlepiece.extension"
         }
     }
 
@@ -334,6 +370,7 @@ struct ImportSheet: View {
             note("\(browser.name)'s data needs Full Disk Access. You can also choose the file its File menu exports.")
             HStack(spacing: 8) {
                 Button("Open Privacy Settings") { Self.openPrivacy("Privacy_AllFiles") }
+                Button("Check Again") { model.readLive() }
                 Button("Choose Exported File…") { model.chooseExport() }
             }
             .controlSize(.small)
@@ -351,6 +388,11 @@ struct ImportSheet: View {
         case .noReply:
             note("\(browser.name) didn't answer. Try again in a moment.")
             Button("Try Again") { model.readLive() }
+                .controlSize(.small)
+                .padding(.horizontal, 8)
+        case .exportOnly:
+            note("\(browser.name) keeps its data sealed. In \(browser.name), choose File > Export > Bookmarks, then choose that file.")
+            Button("Choose Bookmarks File…") { model.chooseBookmarksFile() }
                 .controlSize(.small)
                 .padding(.horizontal, 8)
         case .automationDenied:
@@ -389,33 +431,36 @@ struct ImportSheet: View {
     private func progress(_ step: String) -> some View {
         Text("Importing from \(model.browser?.name ?? "another browser")")
             .font(.title3.weight(.semibold))
+        lines(model.landed)
         HStack(spacing: 8) {
-            ProgressView().controlSize(.small)
-            Text(step)
+            ProgressView(value: model.progress).progressViewStyle(.circular).controlSize(.small)
+            Text(model.stopping ? "Stopping…" : step)
                 .font(.callout)
                 .foregroundStyle(.primary.opacity(0.6))
+            Spacer()
+            Button("Stop") { model.stop() }
+                .buttonStyle(.glass)
+                .buttonBorderShape(.capsule)
+                .controlSize(.large)
+                .keyboardShortcut(.cancelAction)
+                .disabled(model.stopping)
         }
-        .padding(.vertical, 6)
+        .padding(.vertical, 2)
     }
 
     @ViewBuilder
-    private func summary(_ landed: [String]) -> some View {
-        Text("Imported")
+    private func summary(_ landed: [ImportModel.Line]) -> some View {
+        let brought = landed.contains { if case .ok = $0 { true } else { false } }
+        Text(model.tookBack ? "Removed" : landed.allSatisfy(\.isOK) ? "Imported" : brought ? "Partly imported" : "Nothing imported")
             .font(.title3.weight(.semibold))
-        VStack(alignment: .leading, spacing: 4) {
-            ForEach(landed, id: \.self) { line in
-                HStack(alignment: .top, spacing: 8) {
-                    Image(systemName: "checkmark")
-                        .font(.caption.weight(.semibold))
-                        .foregroundStyle(Color.accentColor)
-                        .padding(.top, 3)
-                    Text(line)
-                        .font(.callout)
-                        .fixedSize(horizontal: false, vertical: true)
-                }
-            }
-        }
+        lines(landed)
         HStack {
+            if model.canTakeBack {
+                Button("Remove What Was Imported…") { Task { await model.reviewTakeBack(in: tabManager) } }
+                    .buttonStyle(.glass)
+                    .buttonBorderShape(.capsule)
+                    .controlSize(.large)
+            }
             Spacer()
             capsule("Done", enabled: true) { model.cancel(in: tabManager) }
         }
@@ -423,16 +468,99 @@ struct ImportSheet: View {
     }
 
     @ViewBuilder
-    private func failure(_ reason: String) -> some View {
-        Text("Import stopped")
+    private var review: some View {
+        let going = model.removal?.going ?? []
+        let staying = model.removal?.staying ?? []
+        let rows = Self.rows(going) + (staying.isEmpty ? [] : [(text: "Staying", header: true)] + Self.rows(staying))
+        Text(
+            going.isEmpty ? "Nothing left to remove"
+                : model.removal?.changed == true ? "Some of it changed just now. Remove the rest?"
+                : "Remove what came in from \(model.receipt?.source ?? "the import")?")
             .font(.title3.weight(.semibold))
-        Text(reason)
+            .fixedSize(horizontal: false, vertical: true)
+        ScrollView {
+            LazyVStack(alignment: .leading, spacing: 3) {
+                ForEach(Array(rows.enumerated()), id: \.offset) { _, row in
+                    Text(row.text)
+                        .font(row.header ? .callout.weight(.semibold) : .callout)
+                        .foregroundStyle(row.header ? .primary : .secondary)
+                        .lineLimit(1)
+                        .truncationMode(.middle)
+                        .padding(.top, row.header ? 6 : 0)
+                        .accessibilityAddTraits(row.header ? .isHeader : [])
+                }
+            }
+        }
+        .frame(maxHeight: 360)
+        .fixedSize(horizontal: false, vertical: true)
+        HStack {
+            Button("Cancel") { model.cancelTakeBack() }
+                .buttonStyle(.glass)
+                .buttonBorderShape(.capsule)
+                .controlSize(.large)
+                .keyboardShortcut(.cancelAction)
+            Spacer()
+            capsule("Remove", enabled: !going.isEmpty) { Task { await model.takeBack(in: tabManager) } }
+        }
+        .padding(.top, 2)
+    }
+
+    private static func rows(_ groups: [(kind: String, names: [String])]) -> [(text: String, header: Bool)] {
+        groups.flatMap { group -> [(text: String, header: Bool)] in
+            [(text: "\(group.kind) (\(group.names.count))", header: true)] + group.names.map { (text: $0, header: false) }
+        }
+    }
+
+    private func lines(_ landed: [ImportModel.Line]) -> some View {
+        VStack(alignment: .leading, spacing: 4) {
+            ForEach(Array(landed.map(Self.look).enumerated()), id: \.offset) { _, look in
+                HStack(alignment: .top, spacing: 8) {
+                    Image(systemName: look.symbol)
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(look.tint)
+                        .frame(width: 14)
+                        .padding(.top, 3)
+                        .accessibilityLabel(look.status)
+                    Text(look.text)
+                        .font(.callout)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+                .accessibilityElement(children: .combine)
+            }
+        }
+    }
+
+    private static func look(_ line: ImportModel.Line) -> (symbol: String, tint: Color, status: String, text: String) {
+        switch line {
+        case .ok(let text): ("checkmark", .accentColor, "Done", text)
+        case .note(let text): ("info.circle", .secondary, "Note", text)
+        case .warning(let text): ("exclamationmark.triangle.fill", .orange, "Warning", text)
+        case .failed(let text): ("xmark.circle.fill", .red, "Failed", text)
+        }
+    }
+
+    @ViewBuilder
+    private var refused: some View {
+        let name = model.browser?.name ?? "The browser"
+        Text("\(name)'s \(model.keyed.formatted(.list(type: .and))) need its key")
+            .font(.title3.weight(.semibold))
+            .fixedSize(horizontal: false, vertical: true)
+        Text("macOS asked for the key and didn't get it. Try again and choose Allow, or import everything else now.")
             .font(.callout)
             .foregroundStyle(.primary.opacity(0.6))
             .fixedSize(horizontal: false, vertical: true)
         HStack {
+            Button("Back") { model.phase = .choosing }
+                .buttonStyle(.glass)
+                .buttonBorderShape(.capsule)
+                .controlSize(.large)
+                .keyboardShortcut(.cancelAction)
             Spacer()
-            capsule("Close", enabled: true) { model.cancel(in: tabManager) }
+            Button("Import Without Them") { model.run(into: tabManager, withoutKey: true) }
+                .buttonStyle(.glass)
+                .buttonBorderShape(.capsule)
+                .controlSize(.large)
+            capsule("Try Again", enabled: true) { model.run(into: tabManager) }
         }
         .padding(.top, 2)
     }
@@ -489,5 +617,25 @@ struct ImportChoice: View {
                 .fill(.primary.opacity(isOn ? 0.06 : 0)))
         .accessibilityLabel(title)
         .accessibilityHint(detail)
+    }
+}
+
+extension ImportCategory {
+    var title: String {
+        switch self {
+        case .spaces: "Spaces & tabs"
+        case .favourites: "Favourites"
+        case .bookmarks: "Bookmarks"
+        case .archive: "Archive"
+        case .history: "History"
+        case .cookies: "Cookies"
+        case .passwords: "Passwords"
+        case .searches: "Site searches"
+        case .addresses: "Addresses"
+        case .cards: "Cards"
+        case .permissions: "Site permissions"
+        case .unblocked: "Sites with blocking off"
+        case .extensions: "Extensions"
+        }
     }
 }

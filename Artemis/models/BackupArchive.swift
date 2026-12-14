@@ -69,7 +69,8 @@ enum BackupIO {
         var preferences = true
     }
 
-    static func export(from manager: TabManager) {
+    static func export(from manager: TabManager) async {
+        guard await mayExport() else { return }
         let panel = NSSavePanel()
         panel.nameFieldStringValue = "Artemis \(Date().formatted(date: .numeric, time: .omitted)).\(fileExtension)"
         panel.allowedContentTypes = [.json]
@@ -87,6 +88,12 @@ enum BackupIO {
         } catch {
             alert("The backup couldn't be saved.", error)
         }
+    }
+
+    /// a backup lists every space's tabs, so while any space is locked only the owner may take one
+    static func mayExport() async -> Bool {
+        if SpaceLock.shared.lockedIDs.isEmpty { return true }
+        return await OwnerUnlock.check("export a backup of your locked spaces")
     }
 
     /// read a backup file the user picks; nil if they cancel or it can't be read, which they're told

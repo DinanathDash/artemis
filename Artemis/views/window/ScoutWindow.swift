@@ -47,10 +47,10 @@ enum ScoutWindow {
     /// `window.open`: the web view must come back synchronously and already belong
     /// to a window, so the window is built around it and WebKit drives the load
     static func openPopup(
-        configuration: WKWebViewConfiguration, features: WKWindowFeatures
+        configuration: WKWebViewConfiguration, features: WKWindowFeatures, like opener: Space? = nil
     ) -> WKWebView? {
         let manager = TabManager(kind: .scout)
-        let tab = manager.openScoutSpace(adopting: configuration)
+        let tab = manager.openScoutSpace(like: opener, adopting: configuration)
         present(manager, size: popupSize(features), centred: false, activates: false)
         return tab.webView
     }

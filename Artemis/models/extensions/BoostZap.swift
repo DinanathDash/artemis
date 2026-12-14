@@ -85,7 +85,7 @@ enum BoostZap {
 
     /// resolves with the clicked element's selector and a name for it, or null when stopped. a selector
     /// always passes `Boost.isContained`
-    private static let source = """
+    static let source = """
         return await new Promise(done => {
           const ring = document.createElement('div');
           ring.style.cssText = 'position:fixed;z-index:2147483647;pointer-events:none;border-radius:6px;' +

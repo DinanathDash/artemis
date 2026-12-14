@@ -151,6 +151,10 @@ struct BoostPanel: View {
                 .buttonStyle(.glass)
                 .modifier(ChromeGlassScheme())
             }
+        } else if tabManager.selectedTab?.isPrivate == true, store.isSaved(boost) {
+            Text("A saved Boost can't be changed from incognito.")
+                .font(.system(size: 12))
+                .foregroundStyle(ink.opacity(0.6))
         } else if !boost.reaches(profile) {
             Text("Only in \(boost.profile.flatMap(BrowserCore.shared.profile)?.name ?? "another profile"), so not on this page.")
                 .font(.system(size: 12))

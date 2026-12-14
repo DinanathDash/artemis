@@ -45,6 +45,21 @@ FIN=(-c user.name=Fin -c user.email=188496222+devfindles@users.noreply.github.co
 
 out() { if [[ -n $DRY ]]; then printf 'would run:'; printf ' %q' "$@"; echo; else "$@"; fi; }
 push() { if [[ $REMOTE == /* ]]; then git -C "$PUB" push -q origin "$1"; else out git -C "$PUB" push -q origin "$1"; fi; }
+# FILE ends in a Sparkle feed signature that the app's SUPublicEDKey accepts
+feed_signed() {
+  node -e 'const [file, key] = process.argv.slice(1), text = require("fs").readFileSync(file, "latin1");
+const m = text.match(/<!-- sparkle-signatures:\nedSignature: ([A-Za-z0-9+\/]{86}==)\nlength: (\d+)\n-->\n?$/);
+const pub = { key: { kty: "OKP", crv: "Ed25519", x: Buffer.from(key, "base64").toString("base64url") }, format: "jwk" };
+const ok = m && m.index === +m[2] && require("crypto").verify(null, Buffer.from(text.slice(0, m.index), "latin1"), pub, Buffer.from(m[1], "base64"));
+process.exit(ok ? 0 : 1);' "$1" "$(/usr/libexec/PlistBuddy -c "Print :SUPublicEDKey" "$PUB/Artemis/Info.plist")" 2>/dev/null
+}
+# Sparkle reads the feed only when this signature checks out (SURequireSignedFeed)
+sign_feed() {
+  "$R/sparkle/bin/sign_update" --disable-signing-warning --ed-key-file "$R/sparkle_ed25519" "$APPCAST" >/dev/null && feed_signed "$APPCAST" ||
+    die "the appcast isn't signed with the app's update key"
+}
+# the live feed, past any cached copy, is signed with the app's update key
+served_signed() { curl -sfL --max-time 30 -o "$OUT/served.xml" "$FEED?signed=$N.$(date +%s)" && feed_signed "$OUT/served.xml"; }
 # lock FILE [wait]: FILE's flock for as long as this shell's fd 9 stays open; one already held exits 75 unless told to wait
 lock() {
   exec 9>>"$1"
@@ -133,7 +148,7 @@ PY
   if [[ $CHANNEL == nightly ]]; then
     SRC=$OUT/source
     mkdir "$SRC"
-    git archive HEAD -- Artemis Artemis.xcodeproj ArtemisAppShim ArtemisDockTile ArtemisKit ArtemisDevTools ArtemisWebApps AppIcon.icon Vendor |
+    git archive HEAD -- Artemis Artemis.xcodeproj ArtemisAppShim ArtemisDockTile ArtemisKit ArtemisDevTools ArtemisWebApps ArtemisCapture ArtemisIntelligence ArtemisEasels AppIcon.icon Vendor |
       tar -x -C "$SRC"
     CONDITIONS=$(printf '%s ' "$CONDITIONS" \
     )
@@ -168,11 +183,16 @@ PY
       die "$(basename "$code") isn't signed by team $TEAM with the hardened runtime"
     [[ $SIGNED == *"Timestamp="* ]] || die "$(basename "$code") carries no secure timestamp"
   done
-  # this channel's catalogue, signed like the DMG; publish puts it and the zips on the site
+  # this channel's catalogue: .addonsig by the add-on key; .sig by the update key only while builds before ArtemisAddonKey remain
   mv "$OUT/addons/addons.json" "$OUT/addons/catalogue-$CHANNEL.json"
-  "$R/sparkle/bin/sign_update" --ed-key-file "$R/sparkle_ed25519" "$OUT/addons/catalogue-$CHANNEL.json" |
-    sed -n 's/.*sparkle:edSignature="\([^"]*\)".*/\1/p' >"$OUT/addons/catalogue-$CHANNEL.json.sig"
-  [[ -s $OUT/addons/catalogue-$CHANNEL.json.sig ]] || die "the add-on catalogue isn't signed"
+  tools/addons/check-pins.sh "$APP" "$OUT/addons" "$CHANNEL" || die "an add-on this build downloads isn't in the $CHANNEL catalogue"
+  for pair in sig:sparkle_ed25519 addonsig:addons_ed25519; do
+    "$R/sparkle/bin/sign_update" --ed-key-file "$R/${pair#*:}" "$OUT/addons/catalogue-$CHANNEL.json" |
+      sed -n 's/.*sparkle:edSignature="\([^"]*\)".*/\1/p' >"$OUT/addons/catalogue-$CHANNEL.json.${pair%%:*}"
+    [[ -s $OUT/addons/catalogue-$CHANNEL.json.${pair%%:*} ]] || die "the add-on catalogue isn't signed with ${pair#*:}"
+  done
+  [[ "$(/usr/libexec/PlistBuddy -c 'Print ArtemisAddonKey' "$APP/Contents/Info.plist")" == "$(<"$R/addons_ed25519.pub")" ]] ||
+    die "the app's ArtemisAddonKey isn't the add-on key's public half"
   codesign --verify --deep --strict "$APP"
   [[ "$(/usr/libexec/PlistBuddy -c 'Print CFBundleVersion' "$APP/Contents/Info.plist")" == "$BUILD" ]] ||
     die "the app's build isn't $BUILD"
@@ -250,7 +270,7 @@ publish() {
     rm -f "$OUT/pushed"
     git -C "$PUB" reset -q --hard "$SOURCE"
     git -C "$PUB" "${FIN[@]}" rebase -q origin/main || { git -C "$PUB" rebase --abort; die "the source commit doesn't rebase onto public main"; }
-    git -C "$PUB" diff --quiet "$SOURCE" HEAD -- Artemis Artemis.xcodeproj ArtemisDockTile ArtemisKit ArtemisDevTools ArtemisWebApps AppIcon.icon ||
+    git -C "$PUB" diff --quiet "$SOURCE" HEAD -- Artemis Artemis.xcodeproj ArtemisDockTile ArtemisKit ArtemisDevTools ArtemisWebApps ArtemisCapture ArtemisIntelligence ArtemisEasels AppIcon.icon ||
       die "the public app sources changed since prepare"
     # content-addressed, so every app's pinned zips stay; the catalogue is replaced
     mkdir -p "$PUB/website/src/static/addons" && cp -R "$OUT/addons/" "$PUB/website/src/static/addons/"
@@ -270,6 +290,7 @@ items = [i for i in items if not nightly(i) or i in nights]
 open(path, "w").write(head + "<!-- items -->\n" + "".join(items) + rest)
 sys.exit(new not in items)
 PY
+    sign_feed
     xmllint --noout "$APPCAST"
     if [[ $CHANNEL == release ]]; then
       sed -i '' "s#^export const DOWNLOAD_URL = .*#export const DOWNLOAD_URL = \"$URL\";#" "$PUB/website/src/site.config.mjs"
@@ -331,6 +352,7 @@ PY
   echo "→ site"
   # from the public site: wrangler leaves .wrangler/ in its working directory
   (cd "$PUB/website" && out npx --yes wrangler@4 deploy)
+  [[ -n $DRY ]] || served_signed || die "$FEED isn't signed with the app's update key"
   if ((${#POST[@]})); then
     echo "→ Discord"
     POSTED=$(out "${POST[@]}") || echo "Discord post failed" >&2
@@ -370,18 +392,31 @@ item = re.compile(r"    <item>\n.*?\n    </item>\n", re.S)
 text = open(path).read()
 open(path, "w").write(item.sub(lambda m: "" if enclosure in m[0] else m[0], text))
 PY
-    xmllint --noout "$APPCAST"
     ! grep -qF -- "$ENCLOSURE" "$APPCAST" || die "the appcast still holds $BUILD"
-    git -C "$PUB" add website/src/static/appcast.xml
+    # while the live catalogue is still this build's, the one before it goes back up
+    CAT=website/src/static/addons/catalogue-$CHANNEL.json
+    if cmp -s "$OUT/addons/catalogue-$CHANNEL.json" "$PUB/$CAT"; then
+      REL=$(git -C "$PUB" log -1 --format=%H -F --grep="release: Artemis $VERSION ($BUILD), $CHANNEL")
+      [[ -n $REL ]] || die "no release commit for $BUILD"
+      git -C "$PUB" rm -q --ignore-unmatch "$CAT" "$CAT.*"
+      if git -C "$PUB" cat-file -e "$REL^:$CAT" 2>/dev/null; then git -C "$PUB" checkout -q "$REL^" -- ":(glob)$CAT*"; fi
+    fi
+  fi
+  # an appcast another release.sh or a hand edit left unsigned goes out signed
+  feed_signed "$APPCAST" || sign_feed
+  xmllint --noout "$APPCAST"
+  if ! git -C "$PUB" diff --quiet HEAD; then
+    git -C "$PUB" add website/src/static/appcast.xml website/src/static/addons
     git -C "$PUB" "${FIN[@]}" commit -q -m "release: pull Artemis $VERSION ($BUILD), nightly"
     push HEAD:refs/heads/main
   fi
-  # a rerun deploys only while the live feed still offers it
-  if [[ -n $DRY ]] || offered; then
+  # a rerun deploys only while the live feed still offers it, or isn't signed
+  if [[ -n $DRY ]] || offered || ! served_signed; then
     (cd "$PUB/website" && node build.mjs --check | grep -E "^fail|check:" && node build.mjs >/dev/null)
     echo "→ site"
     (cd "$PUB/website" && out npx --yes wrangler@4 deploy)
     if [[ -z $DRY ]] && offered; then die "$FEED still offers $BUILD"; fi
+    [[ -n $DRY ]] || served_signed || die "$FEED isn't signed with the app's update key"
   fi
   echo "→ GitHub release $TAG"
   out gh release edit "$TAG" -R $REPO --title "$NAME (pulled)" || echo "$TAG's GitHub release keeps its title" >&2

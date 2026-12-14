@@ -5,7 +5,7 @@ import Foundation
 
 /// what an import can bring; the sheet shows a category only when its source has it
 nonisolated enum ImportCategory: CaseIterable, Hashable, Sendable {
-    case spaces, favourites, bookmarks, archive, history, cookies, passwords
+    case spaces, favourites, bookmarks, archive, history, cookies, passwords, searches, addresses, cards, permissions, unblocked, extensions
 }
 
 /// One browser's chosen parts as Artemis session data, for `TabManager.importBrowser`.
@@ -13,8 +13,11 @@ nonisolated struct ImportHaul {
     /// new profiles to adopt, never the default one
     var profiles: [ProfileData] = []
     var spaces: [SpaceData] = []
-    /// one per source profile, its only pinned entry the bookmarks folder to land in a space here
+    /// up to two per source profile, each with one pinned entry: its bookmarks or its extensions' store links,
+    /// as a folder to land in a space here
     var bookmarks: [SpaceData] = []
+    /// the folders among `bookmarks` holding extension store links
+    var extensionFolders: Set<UUID> = []
     /// by Artemis profile id; every `url` and `home` is already a web link
     var favourites: [UUID: [ImportedTab]] = [:]
     var archive: [UUID: [ArchiveEntry]] = [:]
@@ -32,7 +35,9 @@ nonisolated enum ImportBuilder {
     ) -> ImportHaul {
         var out = ImportHaul()
         var names = names
-        let marked = browser.profiles.filter { destinations[$0.id] != nil && !$0.bookmarks.isEmpty }.count
+        let taken = browser.profiles.filter { destinations[$0.id] != nil }
+        let marked = categories.contains(.bookmarks) ? taken.filter { !$0.bookmarks.isEmpty }.count : 0
+        let stored = categories.contains(.extensions) ? taken.filter { !$0.extensions.isEmpty }.count : 0
         for profile in browser.profiles {
             guard let into = destinations[profile.id] else { continue }
             if into == profile.id {
@@ -40,10 +45,20 @@ nonisolated enum ImportBuilder {
                 names.insert(name)
                 out.profiles.append(ProfileData(id: into, name: name, icon: profile.icon ?? "person.crop.circle"))
             }
-            if categories.contains(.bookmarks), let folder = bookmarks(profile, of: browser, into: into, named: marked > 1) {
+            let named = " (\(profile.name))"
+            for (items, kind, name) in [
+                (marked > 0 ? profile.bookmarks : [], "bookmarks", "Imported bookmarks from \(browser.name)" + (marked > 1 ? named : "")),
+                (stored > 0 ? profile.extensions.map(ImportedItem.tab) : [], "extensions",
+                 "Extensions from \(browser.name)" + (stored > 1 ? named : "")),
+            ] {
+                guard let folder = folder(items, Importers.stableID("\(browser.bundleID)/\(profile.key)/\(kind)"), name, into: into)
+                else { continue }
                 out.bookmarks.append(folder.data)
+                if kind == "extensions" { out.extensionFolders.insert(folder.data.pinnedEntries[0].id) }
                 out.titles.merge(folder.titles) { first, _ in first }
             }
+            var open = Set<String>()
+            var made: [String: [UUID]] = [:]
             for space in categories.contains(.spaces) ? profile.spaces : [] {
                 var walk = Walk()
                 let pinned = walk.entries(space.pinned, pinned: true)
@@ -55,7 +70,9 @@ nonisolated enum ImportBuilder {
                         appearance: appearance(space.colors, grain: space.grain, index: out.spaces.count),
                         profileID: into, splitGroups: walk.splits, tabs: walk.tabs,
                         selectedTabID: walk.tabs.first?.id, pinnedEntries: pinned, todayEntries: today))
+                made[space.name, default: []].append(space.id)
                 out.titles.merge(walk.titles) { first, _ in first }
+                open.formUnion(walk.tabs.flatMap { [$0.url] + [$0.pinnedURL].compactMap { $0 } })
             }
             if categories.contains(.favourites) {
                 out.favourites[into, default: []] += profile.favourites.compactMap { tab in
@@ -68,10 +85,13 @@ nonisolated enum ImportBuilder {
             }
             if categories.contains(.archive) {
                 out.archive[into, default: []] += profile.archive.compactMap { item in
-                    guard let raw = web(item.url), let url = URL(string: raw) else { return nil }
-                    return ArchiveEntry(
+                    guard let raw = web(item.url), !open.contains(raw), let url = URL(string: raw) else { return nil }
+                    var entry = ArchiveEntry(
                         url: url, title: item.title.isEmpty ? (url.host() ?? raw) : item.title,
                         archivedAt: item.archivedAt, spaceName: item.spaceName, name: item.name)
+                    // the space this import brings by that name, when it brings exactly one
+                    entry.space = made[item.spaceName].flatMap { $0.count == 1 ? $0[0] : nil }
+                    return entry
                 }
             }
         }
@@ -111,21 +131,18 @@ nonisolated enum ImportBuilder {
         return raw
     }
 
-    /// the profile's bookmarks as one collapsed folder of collapsed roots; its id is stable, so importing again finds it
-    private static func bookmarks(
-        _ profile: ImportedProfile, of browser: ImportedBrowser, into: UUID, named: Bool
+    /// `items` as one collapsed folder of collapsed roots; a stable `id` lets importing again find it
+    private static func folder(
+        _ items: [ImportedItem], _ id: UUID, _ name: String, into: UUID
     ) -> (data: SpaceData, titles: [String: String])? {
-        let roots = profile.bookmarks.compactMap { item -> ImportedItem? in
+        let roots = items.map { item -> ImportedItem in
             guard case .folder(let name, _, let children) = item else { return item }
-            return children.isEmpty ? nil : .folder(name: name, expanded: false, children)
+            return .folder(name: name, expanded: false, children)
         }
         var walk = Walk()
         let inner = walk.entries(roots, pinned: true, depth: 1)
-        guard !inner.isEmpty else { return nil }
-        let folder = EntryData(
-            kind: "folder", id: Importers.stableID("\(browser.bundleID)/\(profile.key)/bookmarks"),
-            name: "Imported bookmarks from \(browser.name)" + (named ? " (\(profile.name))" : ""), expanded: false,
-            children: inner)
+        guard !walk.tabs.isEmpty else { return nil }
+        let folder = EntryData(kind: "folder", id: id, name: name, expanded: false, children: inner)
         let data = SpaceData(
             id: UUID(), name: "", icon: "bookmark", appearance: SpaceAppearance(), profileID: into, tabs: walk.tabs,
             pinnedEntries: [folder])

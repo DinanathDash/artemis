@@ -45,7 +45,7 @@ extension SelfTest {
                 "newContainerIDs": [{"pinned": {}}, "P2", {"unpinned": {"_0": {"shared": {}}}}, "U2"]
               }],
               "items": [
-                "P1", {"id": "P1", "childrenIds": ["T1", "F1", "SV1"], "parentID": null,
+                "P1", {"id": "P1", "childrenIds": ["T1", "F1", "SV1", "E1", "N1"], "parentID": null,
                        "data": {"itemContainer": {"containerType": {"spaceItems": {"_0": "S1"}}}}},
                 "U1", {"id": "U1", "childrenIds": ["T5"], "parentID": null,
                        "data": {"itemContainer": {"containerType": {"spaceItems": {"_0": "S1"}}}}},
@@ -64,9 +64,12 @@ extension SelfTest {
                        "data": {"list": {}}},
                 "T2", {"id": "T2", "title": null, "childrenIds": [],
                        "data": {"tab": {"savedURL": "https://two.example/", "savedTitle": "Two"}}},
-                "SV1", {"id": "SV1", "title": null, "childrenIds": ["T3", "T4"],
+                "SV1", {"id": "SV1", "title": null, "childrenIds": ["T3", "T4", "N2"],
                         "data": {"splitView": {"layoutOrientation": "vertical"}}},
                 "T3", {"id": "T3", "childrenIds": [], "data": {"tab": {"savedURL": "https://three.example/"}}},
+                "E1", {"id": "E1", "childrenIds": [], "data": {"easel": {"easelID": "lab"}}},
+                "N1", {"id": "N1", "childrenIds": [], "data": {"arcDocument": {"arcDocumentID": "lab"}}},
+                "N2", {"id": "N2", "childrenIds": [], "data": {"arcDocument": {"arcDocumentID": "lab2"}}},
                 "T4", {"id": "T4", "childrenIds": [], "data": {"tab": {"savedURL": "https://four.example/"}}},
                 "T5", {"id": "T5", "childrenIds": [], "data": {"tab": {"savedURL": "https://five.example/"}}},
                 "T6", {"id": "T6", "title": "Six Named", "childrenIds": [],
@@ -106,6 +109,33 @@ extension SelfTest {
         }
         let built = haul(parsed)
         record("arc: a sidebar file parses", true)
+        let pageless = parsed.profiles.first(where: \.isDefault)?.pageless
+        record("arc: an easel and two notes, one a split's pane, are counted as left in Arc", pageless == 3, "\(pageless ?? -1)")
+        let copied = root.appending(path: "copied")
+        try? files.createDirectory(at: copied, withIntermediateDirectories: true)
+        try? Data(json.utf8).write(to: copied.appending(path: "StorableSidebar.json"))
+        let sheet = ImportModel(browsers: [])
+        manager.importer = sheet
+        let other = sheet.showsArc(copied.appending(path: "Bookmarks.html"), for: manager)
+        let taken = sheet.showsArc(copied.appending(path: "StorableSidebar.json"), for: manager)
+        let busy = sheet.reading
+        for _ in 0..<50 where sheet.reading { try? await Task.sleep(for: .milliseconds(100)) }
+        manager.importer = nil
+        record(
+            "arc: a StorableSidebar.json picked as a bookmarks file opens Arc from its folder in the sheet",
+            !other && taken && busy && sheet.browser?.family == .arc && sheet.browsers.map(\.family) == [.arc],
+            "\(sheet.browsers.map(\.name)), chosen \(sheet.browser?.name ?? "none"), busy while reading \(busy)")
+        let searched = root.appending(path: "searched")
+        sqlite(
+            searched.appending(path: "User Data/Default/Web Data"),
+            """
+            CREATE TABLE keywords(id INTEGER PRIMARY KEY, short_name TEXT, keyword TEXT, url TEXT, prepopulate_id INTEGER,
+              created_by_policy INTEGER, safe_for_autoreplace INTEGER);
+            INSERT INTO keywords VALUES (1, 'Lab Search', 'lab', 'https://lab.example/s?q={searchTerms}', 0, 0, 0);
+            """)
+        try? Data(json.utf8).write(to: searched.appending(path: "StorableSidebar.json"))
+        let searches = ArcImport.read(root: searched)?.profiles.first(where: \.isDefault)?.searches
+        record("arc: a site search the user made comes across", searches?.map(\.keyword) == ["lab"], "\(searches ?? [])")
         record(
             "arc: a space keeps its name and icon",
             space.name == "Work" && space.icon == "terminal.fill",
@@ -147,7 +177,7 @@ extension SelfTest {
             "arc: non-page urls are left behind",
             !built.spaces.contains { $0.tabs.contains { $0.url.hasPrefix("javascript:") } })
         // a damaged file: a folder listed under itself and its parent, an emoji code no scalar has
-        let looped = arc(
+        let loopedArc = arc(
             """
             {"sidebar": {"containers": [{
               "spaces": ["S1", {"title": "Loop", "customInfo": {"iconType": {"emoji": -1}},
@@ -157,14 +187,16 @@ extension SelfTest {
                 "F1", {"id": "F1", "childrenIds": ["T1", "F1", "P1"], "data": {"list": {}}},
                 "T1", {"id": "T1", "childrenIds": [], "data": {"tab": {"savedURL": "https://one.example/"}}}
               ]}]}}
-            """).map(haul)?.spaces.first
+            """)
+        let looped = loopedArc.map(haul)?.spaces.first
         let loopedRows = looped?.pinnedEntries ?? []
         record(
             "arc: a sidebar that loops back on itself still parses, each tab and folder once",
             looped?.tabs.count == 1 && looped?.icon == "square.stack"
                 && loopedRows.count == 1 && loopedRows.first?.kind == "folder"
-                && loopedRows.first?.children?.count == 1,
-            "\(looped?.tabs.count ?? -1) tabs, \(loopedRows.first?.children?.count ?? -1) rows in the folder")
+                && loopedRows.first?.children?.count == 1 && loopedArc?.profiles.first?.pageless == 0,
+            "\(looped?.tabs.count ?? -1) tabs, \(loopedRows.first?.children?.count ?? -1) rows in the folder, "
+                + "\(loopedArc?.profiles.first?.pageless ?? -1) left in Arc")
         let again = arc(json).map(haul)
         record(
             "arc: reading the same sidebar again names the same spaces and profiles",

@@ -252,14 +252,25 @@ final class WebHostView: NSView {
         }
     }
 
-    /// an http(s) page shown in the key window becomes first responder, so
-    /// `document.hasFocus()` holds; on mount and tab switch only, and never over
-    /// the field of a command bar that stays open
+    /// an http(s) page shown in the key window becomes first responder, so `document.hasFocus()` holds, and the
+    /// canvas of the easel the window shows does unless a text box in it has the keyboard; on mount and tab
+    /// switch only, never from a hidden or unshown mount, and never over the field of a command bar that stays open
     func focusHostedWebView() {
-        guard let window, window.isKeyWindow,
+        guard let window, window.isKeyWindow, !isHidden,
             !(window.firstResponder is NSText && BrowserWindows.shared.manager(for: window)?.isCommandBarVisible == true),
-            let webView = page,
-            let scheme = webView.url?.scheme, scheme == "http" || scheme == "https"
+            let webView = page
+        else { return }
+        if let canvas = tab.flatMap(EaselPages.canvas(over:)) {
+            if tab === BrowserWindows.shared.manager(for: window)?.displayedContentTab,
+                (window.firstResponder as? NSView)?.isDescendant(of: canvas) != true
+            {
+                window.makeFirstResponder(canvas)
+            }
+            return
+        }
+        guard let scheme = webView.url?.scheme, scheme == "http" || scheme == "https",
+            // a window not yet registered has no manager to ask
+            let tab, BrowserWindows.shared.manager(for: window)?.isShowing(tab) != false
         else { return }
         window.makeFirstResponder(webView)
     }
@@ -368,6 +379,8 @@ final class PageStackView: NSView {
     func update(tabs: [BrowserTab], shownID new: BrowserTab.ID?) {
         mounted = Set(tabs.map(\.id))
         let switched = new != shownID
+        // still unhidden from its own fade out, so no unhide hands it the keyboard
+        let warm = switched && new.flatMap { hosts[$0] }?.host.isHidden == false
         if switched {
             let holds = PerfFlags.holdsCrossfadePage
             // a page that never showed has nothing to fade from
@@ -397,6 +410,7 @@ final class PageStackView: NSView {
         applyVisibility()
         if switched {
             fade()
+            if warm, let id = new { hosts[id]?.host.focusHostedWebView() }
         } else if let id = pendingID, id == shownID, let host = hosts[id]?.host, host.tab?.url != nil {
             fade()
             host.focusHostedWebView()

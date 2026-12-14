@@ -122,8 +122,34 @@ extension SelfTest {
             }
             sqlite3_close_v2(rawDB)
         }
-        await scratch.close()
         record("fulltext: a mid-transaction error rolls back cleanly", rolledBack)
+
+        // FTS5 keeps its segment list at pages_data id 10; an optimize rewrites it
+        func structure() -> Data? {
+            var db: OpaquePointer?, row: OpaquePointer?
+            defer { sqlite3_finalize(row); sqlite3_close_v2(db) }
+            guard sqlite3_open_v2(scratchFile.path, &db, SQLITE_OPEN_READONLY, nil) == SQLITE_OK,
+                sqlite3_prepare_v2(db, "SELECT block FROM pages_data WHERE id = 10;", -1, &row, nil) == SQLITE_OK,
+                sqlite3_step(row) == SQLITE_ROW, let bytes = sqlite3_column_blob(row, 0)
+            else { return nil }
+            return Data(bytes: bytes, count: Int(sqlite3_column_bytes(row, 0)))
+        }
+        await scratch.record(url: URL(string: "https://fulltext.selftest.example/gamma")!, title: "Gamma", body: "segment one")
+        await scratch.record(url: URL(string: "https://fulltext.selftest.example/delta")!, title: "Delta", body: "segment two")
+        let unmerged = structure()
+        await scratch.forget([URL(string: "https://elsewhere.selftest.example/never")!])
+        let untouched = structure()
+        await scratch.forget([alpha])
+        let merged = structure()
+        record(
+            "fulltext: forgetting a page never indexed merges nothing",
+            unmerged != nil && untouched == unmerged && merged != unmerged,
+            "\(unmerged?.count ?? -1) \(untouched?.count ?? -1) \(merged?.count ?? -1) bytes")
+        let files = ["", "-wal"].map { (try? Data(contentsOf: URL(fileURLWithPath: scratchFile.path + $0))) ?? Data() }
+        record(
+            "fulltext: a forgotten page's text leaves the index files",
+            !files.contains { $0.range(of: Data("recoverytext".utf8)) != nil }, "\(files.map(\.count)) bytes")
+        await scratch.close()
     }
 }
 #endif

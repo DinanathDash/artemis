@@ -72,7 +72,7 @@ extension SelfTest {
 
         // the password file: Chrome's export shape, which every manager reads
         let csv = PasswordStore.csv([
-            (name: "ex,ample", url: "https://ex.example/", username: "fin", password: "a\"b,c", code: "")
+            (name: "ex,ample", url: "https://ex.example/", username: "fin", password: "a\"b,c", code: "", notes: "")
         ])
         record(
             "arc: the password file quotes what would break it",

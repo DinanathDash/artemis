@@ -48,21 +48,32 @@ enum Scripting {
         return windows.browserScope
     }
 
+    /// closes `tab`; a Scout window is its page, so closing its last page closes the window
+    static func close(_ tab: BrowserTab) {
+        guard let manager = manager(for: space(of: tab)) ?? BrowserWindows.shared.browserOrSeed else { return }
+        if manager.kind == .scout, manager.privateSpace?.tabs.count ?? 0 <= 1 {
+            BrowserWindows.shared.window(of: manager)?.performClose(nil)
+        } else {
+            manager.close(tab)
+        }
+    }
+
     /// a new browser window on `space`, or an incognito one; nil if none registered
     static func openWindow(incognito: Bool, on space: Space.ID? = nil) async -> TabManager? {
         let windows = BrowserWindows.shared
         let known = Set(windows.allManagers.map(ObjectIdentifier.init))
+        let kind: WindowKind = incognito ? .incognito : .main
         if incognito {
             IncognitoWindow.open()
         } else {
-            if IncognitoWindow.openWindow == nil { IncognitoWindow.chooseNewWindowItem(.command) }
+            if IncognitoWindow.openWindow == nil { IncognitoWindow.chooseNewWindowItem(.newWindow) }
             // set after the menu item, which sets its own; the window reads it on its first body
             windows.pendingSpaceID = space ?? windows.browserScope?.selectedSpaceID
             IncognitoWindow.openWindow?(id: ArtemisApp.browserWindowID)
         }
         // a SwiftUI window registers a beat after it is asked for
         for _ in 0..<60 {
-            if let made = windows.allManagers.first(where: { !known.contains(ObjectIdentifier($0)) }) {
+            if let made = windows.allManagers.first(where: { $0.kind == kind && !known.contains(ObjectIdentifier($0)) }) {
                 return made
             }
             try? await Task.sleep(for: .milliseconds(50))
@@ -219,7 +230,7 @@ extension BrowserTab {
     }
 
     @objc func handleCloseScriptCommand(_ command: NSScriptCommand) -> Any? {
-        Scripting.manager(for: Scripting.space(of: self))?.close(self)
+        Scripting.close(self)
         return nil
     }
 

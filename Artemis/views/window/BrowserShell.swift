@@ -66,6 +66,9 @@ struct BrowserShell<Sidebar: View, Content: View, Panel: View>: NSViewRepresenta
 
     func updateNSView(_ view: ShellView<Sidebar, Content, Panel>, context: Context) {
         view.sidebarHost.rootView = sidebar
+        // a nested host left to update itself waits for the next frame, and an animation it starts there snaps
+        view.sidebarHost.needsLayout = true
+        view.sidebarHost.layoutSubtreeIfNeeded()
         view.contentHost.rootView = content
         view.panelHost.rootView = panel
         let last = context.coordinator.cause

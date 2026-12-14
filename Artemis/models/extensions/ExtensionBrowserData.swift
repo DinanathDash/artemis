@@ -13,7 +13,7 @@ extension ExtensionAPIBridge {
         let manager = BrowserWindows.shared.browserScope ?? ExtensionManager.shared.tabManager
         let profileID = context.webExtensionController.flatMap(WebExtensionRuntime.profile(of:))
         let profile = profileID.flatMap { id in manager?.core.profile(id) }
-        let closedTabs = (manager?.closedTabs ?? []).filter { closed in
+        let closedTabs = (manager?.reopenable ?? []).filter { closed in
             manager?.spaces.first { $0.id == closed.spaceID }?.profileID == profileID
         }
         switch type {
@@ -40,15 +40,23 @@ extension ExtensionAPIBridge {
         case "history.delete":
             guard ExtensionData.declares("history", context), let profile else { return ["urls": []] }
             if message["all"] as? Bool == true, let manager {
-                await clearHistory(since: nil, in: profile, for: context, manager: manager)
-                return ["urls": []]
+                return await clearHistory(since: nil, in: profile, for: context, manager: manager)
+                    ? ["urls": []] : ["urls": [], "error": "Some of history could not be cleared."]
+            }
+            // a url, or both ends of a range: never wider than the call names
+            guard message["url"] is String || (message["start"] is Double && message["end"] is Double) else {
+                return ["urls": [], "error": "A history delete needs a url or both ends of a range."]
             }
             let doomed = Set(ExtensionData.history(shown(profile, to: context), matching: message.merging(
                 ["maxResults": Int.max, "text": ""]) { $1 }).map(\.url))
             let key = Self.key(of: context, in: profile.id)
             Self.added[key] = Self.added[key]?.filter { !doomed.contains($0.key) }
             let locked = SpaceLock.shared.lockedIDs
-            profile.history.forget { doomed.contains($0.url) && !$0.isHidden(by: locked) }
+            let forgotten = { (entry: HistoryEntry) in doomed.contains(entry.url) && !entry.isHidden(by: locked) }
+            let gone = profile.history.entries.filter(forgotten).map(\.url)
+            profile.history.forget(where: forgotten)
+            // the command bar lists a page's indexed text as history
+            if !gone.isEmpty { await profile.pageIndex.forget(gone) }
             return ["urls": doomed.map(\.absoluteString)]
 
         case "topSites.get":
@@ -67,9 +75,8 @@ extension ExtensionAPIBridge {
 
         case "sessions.restore":
             guard ExtensionData.declares("sessions", context), let manager else { return [:] }
-            let wanted = (message["sessionId"] as? String).flatMap { id in
-                closedTabs.first { $0.id.uuidString == id }
-            } ?? closedTabs.first
+            let wanted: ClosedTab? = (message["sessionId"] as? String).map { id in closedTabs.first { $0.id.uuidString == id } }
+                ?? closedTabs.first
             guard let tab = wanted.map({ manager.reopen($0) }) ?? nil,
                 let url = tab.url ?? tab.pendingURL
             else { return [:] }
@@ -78,7 +85,7 @@ extension ExtensionAPIBridge {
 
         case "browsingData.remove":
             guard ExtensionData.declares("browsingData", context), let profile, let manager else { return ["ok": false] }
-            return ["ok": await removeBrowsingData(message, from: profile, for: context, manager: manager)]
+            return await removeBrowsingData(message, from: profile, for: context, manager: manager)
 
         case "userScripts.write", "userScripts.delete", "userScripts.registry":
             guard ExtensionData.declares("userScripts", context), let profileID else { return ["ok": false] }
@@ -212,17 +219,32 @@ extension ExtensionAPIBridge {
 
     // MARK: - Browsing data
 
-    /// false, removing nothing, when the website data can't be removed as asked
+    /// not ok, removing nothing, when the website data can't be removed as asked, or when history can't be;
+    /// as in Chrome, an origin filter on a type it can't filter, or naming something not an origin, is refused
     private func removeBrowsingData(
         _ message: [String: Any], from profile: Profile, for context: WKWebExtensionContext, manager: TabManager
-    ) async -> Bool {
+    ) async -> [String: Any] {
         let requested = (message["types"] as? [String]) ?? []
-        let since = Date(timeIntervalSince1970: (message["since"] as? Double ?? 0) / 1000)
-        guard await ExtensionData.removeWebsiteData(requested, message, from: profile.dataStore) else { return false }
-        if requested.contains("history") {
-            await clearHistory(since: since.timeIntervalSince1970 <= 0 ? nil : since, in: profile, for: context, manager: manager)
+        if let kept = requested.first(where: { ["downloads", "formData", "passwords"].contains($0) }) {
+            return ["ok": false, "error": "Removing \(kept) is not permitted."]
         }
-        return true
+        let filters = ["origins", "excludeOrigins"].compactMap { message[$0] }.filter { !($0 is NSNull) }
+        if !filters.isEmpty, requested.contains(where: { ExtensionData.dataTypes[$0] == nil }) {
+            return ["ok": false, "error": "At least one data type doesn't support filtering by origin."]
+        }
+        let lists = filters.compactMap { $0 as? [String] }
+        guard lists.count == filters.count else { return ["ok": false, "error": "Origins must be a list of origins."] }
+        if let bad = lists.joined().first(where: { URL(string: $0)?.host()?.isEmpty != false }) {
+            return ["ok": false, "error": "'\(bad)' is not a valid origin."]
+        }
+        guard let after = (message["since"] ?? 0.0) as? Double else {
+            return ["ok": false, "error": "Error at property 'since': expected a time."]
+        }
+        let since = Date(timeIntervalSince1970: after / 1000)
+        guard await ExtensionData.removeWebsiteData(requested, message, from: profile.dataStore) else { return ["ok": false] }
+        guard requested.contains("history") else { return ["ok": true] }
+        return ["ok": await clearHistory(
+            since: since.timeIntervalSince1970 <= 0 ? nil : since, in: profile, for: context, manager: manager)]
     }
 
     // MARK: - History
@@ -245,21 +267,29 @@ extension ExtensionAPIBridge {
     }
 
     /// all of history (nil) clears as Settings' Clear Browsing Data does, input history and tab
-    /// session blobs with it. while a locked space hides visits, only the pages shown go
+    /// session blobs with it. while a locked space hides visits, only the pages shown go. false when some stays
     private func clearHistory(
         since: Date?, in profile: Profile, for context: WKWebExtensionContext, manager: TabManager
-    ) async {
+    ) async -> Bool {
         let key = Self.key(of: context, in: profile.id)
         Self.added[key] = Self.added[key]?.filter { entry in since.map { entry.value.lastVisited < $0 } ?? false }
         let locked = SpaceLock.shared.lockedIDs
+        var cleared = true
         if profile.history.entries.contains(where: { $0.isHidden(by: locked) }) {
-            profile.history.forget { !$0.isHidden(by: locked) && $0.lastVisited >= since ?? .distantPast }
+            let forgotten = { (entry: HistoryEntry) in
+                !entry.isHidden(by: locked) && entry.lastVisited >= since ?? .distantPast
+            }
+            let gone = profile.history.entries.filter(forgotten).map(\.url)
+            profile.history.forget(where: forgotten)
+            await profile.pageIndex.forget(gone)
         } else if let since {
             profile.history.clear(since: since)
+            cleared = await profile.pageIndex.clear(since: since)
         } else {
-            return await PrivacyCleaner.clear(.history, range: .all, in: profile, manager: manager)
+            return await PrivacyCleaner.clear(.history, range: .all, in: profile, manager: manager).isEmpty
         }
         SpotlightIndex.forget(.profile(profile.id))
+        return cleared
     }
 
     // MARK: - Displays

@@ -61,6 +61,53 @@ extension SelfTest {
             "slowest keystroke: search \(ms(searchTime)), ranking \(ms(rankTime)) over "
                 + "\(history.entries.count) entries, budget \(ms(budget))")
 
+        // the bar's keystrokes over a full trail, a sixth of it from a space that then locks;
+        // Debug's slow matching hides a whole-trail copy, so only Release holds this tightly
+        do {
+            let vault = Space(name: "SelfTest Perf Vault", icon: "lock.fill", profileID: manager.currentProfile.id)
+            manager.spaces.append(vault)
+            var trail = historyFixture()
+            for i in trail.indices where i % 6 == 0 { trail[i].spaces = [vault.id] }
+            manager.history.merge(trail)
+            let engine = CommandBarEngine(manager: manager)
+            let hits = trail.prefix(4).map { PageTextHit(url: $0.url, title: $0.title, visited: $0.lastVisited, snippet: "") }
+            func typing(_ keystroke: (String) -> Void) -> Double {
+                measure(iterations: 5) { for typed in ["g", "gi", "git", "gith"] { keystroke(typed) } }
+            }
+            func bar() -> Double { typing { _ = engine.items(input: $0, scope: nil, textHits: hits, suggestions: []) } }
+            func lists() -> Double {
+                typing {
+                    let locked = SpaceLock.shared.lockedIDs
+                    _ = HistoryStore.search($0, in: [manager.history], hiding: locked)
+                    _ = LibrarySidebar.history(in: manager.history, matching: $0, recalled: nil, hiding: locked)
+                }
+            }
+            // the main actor's share of a question about the past, up to its hop off it
+            func asking() async -> Double {
+                var asked: [Task<Void, Never>] = []
+                let time = measure(iterations: 5) {
+                    asked.append(Task.immediate { _ = await HistoryRecall.find("github last week", for: manager) })
+                }
+                for task in asked { await task.value }
+                return time
+            }
+            let open = (bar: bar(), lists: lists(), asking: await asking())
+            vault.requiresUnlock = true
+            let shut = (bar: bar(), lists: lists(), asking: await asking())
+            let urls = Set(trail.map(\.url))
+            manager.history.forget { urls.contains($0.url) }
+            manager.spaces.removeAll { $0 === vault }
+            record(
+                "perf: a locked space adds little to a command-bar keystroke", shut.bar < open.bar * 1.3,
+                "four keystrokes \(ms(open.bar)) open, \(ms(shut.bar)) locked")
+            record(
+                "perf: a locked space adds little to a Quick Launch or Library keystroke", shut.lists < open.lists * 1.15,
+                "four keystrokes \(ms(open.lists)) open, \(ms(shut.lists)) locked")
+            record(
+                "perf: a locked space adds no main-thread pass to a history question", shut.asking < open.asking + 0.0005,
+                "main actor \(ms(open.asking)) open, \(ms(shut.asking)) locked")
+        }
+
         // every navigation and tab move schedules one of these
         let snapshotTime = measure(iterations: 10) { _ = manager.sessionSnapshot() }
         record("perf: session snapshot under 10ms", snapshotTime < 0.010, ms(snapshotTime))
@@ -89,7 +136,7 @@ extension SelfTest {
         // `isReady` is read from view bodies and from menu item `.disabled(…)`,
         // which macOS re-evaluates whenever a menu opens — it must not be a
         // round trip to the model framework
-        let readyTime = measure(iterations: 2000) { _ = Intelligence.isReady }
+        let readyTime = measure(iterations: 2000) { _ = (Addons.intelligence?.isReady ?? false) }
         record(
             "perf: the model's readiness is a cheap read",
             readyTime < 0.00002, "\(ms(readyTime)) per read")
@@ -102,6 +149,50 @@ extension SelfTest {
         let filters = (0..<5000).map { "||ads\($0).example.com^$third-party" }.joined(separator: "\n")
         let convertTime = measure(iterations: 1) { _ = FilterConverter.convert([filters]) }
         record("perf: converts 5k filters under 1s", convertTime < 1.0, ms(convertTime))
+
+        // each blocked subresource is counted on the main actor, a thousand or more on an ad-heavy page
+        final class Blocked: NSObject { @objc let blockedLoad = true }
+        let tab = manager.newTab(url: nil, select: false), action = Blocked()
+        let urls = (0..<1800).map { URL(string: "https://ads\($0).tracker.example/pixel?slot=\($0)")! }
+        func block(_ range: Range<Int>) -> Double {
+            let start = Date()
+            for i in range { tab.webView(tab.webView, contentRuleListWithIdentifier: "perf", performedAction: action, for: urls[i]) }
+            return Date().timeIntervalSince(start) / Double(range.count)
+        }
+        // best of three windows each, short of the trim at 2000
+        let early = (0..<3).map { block($0 * 50..<($0 + 1) * 50) }.min()!
+        _ = block(150..<1500)
+        let late = (0..<3).map { block(1500 + $0 * 100..<1600 + $0 * 100) }.min()!
+        let counted = tab.blockedRequests.count
+        manager.close(tab)
+        record(
+            "perf: counting a blocked request stays flat as the page's count grows",
+            counted == 1800 && late < early * 2,
+            "\(counted) counted, \(String(format: "%.1f", early * 1e6))µs each at first, \(String(format: "%.1f", late * 1e6))µs past 1500")
+
+        // a password fill marks its login used, on the main actor, among an imported vault's worth
+        let store = PasswordStore.shared, vault = UUID()
+        let imported = (0..<1000).map {
+            PasswordStore.ImportEntry(
+                origin: "https://site\($0).selftest.example", username: "user\($0)", password: "p\($0)", code: nil, title: nil,
+                notes: nil, modified: nil)
+        }
+        _ = await store.importEntries(imported, into: vault)
+        let saved = store.logins.filter { $0.profile == vault }
+        var used = 0
+        let fill = measure(iterations: 10) {
+            store.markUsed(saved[used % saved.count])
+            used += 1
+        }
+        store.deleteAll(in: vault)
+        #if DEBUG
+            let fillBudget = 0.003
+        #else
+            let fillBudget = 0.001
+        #endif
+        record(
+            "perf: a password fill costs the main actor little among 1000 saved logins",
+            saved.count == 1000 && fill < fillBudget, "\(saved.count) logins, \(ms(fill)) per fill")
     }
 
     /// average seconds per iteration, best of three passes: the budgets assert what the
@@ -122,7 +213,7 @@ extension SelfTest {
 
     /// a trail shaped like a real profile, newest first: mostly short pages, a sixth of
     /// them multi-kilobyte search and sign-in urls, a fifth of the titles non-ascii
-    private static func historyFixture() -> [HistoryEntry] {
+    static func historyFixture() -> [HistoryEntry] {
         var state: UInt64 = 0x5EED
         func next(_ bound: Int) -> Int {
             state = state &* 6_364_136_223_846_793_005 &+ 1_442_695_040_888_963_407

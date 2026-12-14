@@ -17,6 +17,8 @@
 	<string>$(ARTEMIS_GIT_SHA)</string>
 	<key>SUPublicEDKey</key>
 	<string>430eXxx9L+vLraR4rJdrrqDmdqRL0xclykfIqJGJHcA=</string>
+	<key>ArtemisAddonKey</key>
+	<string>WHavUUtHgG7ErL3zFhoNmSQds3TdXyGPP+QO9h5DZ2w=</string>
 	<key>SUEnableAutomaticChecks</key>
 	<true/>
 	<key>SUAutomaticallyUpdate</key>

@@ -7,6 +7,16 @@
   let api = globalThis.browser ?? globalThis.chrome;
   // taken now: sandboxes (LavaMoat) later make reading an undeclared global throw
   const { URL, location, navigator } = globalThis;
+  // a main-world script shares the web page's global: its `chrome` and `browser` are the page's, never an extension's
+  let pageWorld = true;
+  try { pageWorld = !!location && !/-extension:$/.test(location.protocol) && !globalThis.browser?.runtime?.id; } catch (e) {}
+  // extension pages, backgrounds and content scripts get Symbol.dispose and Symbol.asyncDispose before their code
+  // runs, registered, so every frame of the extension shares them; a web page's own Symbol is never touched
+  if (!pageWorld) for (const name of ["dispose", "asyncDispose"]) {
+    try { if (typeof Symbol[name] !== "symbol") Object.defineProperty(Symbol, name, { value: Symbol.for(`Symbol.${name}`) }); } catch (e) {}
+  }
+  // there the shim patches a stand-in of its own, never the page's objects, once per page
+  if (pageWorld && api) api = Object.hasOwn(globalThis, "__artemisKept") ? null : {};
   if (!api || api.__artemisCompat) return;
   // an extension page framed in a site runs in the site's process, where WebKit kills the
   // page over any privileged call the shim would make: it gets WebKit's namespace as is
@@ -28,18 +38,29 @@
   try { Object.defineProperty(globalThis, "__artemisKept", { value: kept }); } catch (e) {}
   const keep = (object) => { kept.push(object); return object; };
 
-  // WebKit delivers events through the context's own `browser` (else `chrome`) global: `chrome`
-  // can't be replaced (Proton Pass proxies), nor a worker's `browser` scuttled (MetaMask's LavaMoat);
-  // a page's may stay configurable, as its later scripts may declare their own
+  // WebKit delivers events through the context's own `browser` (else `chrome`) global: neither takes a foreign
+  // object (an old webextension-polyfill); a page's takes `browser = chrome` and stays configurable for its later
+  // scripts' own (`const chrome = browser`); a worker's stays native, as the view there gets no events
   let view = null;
-  for (const name of typeof importScripts === "function" ? ["chrome", "browser"] : ["chrome"]) {
+  let adopted = false;
+  const worker = typeof importScripts === "function";
+  if (!pageWorld) for (const name of ["chrome", "browser"]) {
     try {
-      let value = globalThis[name];
+      const value = globalThis[name];
       if (value) Object.defineProperty(globalThis, name, {
-        get: () => (name === "chrome" && view) || value,
-        set: (assigned) => { if (name === "browser") value = assigned; }, enumerable: true, configurable: false,
+        get: () => ((name === "chrome" || adopted) && view) || value,
+        set: (next) => { if (name === "browser" && !worker && view && next === view) adopted = true; },
+        enumerable: true, configurable: !worker,
       });
     } catch (e) {}
+  }
+  // a worker's own fill may redefine a pinned global (SingleFile): the call returns, changing nothing
+  if (worker) for (const owner of [Object, Reflect]) {
+    const define = owner.defineProperty;
+    owner.defineProperty = function (target, key, descriptor) {
+      if (target === globalThis && (key === "chrome" || key === "browser")) return owner === Object ? target : true;
+      return define.call(this, target, key, descriptor);
+    };
   }
 
   try {
@@ -67,6 +88,21 @@
     return keys;
   };
   const skipKeys = new Set(["constructor", "lastError", "__artemisCompat", "__proto__"]);
+  // Chrome ignores a listener that isn't a function and can say whether an event has any
+  const soften = (event) => {
+    const { addListener, removeListener, hasListener } = event;
+    const live = new Set();
+    try {
+      event.addListener = (fn, ...rest) => {
+        if (typeof fn !== "function") return;
+        live.add(fn);
+        return addListener(fn, ...rest);
+      };
+      event.removeListener = (fn) => { if (typeof fn === "function") { live.delete(fn); removeListener(fn); } };
+      if (typeof hasListener === "function") event.hasListener = (fn) => typeof fn === "function" && hasListener(fn);
+      if (typeof event.hasListeners !== "function") event.hasListeners = () => live.size > 0;
+    } catch (e) {}
+  };
   const bindAll = (obj, depth, seen) => {
     if (!obj || depth > 3 || seen.has(obj)) return;
     seen.add(obj);
@@ -81,6 +117,7 @@
         bindAll(value, depth + 1, seen);
       }
     }
+    if (typeof obj.addListener === "function" && typeof obj.removeListener === "function") soften(obj);
   };
   bindAll(api, 0, new Set());
 
@@ -144,10 +181,13 @@
       // own wrappers) lives in this overlay, so a later instance swap
       // can't silently un-fill detectLanguage & co.
       const overlay = new Map();
+      // a property defined on the view (1Password's frozen logger) lands on the proxy's own target
+      const defined = (target, prop) => Object.prototype.hasOwnProperty.call(target, prop);
       const handler = {
         get(_, prop) {
           if (failing && key === "runtime" && prop === "lastError") return failing;
           if (prop === REAL) return fresh();
+          if (defined(_, prop)) return _[prop];
           if (overlay.has(prop)) return overlay.get(prop);
           const target = fresh();
           let v;
@@ -174,18 +214,19 @@
           return true;
         },
         has(_, prop) {
-          if (overlay.has(prop)) return true;
+          if (overlay.has(prop) || defined(_, prop)) return true;
           try { return prop in fresh(); } catch (e) { return false; }
         },
         // every member is own and enumerable, as in Chrome, so `{ ...chrome.alarms }` copies
         // events WebKit keeps hidden and methods it keeps on the prototype
-        ownKeys() {
-          const keys = new Set(overlay.keys());
+        ownKeys(_) {
+          const keys = new Set([...Reflect.ownKeys(_), ...overlay.keys()]);
           try { for (const k of Reflect.ownKeys(fresh())) keys.add(k); } catch (e) {}
           try { for (const k of keysOf(fresh())) if (k !== "constructor") keys.add(k); } catch (e) {}
           return [...keys];
         },
         getOwnPropertyDescriptor(_, prop) {
+          if (defined(_, prop)) return Object.getOwnPropertyDescriptor(_, prop);
           if (overlay.has(prop)) {
             return { value: overlay.get(prop), writable: true,
                      enumerable: true, configurable: true };
@@ -254,8 +295,22 @@
     };
   }
 
-  // WebKit keeps requestIdleCallback behind an off-by-default flag
-  if (typeof globalThis.requestIdleCallback !== "function" && typeof setTimeout === "function") {
+  // WebKit rejects an icon given as both pixels and a path; Chrome draws the pixels (Violentmonkey)
+  for (const action of [api.action, api.browserAction]) {
+    const setIcon = action && action.setIcon;
+    if (typeof setIcon !== "function") continue;
+    action.setIcon = (details, ...rest) => {
+      if (details && details.imageData && details.path) {
+        details = Object.assign({}, details);
+        delete details.path;
+      }
+      return setIcon(details, ...rest);
+    };
+  }
+
+  // WebKit keeps requestIdleCallback behind an off-by-default flag; Chrome's workers have none, and code
+  // that finds one there assumes a window (Scribe binds it to `window`)
+  if (!worker && typeof globalThis.requestIdleCallback !== "function" && typeof setTimeout === "function") {
     globalThis.requestIdleCallback = (callback) => setTimeout(() => {
       const start = Date.now();
       callback({ didTimeout: false, timeRemaining: () => Math.max(0, 50 - (Date.now() - start)) });
@@ -272,6 +327,21 @@
       const created = create.apply(api.alarms, args);
       if (!cb) return Promise.resolve(created);
       Promise.resolve(created).then(() => cb(), () => cb());
+    };
+  }
+
+  if (api.storage && !api.storage.AccessLevel) {
+    api.storage.AccessLevel = { TRUSTED_CONTEXTS: "TRUSTED_CONTEXTS", TRUSTED_AND_UNTRUSTED_CONTEXTS: "TRUSTED_AND_UNTRUSTED_CONTEXTS" };
+  }
+
+  // Chrome answers `undefined` for an alarm that isn't set, where WebKit answers null
+  if (api.alarms && typeof api.alarms.get === "function") {
+    const get = api.alarms.get;
+    api.alarms.get = (...args) => {
+      const cb = typeof args[args.length - 1] === "function" ? args.pop() : null;
+      const found = Promise.resolve(get.apply(api.alarms, args)).then((alarm) => alarm ?? undefined);
+      if (!cb) return found;
+      found.then(cb, () => cb());
     };
   }
 
@@ -394,16 +464,29 @@
       const from = location ? " from " + String(location.href).slice(0, 120) : "";
       try { return JSON.stringify(args[0]).slice(0, 200) + from; } catch (e) { return "?" + from; }
     };
+    const unreachable = "Could not establish connection. Receiving end does not exist.";
+    const elsewhere = (error) => /cross-extension messaging/.test(String(error && error.message));
     api.runtime.sendMessage = function (...args) {
       let result;
+      const callback = args[args.length - 1];
+      if (typeof callback === "function") {
+        args[args.length - 1] = function (...reply) {
+          if (!elsewhere(api.runtime.lastError)) return callback.apply(this, reply);
+          failing = { message: unreachable };
+          try { return callback(); } finally { failing = null; }
+        };
+      }
       try {
         result = send.apply(api.runtime, args);
       } catch (e) {
         report("rpc", "sendMessage threw for " + outgoing(args) + ": " + e.message);
-        if (!/cross-extension messaging/.test(String(e && e.message))) throw e;
-        const callback = typeof args[args.length - 1] === "function" ? args[args.length - 1] : null;
-        if (callback) { callback(); return; }
-        return Promise.reject(new Error("Could not establish connection. Receiving end does not exist."));
+        if (!elsewhere(e)) throw e;
+        if (typeof callback !== "function") return Promise.reject(new Error(unreachable));
+        Promise.resolve().then(() => {
+          failing = { message: unreachable };
+          try { callback(); } finally { failing = null; }
+        });
+        return;
       }
       if (result && typeof result.then === "function") {
         return result.then(
@@ -416,11 +499,26 @@
           (error) => {
             report("rpc", "rejected for " + outgoing(args) + ": "
               + (error && error.message ? error.message : error));
-            throw error;
+            throw elsewhere(error) ? new Error(unreachable) : error;
           });
       }
       return result;
     };
+  }
+
+  // extension files aren't served as application/wasm, which streaming compilation insists on
+  if (typeof WebAssembly === "object" && typeof WebAssembly.instantiateStreaming === "function") {
+    for (const [streaming, whole] of [["instantiateStreaming", "instantiate"], ["compileStreaming", "compile"]]) {
+      const original = WebAssembly[streaming];
+      try {
+        WebAssembly[streaming] = async (source, ...rest) => {
+          const response = await source;
+          const type = response && response.headers && response.headers.get("content-type");
+          return /^application\/wasm\b/i.test(type || "") ? original.call(WebAssembly, response, ...rest)
+            : WebAssembly[whole](await response.arrayBuffer(), ...rest);
+        };
+      } catch (e) {}
+    }
   }
 
   // the generic fixes are done — content scripts stop here (everything
@@ -436,6 +534,21 @@
     }
   };
 
+  // WebKit refuses window.close() once a page's history passes one entry, as a popup's routing does; Chrome
+  // closes the popup. Native closes it only if the popup's own window holds the token
+  try {
+    if (typeof window === "object" && typeof window.close === "function") {
+      const close = window.close.bind(window);
+      window.close = function () {
+        if (history.length > 1) {
+          window.__artemisCloseToken = crypto.randomUUID();
+          call("popup.close", { token: window.__artemisCloseToken }).catch(() => {});
+        }
+        close();
+      };
+    }
+  } catch (e) {}
+
   const makeEvent = () => {
     const listeners = new Set();
     return {
@@ -444,7 +557,7 @@
       hasListener: (fn) => listeners.has(fn),
       hasListeners: () => listeners.size > 0,
       _listeners: listeners,
-      _fire: (...args) => listeners.forEach((fn) => { try { fn(...args); } catch (e) { console.error("[artemis-compat]", e); } }),
+      _fire: (...args) => [...listeners].forEach((fn) => { try { fn(...args); } catch (e) { console.error("[artemis-compat]", e); } }),
     };
   };
 
@@ -459,6 +572,10 @@
     if (typeof cb !== "function") return promise;
     promise.then((value) => cb(value), (error) => failWith((error && error.message) || error, () => cb()));
   };
+  // ms since 1970 from Chrome's number or Firefox's Date or date string (all digits: ms); NaN for anything else
+  const time = (value) => (typeof value === "number" ? value
+    : typeof value === "string" && /^\d+$/.test(value) ? Number(value)
+    : typeof value === "string" || value instanceof Date ? +new Date(value) : NaN);
 
   // storage.managed is enterprise policy, which Artemis never sets: an empty
   // read-only area, reachable from content scripts too
@@ -480,6 +597,7 @@
     let real = null, closed = false;
     const port = {
       name, sender: undefined, onMessage, onDisconnect,
+      get error() { return real ? real.error : null; },
       postMessage: (message) => { if (real) real.postMessage(message); else if (!closed) queue.push(message); },
       disconnect: () => { closed = true; if (real) real.disconnect(); },
     };
@@ -505,7 +623,9 @@
     const unreachable = "Could not establish connection. Receiving end does not exist.";
     api.runtime.connect = (...args) => {
       try {
-        return connect(...args);
+        // WebKit's port keeps sender null whatever a page writes; Chrome's lets the connecting page set it
+        const real = connect(...args);
+        return pendingPort(real.name, (deliver) => deliver(real), unreachable);
       } catch (error) {
         if (elsewhere(error)) {
           return pendingPort("", (deliver) => setTimeout(() => deliver(null), 0), unreachable);
@@ -691,8 +811,10 @@
   // native → page events ride connectNative ports, one per page, opened by
   // the first listener or call that needs one; native broadcasts to all
   const pushHandlers = new Map();
-  let pushPort = null;
-  const openPushPort = () => {
+  let pushPort = null, pushWanted = false;
+  // `held`: opened for held rule writes only, and closed once they land
+  const openPushPort = (held) => {
+    pushWanted = pushWanted || !held;
     if (pushPort || typeof api.runtime.connectNative !== "function") return;
     try {
       pushPort = api.runtime.connectNative(NATIVE_ID);
@@ -938,6 +1060,9 @@
       Object.defineProperty(event, "source", { value: source });
       target.dispatchEvent(event);
     };
+    // `instanceof Type` also holds for the bridge's stand-ins, which inherit none of Type's methods
+    const claim = (Type, mine) => typeof Type === "function" && Object.defineProperty(Type, Symbol.hasInstance, {
+      value: (object) => mine(object) || Function.prototype[Symbol.hasInstance].call(Type, object), configurable: true });
     const relayed = (m) => {
       const port = m && typeof m.port === "string" && relays.get(m.port);
       if (port) port.postMessage(m.data);
@@ -948,6 +1073,8 @@
     try { container = navigator && navigator.serviceWorker; } catch (e) {}
     if (typeof ServiceWorkerGlobalScope === "function" && globalThis instanceof ServiceWorkerGlobalScope) {
       const pages = new Map();
+      // a worker may check that a message's source is a WindowClient
+      for (const Type of [globalThis.Client, globalThis.WindowClient]) claim(Type, (object) => object != null && pages.get(object.id) === object);
       channel.onmessage = ({ data: m }) => {
         if (relayed(m) || !m || typeof m.from !== "string") return;
         const page = pages.get(m.from) || { id: m.from, url: m.url, type: "window",
@@ -983,13 +1110,22 @@
           ports = sent(transfer, woken);
         },
       });
+      // a page may check that what answers it is a ServiceWorker
+      claim(globalThis.ServiceWorker, (object) => object === worker);
       channel.onmessage = ({ data: m }) => {
         if (relayed(m)) return;
         if (m && m.who) send();
         else if (m && m.to === id) sourced(container, m.data, worker, m.ports);
       };
       const registration = { active: worker, installing: null, waiting: null, scope: api.runtime.getURL("") };
-      Object.defineProperty(container, "controller", { get: () => worker, configurable: true });
+      // the worker answers none of the page's own loads: a page loads uncontrolled and the
+      // worker takes it once parsed, firing no controllerchange
+      let controller = worker;
+      if (typeof document === "object" && document.readyState === "loading") {
+        controller = null;
+        document.addEventListener("DOMContentLoaded", () => { controller = worker; }, { once: true });
+      }
+      Object.defineProperty(container, "controller", { get: () => controller, configurable: true });
       Object.defineProperty(container, "ready", { value: Promise.resolve(registration), configurable: true });
     }
   }
@@ -1278,6 +1414,7 @@
     api.search = {
       query: (info, cb) => query(info && info.text, info && info.disposition, cb),
       search: (info) => query(info && info.query, info && info.disposition),
+      get: () => call("search.engines").then((reply) => reply.engines),
     };
   }
 
@@ -1325,7 +1462,8 @@
       globalThis.fetch = async function (input, init) {
         let refused = false;
         try {
-          const probe = new Request(input, init);
+          // from a clone: a Request built from the caller's would take its body, and the caller's fetch would then throw
+          const probe = new Request(input instanceof Request ? input.clone() : input, init);
           if (/^https?:/.test(probe.url)) {
             const host = new URL(probe.url).host;
             let cached = bridgeByHost.get(host);
@@ -1381,22 +1519,26 @@
     });
   } catch (e) {}
 
+  // the relays above reach no listener of the extension's own
+  const relay = (message) => !!(message && message.__artemisCompatLog);
   // a worker woken by a message gets it as soon as its script has run: one that adds onMessage
   // after an await (Zotero) would miss it, so in its first 5 s a message waits up to 5 s for one
   if (typeof ServiceWorkerGlobalScope === "function" && globalThis instanceof ServiceWorkerGlobalScope
       && api.runtime.onMessage && typeof setTimeout === "function") {
-    const event = api.runtime.onMessage, { addListener, removeListener } = event;
+    const event = api.runtime.onMessage, { addListener } = event;
+    const filtered = admitting(event, (args) => !relay(args[0]));
     const listeners = new Set(), waiting = [], started = Date.now();
     hookEvents("runtime", (name) => name !== "onMessage" ? null : {
       addListener: (fn, ...rest) => {
-        addListener.call(event, fn, ...rest);
+        filtered.addListener(fn, ...rest);
         if (typeof fn === "function") listeners.add(fn);
         waiting.splice(0).forEach((deliver) => deliver());
       },
-      removeListener: (fn) => { listeners.delete(fn); removeListener.call(event, fn); },
+      removeListener: (fn) => { listeners.delete(fn); filtered.removeListener(fn); },
+      hasListener: filtered.hasListener,
     });
     addListener.call(event, (message, sender) => {
-      if (listeners.size || Date.now() - started > 5000) return;
+      if (relay(message) || listeners.size || Date.now() - started > 5000) return;
       return new Promise((resolve) => {
         const deliver = () => {
           let pending = false;
@@ -1413,6 +1555,8 @@
         setTimeout(() => { if (waiting.includes(deliver)) resolve(); }, 5000);
       });
     });
+  } else if (api.runtime && api.runtime.onMessage) {
+    hookEvents("runtime", (name, event) => name === "onMessage" ? admitting(event, (args) => !relay(args[0])) : null);
   }
 
   // === 4. declarativeNetRequest =======================================
@@ -1425,14 +1569,20 @@
     if (typeof dnr.getAvailableStaticRuleCount !== "function") {
       dnr.getAvailableStaticRuleCount = (cb) => settle(cb, Promise.resolve(30000));
     }
-    // Artemis never switches off single static rules, so re-enabling them is already done
+    // native rewrites the ruleset's file; WebKit reads it again when the ruleset is enabled anew
+    const staticRules = (options) => call("rules.static", options || {}).then((reply) => {
+      if (!reply || reply.error) throw new Error((reply && reply.error) || "Static rules are unavailable.");
+      return reply.disabled || [];
+    });
     if (typeof dnr.getDisabledRuleIds !== "function") {
-      dnr.getDisabledRuleIds = (options, cb) => settle(cb, Promise.resolve([]));
+      dnr.getDisabledRuleIds = (options, cb) => settle(cb, staticRules({ rulesetId: options && options.rulesetId }));
     }
     if (typeof dnr.updateStaticRules !== "function") {
-      dnr.updateStaticRules = (options, cb) => settle(cb, options && (options.disableRuleIds || []).length
-        ? Promise.reject(new Error("Artemis can't switch off a single static rule; disable its ruleset instead."))
-        : Promise.resolve());
+      dnr.updateStaticRules = (options, cb) => settle(cb, staticRules(options)
+        .then(() => dnr.getEnabledRulesets())
+        .then((ids) => ids.includes(options.rulesetId)
+          ? dnr.updateEnabledRulesets({ enableRulesetIds: [options.rulesetId] }) : undefined)
+        .then(() => undefined));
     }
     const badRuleIndex = (error) => {
       const message = error && error.message ? error.message : String(error || "");
@@ -1545,72 +1695,237 @@
       .then((reply) => reply && Array.isArray(reply.live) ? new Set(reply.live) : null, () => null);
     let sessionQueue = Promise.resolve();
     const queued = (run) => (sessionQueue = sessionQueue.then(run, run));
+    // a background holds its dynamic writes in its first 5 s, each resolving once the app counts it; they
+    // land as one write 500 ms after the last, by 3 s after the first; its other pages wait for that
+    const holdRules = /*@holdRules*/false, background = (() => {
+      if (typeof document === "undefined") return true;
+      try { return api.extension.getBackgroundPage() === globalThis; } catch (e) { return false; }
+    })();
+    let holdUntil = holdRules && background ? Date.now() + 5000 : 0;
+    // a background starting holds nothing yet, whatever one before it left counted
+    if (holdUntil) call("rules.held", { fresh: true }).catch(() => {});
+    const landed = holdRules && !background ? () => call("rules.settled").catch(() => {}) : () => {};
+    let waiting = null;
     // WebKit answers every rule whatever the filter; Chrome only those under filter.ruleIds
     dnr.getDynamicRules = (filter, callback) => {
       if (typeof filter === "function") { callback = filter; filter = {}; }
-      const ids = filter && filter.ruleIds;
-      return settle(callback, Promise.resolve(getDynamic.call(dnr))
-        .then((rules) => unsplit((rules || []).filter((rule) => !(sessionKey in rule)))
+      const ids = filter && filter.ruleIds, ops = waiting ? waiting.ops.slice() : [];
+      burst = null;
+      return settle(callback, queued(() => Promise.resolve(landed()).then(() => getDynamic.call(dnr)))
+        .then((rules) => unsplit([...merge(rules || [], ops).own.values()])
           .filter((rule) => !ids || ids.includes(rule.id))));
     };
     dnr.getSessionRules = (filter, callback) => {
       if (typeof filter === "function") { callback = filter; filter = {}; }
       const ids = filter && filter.ruleIds;
-      return settle(callback, Promise.all([sessionLive(), held()])
+      burst = null;
+      return settle(callback, queued(() => Promise.all([sessionLive(), held()]))
         .then(([live, rules]) => unsplit(rules.map(asSession).filter((rule) => !live || live.has(rule.id)))
           .filter((rule) => !ids || ids.includes(rule.id))));
     };
-    if (typeof setTimeout === "function") setTimeout(() => queued(() => Promise.all([sessionLive(), held()])
+    // one writer at a time across the extension's pages and background, each reading what the last one wrote;
+    // the writer says every 10 s that it still holds its turn
+    const inTurn = (work) => call("rules.lock", {}).then((reply) => reply && reply.turn, () => undefined).then((turn) => {
+      const keep = typeof setInterval === "function" && setInterval(() => call("rules.keep", { turn }).catch(() => {}), 10000);
+      return Promise.resolve().then(work).finally(() => {
+        if (keep) clearInterval(keep);
+        call("rules.unlock", { turn }).catch(() => {});
+      });
+    });
+    if (typeof setTimeout === "function") setTimeout(() => queued(() => inTurn(() => Promise.all([sessionLive(), held()])
       .then(([live, rules]) => live && rules.some((rule) => !live.has(rule[sessionKey])) && updateDynamic.call(dnr, {
         removeRuleIds: rules.map((rule) => rule.id),
         addRules: stored(rules.map(asSession).filter((rule) => live.has(rule.id))),
-      }))
-      .catch(() => {})), 20000);
+      })))
+      .catch((error) => { if (!stuck && stuckBy(error)) stuck = Date.now(); })), 20000);
+    // resend without the rule WebKit named, a partial write beating none, unless `kept` holds it; settles to how it went
+    const attempt = (send, options, kept = () => false, dropped = 0) => {
+      let pending;
+      try { pending = send.call(dnr, options); } catch (e) { pending = Promise.reject(e); }
+      return Promise.resolve(pending).then(() => ({ dropped, sent: options }), (error) => {
+        const index = badRuleIndex(error), rules = options && options.addRules;
+        return index >= 0 && dropped < 50 && Array.isArray(rules) && index < rules.length && !kept(rules[index])
+          ? attempt(send, Object.assign({}, options, {
+            addRules: rules.slice(0, index).concat(rules.slice(index + 1)),
+          }), kept, dropped + 1)
+          : { dropped, error };
+      });
+    };
+    const told = (name, { dropped, error }) => {
+      if (error) {
+        report("dnr", name + " failed" + (dropped ? " after dropping " + dropped + " unsupported rules" : "")
+          + ": " + (error && error.message ? error.message : error));
+      } else if (dropped) report("dnr", name + " dropped " + dropped + " rules WebKit cannot hold");
+    };
+    const canon = (rule) => JSON.stringify(rule, (key, value) => value && typeof value === "object" && !Array.isArray(value)
+      ? Object.fromEntries(Object.keys(value).sort().map((name) => [name, value[name]])) : value);
+    // the dynamic and session writes asked since the last read, before a write starts, reach WebKit
+    // as one write in the order asked, or as none when the rules come out the same
+    let burst = null;
+    // `ops` over WebKit's `rules` in order: the dynamic and session rules they leave, and the ops refused
+    const merge = (rules, ops) => {
+      const own = new Map(rules.filter((rule) => !(sessionKey in rule)).map((rule) => [rule.id, rule]));
+      const session = new Map(rules.filter((rule) => sessionKey in rule).map(asSession).map((rule) => [rule.id, rule]));
+      const refused = [];
+      for (const op of ops) {
+        const into = op.session ? session : own, added = (op.options.addRules || []).filter(Boolean);
+        const removed = new Set(op.options.removeRuleIds || []), ids = added.map((rule) => rule.id);
+        // as in Chrome, a dynamic write adding an id still held is refused whole and changes nothing
+        const clash = op.session ? undefined
+          : ids.find((id, n) => ids.indexOf(id) !== n || (into.has(id) && !removed.has(id)));
+        if (clash !== undefined) {
+          refused.push([op, new Error("Rule with id " + clash + " does not have a unique ID.")]);
+          continue;
+        }
+        removed.forEach((id) => into.delete(id));
+        added.forEach((rule) => into.set(rule.id, rule));
+      }
+      return { own, session, refused };
+    };
+    // a write WebKit's store refuses past its savepoint leaves the store open on it, and what lands after is
+    // lost when it closes; a write emptying the store closes it, so a stuck store is rewritten whole
+    let stuck = 0;
+    const stuckBy = (error) => /Failed to (delete rules from|add) dynamic rule/.test(error = String(error && error.message || error))
+      && !/Maximum number/.test(error);
+    // a write WebKit cannot load even after rolling it back leaves the store open too
+    const unloaded = (error) => /Unable to load declarativeNetRequest rules/.test(String(error && error.message || error));
+    const read = () => Promise.resolve().then(() => getDynamic.call(dnr)).then((rules) => rules || []);
+    // two reads of the store agree; a rule as asked can read back otherwise
+    const same = (a, b) => {
+      const index = new Map(a.map((rule) => [rule.id, canon(rule)]));
+      return a.length === b.length && b.every((rule) => index.get(rule.id) === canon(rule));
+    };
+    // a rule read from the store is never dropped: a rewrite WebKit refuses one of fails whole
+    const whole = (from, to, kept = () => true) => attempt(updateDynamic, { removeRuleIds: from.map((rule) => rule.id), addRules: to }, kept);
+    // a failed write whose delete emptied the store closed it and kept what it inserted: `base` goes back,
+    // answering whether the store had changed
+    const restore = (base) => read().then((now) => !same(now, base)
+      && whole(now, base).then((back) => { stuck = back.error ? stuck || Date.now() : 0; return true; }));
+    // `ops` over a stuck store in one whole write, tried while refused until 2 s after it stuck
+    const cure = (ops) => read().then((rules) => {
+      const { own, session, refused } = merge(rules, ops), to = [...own.values()].concat(stored([...session.values()]));
+      if (!rules.length && !to.length) return { outcome: { dropped: 0 }, refused };
+      const known = new Set(rules.map(({ id, ...rule }) => canon(rule)));
+      // an empty store has nothing to remove: the rules land in it first, and the rewrite removes what that left,
+      // WebKit removing only ids its last load found
+      const sent = rules.length ? whole(rules, to, ({ id, ...rule }) => known.has(canon(rule)))
+        : attempt(updateDynamic, { addRules: to }).then((first) => first.error ? first : read().then((now) => now.length
+          ? whole(now, first.sent.addRules).then((outcome) => Object.assign(outcome, { dropped: first.dropped }))
+          : { dropped: first.dropped, sent: { removeRuleIds: [], addRules: [] } }));
+      return sent.then((outcome) => read().then((now) => {
+        const ids = new Set(now.map((rule) => rule.id));
+        // cured only by a rewrite whose delete emptied the store, closing it, and that reads back as sent
+        if (!outcome.error && outcome.sent.removeRuleIds.length && now.length === outcome.sent.addRules.length
+          && outcome.sent.addRules.every((rule) => ids.has(rule.id))) {
+          stuck = 0;
+          return { outcome, refused };
+        }
+        const failed = outcome.error ? outcome : { dropped: outcome.dropped, error: "WebKit's store kept none of it" };
+        if (!same(now, rules)) return restore(rules).then(() => ({ outcome: failed, refused }));
+        return outcome.error && stuckBy(outcome.error) && Date.now() - stuck < 2000
+          ? new Promise((next) => setTimeout(next, 100)).then(() => cure(ops))
+          : { outcome: failed, refused };
+      }));
+    });
+    const commit = (ops) => (stuck ? cure(ops) : read().then((rules) => {
+      const before = new Map(rules.map((rule) => [rule.id, rule]));
+      const { own, session, refused } = merge(rules, ops);
+      const after = new Map([...own].concat(stored([...session.values()]).map((rule) => [rule.id, rule])));
+      const removeRuleIds = [...before.keys()].filter((id) => !after.has(id) || canon(after.get(id)) !== canon(before.get(id)));
+      const addRules = [...after.values()].filter((rule) => !before.has(rule.id) || canon(rule) !== canon(before.get(rule.id)));
+      const sent = removeRuleIds.length || addRules.length
+        ? attempt(updateDynamic, { removeRuleIds, addRules }) : Promise.resolve({ dropped: 0 });
+      // WebKit reports a write whose rules fail to compile as landed, its store left open on it and reading as before
+      const rolledBack = (now, sent) => {
+        const read = new Map(now.map((rule) => [rule.id, canon(rule)]));
+        return sent.addRules.some((rule) => !read.has(rule.id) || read.get(rule.id) === canon(before.get(rule.id)))
+          || removeRuleIds.some((id) => !after.has(id) && read.has(id));
+      };
+      return sent.then((outcome) => !outcome.error ? outcome.sent
+        ? read().then((now) => rolledBack(now, outcome.sent) ? (stuck = Date.now(), cure(ops)) : { outcome, refused })
+        : { outcome, refused }
+        : (rules.length && removeRuleIds.length === rules.length ? restore(rules) : Promise.resolve(false))
+          .then((changed) => changed || !stuckBy(outcome.error) && !unloaded(outcome.error) ? { outcome, refused }
+            : (stuck = Date.now(), cure(ops))));
+    })).then(({ outcome, refused }) => {
+      const merged = ops.filter((op) => !refused.some(([each]) => each === op));
+      // a merged write WebKit refuses, but for a stuck store, is retried call by call, refused calls too: each
+      // gets its own outcome, and a session call's ids read as set only once its write lands
+      return outcome.error && !(stuck && stuckBy(outcome.error)) && ops.length > 1
+        ? ops.reduce((chain, op) => chain.then(() => commit([op])).catch((error) => {
+          if (!op.settled) { told(op.name, { dropped: 0, error }); op.settle(); }
+        }), Promise.resolve())
+        : (outcome.error ? Promise.resolve() : merged.reduce((chain, op) => op.session ? chain.then(() => sessionLive({
+          remove: op.options.removeRuleIds || [], add: (op.options.addRules || []).filter(Boolean).map((rule) => rule.id),
+        })) : chain, Promise.resolve())).then(() => {
+          if (merged.length) told(merged.map((op) => op.name).join(" + "), outcome);
+          merged.forEach((op) => op.settle());
+          refused.forEach(([op, error]) => { told(op.name, { dropped: 0, error }); op.settle(); });
+        });
+    });
+    const run = (ops) => inTurn(() => commit(ops)).catch((error) => ops.filter((each) => !each.settled)
+      .forEach((each) => { told(each.name, { dropped: 0, error }); each.settle(); }));
+    const settling = (op, resolve) => Object.assign(op, { settle: () => { op.settled = true; resolve(); } });
+    const enqueue = (op) => new Promise((resolve) => {
+      if (!burst) {
+        const ops = burst = [];
+        queued(() => new Promise((next) => typeof setTimeout === "function" ? setTimeout(next, 0) : next())
+          .then(() => ops.some((op) => !op.session) ? landed() : null).then(() => { burst = null; return run(ops); }));
+      }
+      burst.push(settling(op, resolve));
+    });
+    const hold = (op) => new Promise((resolve) => {
+      if (!waiting) {
+        waiting = { ops: [], cap: setTimeout(land, 3000) };
+        openPushPort(true);
+        waiting.known = call("rules.held", { add: 1 });
+        waiting.known.catch(() => {});
+      }
+      clearTimeout(waiting.quiet);
+      waiting.quiet = setTimeout(land, Date.now() < holdUntil ? 500 : 0);
+      waiting.ops.push(settling(op, resolve));
+    });
+    const land = () => {
+      if (!waiting) return Promise.resolve();
+      const { ops, cap, quiet } = waiting;
+      waiting = null;
+      burst = null;
+      clearTimeout(cap);
+      clearTimeout(quiet);
+      call("rules.held", { add: -1, landing: 1 }).catch(() => {});
+      return queued(() => run(ops)).then(() => {
+        // an open port can keep a background from idling out
+        if (pushPort && !pushWanted && !waiting) { pushPort.disconnect(); pushPort = null; }
+        return call("rules.held", { landing: -1 }).catch(() => {});
+      });
+    };
+    // native lands them before it unloads the background or quits; writes after that go straight
+    if (holdUntil) pushHandlers.set("rules.land", () => { holdUntil = 0; land(); });
+    if (holdRules && api.runtime && typeof api.runtime.reload === "function") {
+      const reload = api.runtime.reload, flushed = () => background ? Promise.all([land(), queued(() => {})]) : landed();
+      api.runtime.reload = (...args) => { holdUntil = 0; flushed().then(() => reload.apply(api.runtime, args)); };
+    }
     for (const name of ["updateEnabledRulesets", "updateDynamicRules", "updateSessionRules"]) {
       const original = dnr[name];
       if (typeof original !== "function") continue;
-      const send = name === "updateSessionRules" ? updateDynamic : original;
       dnr[name] = function (...args) {
         const callback = typeof args[args.length - 1] === "function" ? args.pop() : null;
-        const finish = (value) => {
-          if (callback) { try { callback(value); } catch (e) {} }
-          return value;
-        };
-        // resend without the rule WebKit named; a partial batch beats none
-        const attempt = (options, dropped) => {
-          let pending;
-          try { pending = send.apply(dnr, [options]); } catch (e) { pending = Promise.reject(e); }
-          return Promise.resolve(pending).then((value) => {
-            if (dropped) report("dnr", name + " dropped " + dropped + " rules WebKit cannot hold");
-            return finish(value);
-          }, (error) => {
-            const index = badRuleIndex(error);
-            const rules = options && options.addRules;
-            if (index >= 0 && dropped < 50 && Array.isArray(rules) && index < rules.length) {
-              const trimmed = Object.assign({}, options, {
-                addRules: rules.slice(0, index).concat(rules.slice(index + 1)),
-              });
-              return attempt(trimmed, dropped + 1);
-            }
-            report("dnr", name + " failed"
-              + (dropped ? " after dropping " + dropped + " unsupported rules" : "")
-              + ": " + (error && error.message ? error.message : error));
-            return finish(undefined);
-          });
-        };
-        call("rules.writing", { add: 1 }).catch(() => {});
-        const written = () => call("rules.writing", { add: -1 }).catch(() => {});
-        if (name === "updateEnabledRulesets") return attempt(args[0], 0).finally(written);
-        if (name === "updateDynamicRules") return attempt(split(args[0]), 0).finally(written);
-        const options = split(args[0]) || {};
-        const added = (options.addRules || []).filter(Boolean);
-        const gone = new Set((options.removeRuleIds || []).concat(added.map((rule) => rule.id)));
-        return queued(() => Promise.all([
-          sessionLive({ remove: options.removeRuleIds || [], add: added.map((rule) => rule.id) }), held(),
-        ]).then(([, rules]) => attempt({
-          removeRuleIds: rules.map((rule) => rule.id),
-          addRules: stored(rules.map(asSession).filter((rule) => !gone.has(rule.id)).concat(added)),
-        }, 0))).finally(written);
+        const options = name === "updateEnabledRulesets" ? args[0] : split(args[0]) || {};
+        // a held write counts as unfinished through rules.held
+        const dynamic = name === "updateDynamicRules", early = dynamic && Date.now() < holdUntil;
+        const held = early || dynamic && waiting;
+        // a session write joins the held ones and lands them now: one write, in the order asked
+        const joins = !held && name === "updateSessionRules" && waiting;
+        if (!held) call("rules.writing", { add: 1 }).catch(() => {});
+        const lands = name === "updateEnabledRulesets"
+          ? attempt(original, options).then((outcome) => { told(name, outcome); })
+          : (held || joins ? hold : enqueue)({ name, session: name === "updateSessionRules", options });
+        // told stored once native counts it held, so whatever unloads the background lands it first
+        const known = early && waiting.known.then((reply) => reply && reply.ok ? undefined : lands, () => lands);
+        if (joins) land();
+        if (!held) lands.finally(() => call("rules.writing", { add: -1 }).catch(() => {}));
+        // a refused write is reported, and still resolves
+        return (early ? known : lands).then(() => { if (callback) { try { callback(); } catch (e) {} } });
       };
     }
     // WebKit answers getMatchedRules without the `rule` a caller buckets on,
@@ -1767,6 +2082,8 @@
     // WebKit keeps no webRequest cache, so there is nothing to flush
     api.webRequest.handlerBehaviorChanged = (cb) => settle(cb, Promise.resolve());
   }
+  // Firefox gives `menus` to the "contextMenus" permission as well
+  if (!api.menus && api.contextMenus) { try { api.menus = api.contextMenus; } catch (e) {} }
   for (const namespace of ["menus", "contextMenus"]) {
     const menus = api[namespace];
     if (!menus) continue;
@@ -1786,11 +2103,74 @@
       }
       return copy;
     };
-    const create = menus.create, update = menus.update;
-    if (typeof create === "function") menus.create = (properties, cb) => create(parsable(properties), cb);
-    if (typeof update === "function") {
-      menus.update = (id, properties, cb) => update(id, parsable(properties), cb);
+    const create = menus.create, update = menus.update, remove = menus.remove, parents = new Map();
+    // an id with no item: Chrome rejects in its own words, which extensions match; Firefox ignores it
+    const missing = (id) => (error) => {
+      if (!/Menu item not found/.test(error && error.message)) throw error;
+      if (!gecko) throw new Error("Cannot find menu item with id " + id);
+    };
+    if (typeof create === "function") {
+      menus.create = (properties, cb) => {
+        const copy = parsable(properties);
+        if (copy && copy.id != null) parents.set(String(copy.id), copy.parentId);
+        return create(copy, cb);
+      };
     }
+    if (typeof update === "function") {
+      // WebKit refuses an update that names the parent the item already has (Stands)
+      menus.update = (id, properties, cb) => {
+        const copy = parsable(properties), parent = copy && copy.parentId;
+        const known = parents.get(String(id));
+        const moved = () => { if (parent != null) parents.set(String(id), parent); };
+        return settle(cb, update(id, copy).then(moved, (error) => {
+          if (parent == null || parent === id || (known !== undefined && known !== parent)
+            || !/another ancestor/.test(error && error.message)) throw error;
+          const rest = Object.assign({}, copy);
+          delete rest.parentId;
+          return update(id, rest);
+        }).catch(missing(id)));
+      };
+    }
+    if (typeof remove === "function") menus.remove = (id, cb) => settle(cb, remove(id).catch(missing(id)));
+  }
+
+  // a Firefox build's cookie stores go by Firefox's names, the ones its tabs carry. each incognito
+  // window has a jar of its own: a jar keeps the name it was first seen with while it lives, and
+  // "firefox-private" goes only to one first seen as the only incognito jar
+  let firefoxStores = null;
+  if (gecko && api.cookies && typeof api.cookies.getAllCookieStores === "function") {
+    const listStores = api.cookies.getAllCookieStores.bind(api.cookies);
+    const named = new Map();
+    firefoxStores = async () => {
+      const stores = (await listStores()) || [];
+      for (const id of named.keys()) if (!stores.some((store) => store.id === id)) named.delete(id);
+      for (const store of stores) {
+        if (named.has(store.id)) continue;
+        const name = store.incognito ? "firefox-private" : "firefox-default";
+        const alone = stores.filter((each) => !each.incognito === !store.incognito).length === 1;
+        named.set(store.id, alone && ![...named.values()].includes(name) ? name : store.id);
+      }
+      return stores.map((store) => ({ ...store, native: store.id, id: named.get(store.id) }));
+    };
+    const native = async (details) => {
+      if (!details || !/^firefox-(default|private)$/.test(details.storeId || "")) return details;
+      const store = (await firefoxStores()).find((each) => each.id === details.storeId);
+      if (!store) throw new Error("No cookie store " + details.storeId);
+      return { ...details, storeId: store.native };
+    };
+    const renamed = async (found) => {
+      if (!found || typeof found !== "object") return found;
+      const names = new Map((await firefoxStores()).map((store) => [store.native, store.id]));
+      const one = (cookie) => (cookie && names.has(cookie.storeId)
+        ? { ...cookie, storeId: names.get(cookie.storeId) } : cookie);
+      return Array.isArray(found) ? found.map(one) : one(found);
+    };
+    for (const name of ["get", "getAll", "set", "remove"]) {
+      const original = api.cookies[name].bind(api.cookies);
+      api.cookies[name] = (details, cb) => settle(cb, native(details).then(original).then(renamed));
+    }
+    api.cookies.getAllCookieStores = (cb) => settle(cb,
+      firefoxStores().then((stores) => stores.map(({ native, ...store }) => store)));
   }
 
   // WebKit fires cookies.onChanged with no details, in bursts; Chrome sends one
@@ -1853,10 +2233,19 @@
         }));
     }
     // Chrome takes a filter without `url` (as {frameType}) as no filter; WebKit throws
-    hookEvents("webNavigation", (name, event) => typeof event.addListener !== "function" ? null : {
-      addListener: ((add) => function (fn, filter) {
+    // onCommitted says how the navigation began; WebKit doesn't tell, so each is a plain link
+    const began = ([details]) => {
+      if (details && !details.transitionQualifiers) {
+        try { Object.assign(details, { transitionType: "link", transitionQualifiers: [] }); } catch (e) {}
+      }
+      return true;
+    };
+    hookEvents("webNavigation", (name, event) => {
+      if (typeof event.addListener !== "function") return null;
+      const methods = name === "onCommitted" ? admitting(event, began) : { addListener: event.addListener };
+      return Object.assign(methods, { addListener: ((add) => function (fn, filter) {
         return filter && typeof filter === "object" && !("url" in filter) ? add.call(this, fn) : add.apply(this, arguments);
-      })(event.addListener),
+      })(methods.addListener) });
     });
   }
 
@@ -1870,6 +2259,7 @@
     const visited = makeEvent(), removed = makeEvent();
     const forget = (payload, all) => call("history.delete", payload).then((reply) => {
       removed._fire({ allHistory: all, urls: (reply && reply.urls) || [] });
+      if (reply && reply.error) throw new Error(reply.error);
     });
     let watching = false;
     const onVisited = Object.assign({}, visited, {
@@ -1884,15 +2274,24 @@
         });
       },
     });
+    // as Chrome's schema: a call missing what names its pages is refused, never widened to a default range
+    const lacking = (value, param, keys, valid) => {
+      const missing = keys.find((key) => !valid(value && value[key]));
+      return missing && Promise.reject(new Error(
+        "Error at parameter '" + param + "': Missing required property '" + missing + "'."));
+    };
+    const text = (value) => typeof value === "string", when = (value) => Number.isFinite(time(value));
     api.history = {
       search: (query, cb) => settle(cb, search(query || {})),
-      getVisits: (details, cb) => settle(cb, search({ url: details && details.url }).then((items) =>
-        items.map((entry) => ({ id: entry.id, visitId: entry.id, visitTime: entry.lastVisitTime,
-          referringVisitId: "0", transition: "link", isLocal: true })))),
+      getVisits: (details, cb) => settle(cb, lacking(details, "details", ["url"], text)
+        || search({ url: details.url }).then((items) =>
+          items.map((entry) => ({ id: entry.id, visitId: entry.id, visitTime: entry.lastVisitTime,
+            referringVisitId: "0", transition: "link", isLocal: true })))),
       addUrl: (details, cb) => settle(cb, call("history.add", details || {}).then(() => {})),
-      deleteUrl: (details, cb) => settle(cb, forget({ url: details && details.url }, false)),
-      deleteRange: (range, cb) => settle(cb, forget(
-        { start: range && range.startTime, end: range && range.endTime }, false)),
+      deleteUrl: (details, cb) => settle(cb, lacking(details, "details", ["url"], text)
+        || forget({ url: details.url }, false)),
+      deleteRange: (range, cb) => settle(cb, lacking(range, "range", ["startTime", "endTime"], when)
+        || forget({ start: time(range.startTime), end: time(range.endTime) }, false)),
       deleteAll: (cb) => settle(cb, forget({ all: true }, true)),
       onVisited,
       onVisitRemoved: removed,
@@ -1940,17 +2339,43 @@
   if (!api.browsingData && declared.includes("browsingData")) {
     const all = ["appcache", "cache", "cacheStorage", "cookies", "downloads", "fileSystems",
       "formData", "history", "indexedDB", "localStorage", "passwords", "serviceWorkers", "webSQL"];
-    const remove = (options, types) => call("browsingData.remove", {
-      since: (options && options.since) || 0, origins: options && options.origins,
-      excludeOrigins: options && options.excludeOrigins,
-      types: Object.keys(types || {}).filter((type) => types[type]),
-    }).then((reply) => expect(reply, "Removing browsing data failed."));
+    const kept = new Set(["downloads", "formData", "passwords"]);
+    const filterable = new Set(["appcache", "cache", "cacheStorage", "cookies", "fileSystems", "indexedDB",
+      "localStorage", "serviceWorkers", "webSQL"]);
+    // as in Chrome, an origin filter on a type it can't filter, or naming something not an origin, is refused
+    const remove = (options, types) => {
+      const given = options || {}, chosen = Object.keys(types || {}).filter((type) => types[type]);
+      const since = given.since == null ? 0 : time(given.since);
+      if (!Number.isFinite(since)) return Promise.reject(new Error("Error at property 'since': expected a time."));
+      // Firefox names one store; Artemis removes only from this profile's own
+      if (given.cookieStoreId != null && given.cookieStoreId !== "firefox-default") {
+        return Promise.reject(new Error("Invalid cookieStoreId: " + given.cookieStoreId));
+      }
+      const filters = [given.origins, given.excludeOrigins].filter((list) => list != null);
+      // a Firefox host is finer than the per-site records WebKit keeps: only cookies, matched exactly, of any age
+      const hostnames = given.hostnames;
+      if (hostnames != null && !(Array.isArray(hostnames) && hostnames.every((host) => typeof host === "string" && /^[^\s/?#@:]+$/.test(host)))) {
+        return Promise.reject(new Error("Hostnames must be a list of hostnames."));
+      }
+      if (hostnames != null && (filters.length || since > 0 || chosen.some((type) => type !== "cookies"))) {
+        return Promise.reject(new Error("Only cookies, from any time, can be removed by hostname."));
+      }
+      if (filters.length && chosen.some((type) => !filterable.has(type))) {
+        return Promise.reject(new Error("At least one data type doesn't support filtering by origin."));
+      }
+      if (!filters.every(Array.isArray)) return Promise.reject(new Error("Origins must be a list of origins."));
+      const bad = filters.flat().find((origin) => typeof origin !== "string" || !/^[a-z][a-z\d+.-]*:\/\/[^/?#]/i.test(origin));
+      if (bad !== undefined) return Promise.reject(new Error("'" + bad + "' is not a valid origin."));
+      return call("browsingData.remove",
+        { since, origins: given.origins, excludeOrigins: given.excludeOrigins, hostnames, types: chosen })
+        .then((reply) => expect(reply, "Removing browsing data failed."));
+    };
     api.browsingData = {
       remove: (options, types, cb) => settle(cb, remove(options, types)),
       settings: (cb) => settle(cb, Promise.resolve({
         options: { since: 0 },
         dataToRemove: Object.fromEntries(all.map((type) => [type, false])),
-        dataRemovalPermitted: Object.fromEntries(all.map((type) => [type, true])),
+        dataRemovalPermitted: Object.fromEntries(all.map((type) => [type, !kept.has(type)])),
       })),
     };
     const single = { removeAppcache: "appcache", removeCache: "cache", removeCacheStorage: "cacheStorage",
@@ -2054,6 +2479,30 @@
     };
   }
 
+  // a worker has no speech synthesis: its speech is spoken natively, which reports no word boundaries
+  if (!api.tts && declared.includes("tts")) {
+    api.tts = {
+      speak: (text, options, cb) => {
+        if (typeof options === "function") { cb = options; options = {}; }
+        const o = options || {};
+        const report = (type, charIndex) => { try { o.onEvent && o.onEvent({ type, charIndex }); } catch (e) {} };
+        const length = String(text || "").length;
+        report("start", 0);
+        const said = { text: String(text || ""), enqueue: !!o.enqueue };
+        for (const name of ["lang", "rate", "pitch", "volume", "voiceName"]) if (o[name] != null) said[name] = o[name];
+        call("tts.speak", said).then((reply) => (reply && reply.event) || "error", () => "error")
+          .then((event) => report(event, event === "end" ? length : 0));
+        return settle(cb, Promise.resolve());
+      },
+      stop: () => { call("tts.stop").catch(() => {}); },
+      pause: () => { call("tts.pause").catch(() => {}); },
+      resume: () => { call("tts.resume").catch(() => {}); },
+      isSpeaking: (cb) => settle(cb, call("tts.isSpeaking").then((reply) => !!reply.speaking)),
+      getVoices: (cb) => settle(cb, call("tts.voices").then((reply) => reply.voices || [])),
+      onVoicesChanged: makeEvent(),
+    };
+  }
+
   // === tabs.highlight — one window, one selection: the first index wins ====
   if (api.tabs && typeof api.tabs.highlight !== "function") {
     api.tabs.highlight = (info, cb) => settle(cb, (async () => {
@@ -2105,6 +2554,107 @@
         return { unregister: () => call("contentScripts.unregister", { id }).then(() => {}) };
       },
     };
+  }
+
+  // WebKit refuses a whole script over one match pattern naming a port (Chrome honours it):
+  // those patterns are left out, and a script left with none is not registered
+  if (api.scripting) for (const name of ["registerContentScripts", "updateContentScripts"]) {
+    const original = api.scripting[name];
+    if (typeof original !== "function") continue;
+    const ported = (pattern) => /^[^:]+:\/\/[^/]*:\d+\//.test(pattern);
+    api.scripting[name] = (scripts, cb) => {
+      const kept = !Array.isArray(scripts) ? scripts : scripts.flatMap((script) => {
+        if (!script || !Array.isArray(script.matches) || !script.matches.some(ported)) return [script];
+        const matches = script.matches.filter((pattern) => !ported(pattern));
+        report("warn", `scripting.${name}: "${script.id}" loses its match patterns with a port`);
+        return matches.length ? [{ ...script, matches }] : [];
+      });
+      return settle(cb, Array.isArray(kept) && !kept.length ? Promise.resolve() : original.call(api.scripting, kept));
+    };
+  }
+
+  // === WebSocket in a service worker — native, on a port of its own ========
+  // WebKit deadlocks the extension's process when its service worker constructs one
+  if (typeof importScripts === "function" && typeof WebSocket === "function"
+    && api.runtime && typeof api.runtime.connectNative === "function") {
+    class BridgedWebSocket extends EventTarget {
+      constructor(url, protocols = []) {
+        super();
+        let parsed;
+        try { parsed = new URL(url, location.href); } catch (e) { parsed = null; }
+        if (parsed && /^https?:$/.test(parsed.protocol)) parsed.protocol = parsed.protocol.replace("http", "ws");
+        protocols = typeof protocols === "string" ? [protocols] : [...protocols].map(String);
+        if (!parsed || !/^wss?:$/.test(parsed.protocol) || parsed.hash || new Set(protocols).size !== protocols.length) {
+          throw new DOMException("The URL or protocols are not a WebSocket's.", "SyntaxError");
+        }
+        Object.assign(this, { url: parsed.href, readyState: 0, protocol: "", extensions: "", bufferedAmount: 0,
+          binaryType: "blob", onopen: null, onmessage: null, onerror: null, onclose: null });
+        const emit = (event) => {
+          this.dispatchEvent(event);
+          const handler = this["on" + event.type];
+          if (typeof handler === "function") { try { handler.call(this, event); } catch (e) {} }
+        };
+        const closed = (code, reason, clean) => {
+          if (this.readyState === 3) return;
+          this.readyState = 3;
+          if (!clean) emit(new Event("error"));
+          emit(new CloseEvent("close", { code, reason, wasClean: clean }));
+        };
+        const port = this.port = api.runtime.connectNative(NATIVE_ID);
+        port.onMessage.addListener((message) => {
+          if (!message || this.readyState === 3) return;
+          if (message.socket === "open") {
+            this.readyState = 1;
+            this.protocol = message.protocol;
+            emit(new Event("open"));
+          } else if (message.socket === "message") {
+            let data = message.text;
+            if (typeof data !== "string") {
+              data = Uint8Array.from(atob(message.base64), (c) => c.charCodeAt(0)).buffer;
+              if (this.binaryType === "blob") data = new Blob([data]);
+            }
+            emit(new MessageEvent("message", { data, origin: parsed.origin }));
+          } else if (message.socket === "close") {
+            closed(message.code, message.reason, message.clean);
+          }
+        });
+        port.onDisconnect.addListener(() => closed(1006, "", false));
+        // WebKit hands a message posted before the port connected back to the worker: it is sent again
+        const open = { event: "socket.open", url: this.url, protocols };
+        port.onMessage.addListener((message) => { if (message && message.event === open.event) port.postMessage(open); });
+        port.postMessage(open);
+        // a Blob is read before it is sent, and nothing sent after it may overtake it
+        this.sending = Promise.resolve();
+      }
+
+      send(data) {
+        if (this.readyState === 0) throw new DOMException("The socket is still connecting.", "InvalidStateError");
+        if (this.readyState !== 1) return;
+        const post = (message) => { try { this.port.postMessage(message); } catch (e) {} };
+        if (data instanceof Blob) {
+          this.sending = this.sending.then(() => data.arrayBuffer()).then((buffer) => post({ base64: base64(buffer) }));
+        } else {
+          const message = data instanceof ArrayBuffer ? { base64: base64(data) }
+            : ArrayBuffer.isView(data) ? { base64: base64(data.buffer.slice(data.byteOffset, data.byteOffset + data.byteLength)) }
+            : { text: String(data) };
+          this.sending = this.sending.then(() => post(message));
+        }
+      }
+
+      close(code, reason = "") {
+        if (code !== undefined && code !== 1000 && !(code >= 3000 && code <= 4999)) {
+          throw new DOMException("The close code must be 1000 or between 3000 and 4999.", "InvalidAccessError");
+        }
+        if (this.readyState >= 2) return;
+        this.readyState = 2;
+        this.sending.then(() => { try { this.port.postMessage({ close: { code: code || 1000, reason: String(reason) } }); } catch (e) {} });
+      }
+    }
+    for (const [name, value] of [["CONNECTING", 0], ["OPEN", 1], ["CLOSING", 2], ["CLOSED", 3]]) {
+      BridgedWebSocket[name] = BridgedWebSocket.prototype[name] = value;
+    }
+    Object.defineProperty(BridgedWebSocket, "name", { value: "WebSocket" });
+    globalThis.WebSocket = BridgedWebSocket;
   }
 
   // === userScripts — a content world of the extension's own ===============
@@ -2352,6 +2902,28 @@
     }).catch(() => {});
   }
 
+  // Chrome's UrlFilter: every key in one filter must hold, any filter may match
+  const matchesFilter = (filter, raw) => {
+    // parsed by hand: a bare JavaScriptCore context has no URL constructor
+    const parts = /^([a-z][a-z0-9+.-]*):\/\/(?:[^@/?#]*@)?(\[[^\]]*\]|[^/?#:]*)(?::\d+)?([^?#]*)(?:\?([^#]*))?/i
+      .exec(String(raw));
+    if (!parts) return false;
+    const scheme = parts[1].toLowerCase(), host = parts[2].toLowerCase();
+    const path = parts[3] || "/", query = parts[4] || "";
+    const tests = {
+      hostContains: (v) => host.includes(v), hostEquals: (v) => host === v,
+      hostPrefix: (v) => host.startsWith(v), hostSuffix: (v) => host.endsWith(v),
+      pathContains: (v) => path.includes(v), pathEquals: (v) => path === v,
+      pathPrefix: (v) => path.startsWith(v), pathSuffix: (v) => path.endsWith(v),
+      queryContains: (v) => query.includes(v), queryEquals: (v) => query === v,
+      queryPrefix: (v) => query.startsWith(v), querySuffix: (v) => query.endsWith(v),
+      urlContains: (v) => raw.includes(v), urlEquals: (v) => raw === v,
+      urlPrefix: (v) => raw.startsWith(v), urlSuffix: (v) => raw.endsWith(v),
+      urlMatches: (v) => new RegExp(v).test(raw),
+      schemes: (v) => v.includes(scheme),
+    };
+    return Object.entries(filter).every(([key, value]) => !tests[key] || tests[key](value));
+  };
   // === webNavigation same-document events, derived from tabs.onUpdated ====
   // a URL change on a tab that isn't loading is a pushState or a fragment
   // jump. tabs.onUpdated is only watched once someone subscribes
@@ -2378,28 +2950,6 @@
         (previous && page(previous) === page(change.url) ? fragment : historyState)._fire(details);
       });
       api.tabs.onRemoved && api.tabs.onRemoved.addListener((tabId) => urls.delete(tabId));
-    };
-    // Chrome's UrlFilter: every key in one filter must hold, any filter may match
-    const matchesFilter = (filter, raw) => {
-      // parsed by hand: a bare JavaScriptCore context has no URL constructor
-      const parts = /^([a-z][a-z0-9+.-]*):\/\/(?:[^@/?#]*@)?(\[[^\]]*\]|[^/?#:]*)(?::\d+)?([^?#]*)(?:\?([^#]*))?/i
-        .exec(String(raw));
-      if (!parts) return false;
-      const scheme = parts[1].toLowerCase(), host = parts[2].toLowerCase();
-      const path = parts[3] || "/", query = parts[4] || "";
-      const tests = {
-        hostContains: (v) => host.includes(v), hostEquals: (v) => host === v,
-        hostPrefix: (v) => host.startsWith(v), hostSuffix: (v) => host.endsWith(v),
-        pathContains: (v) => path.includes(v), pathEquals: (v) => path === v,
-        pathPrefix: (v) => path.startsWith(v), pathSuffix: (v) => path.endsWith(v),
-        queryContains: (v) => query.includes(v), queryEquals: (v) => query === v,
-        queryPrefix: (v) => query.startsWith(v), querySuffix: (v) => query.endsWith(v),
-        urlContains: (v) => raw.includes(v), urlEquals: (v) => raw === v,
-        urlPrefix: (v) => raw.startsWith(v), urlSuffix: (v) => raw.endsWith(v),
-        urlMatches: (v) => new RegExp(v).test(raw),
-        schemes: (v) => v.includes(scheme),
-      };
-      return Object.entries(filter).every(([key, value]) => !tests[key] || tests[key](value));
     };
     const filtered = (event) => {
       const wrappers = new Map();
@@ -2529,6 +3079,21 @@
     for (const name of ["onShown", "onHidden"]) if (!(name in api.menus)) api.menus[name] = inertEvent();
     if (typeof api.menus.refresh !== "function") api.menus.refresh = (cb) => settle(cb, Promise.resolve());
   }
+  // Chrome and Firefox read a null tabId or windowId as none given; WebKit rejects the call
+  for (const action of [api.action, api.browserAction, api.pageAction]) {
+    for (const name of ["setBadgeText", "setBadgeBackgroundColor", "setTitle", "setIcon", "setPopup",
+      "getBadgeText", "getBadgeBackgroundColor", "getTitle", "getPopup"]) {
+      const original = action && action[name];
+      if (typeof original !== "function") continue;
+      action[name] = function (details, ...rest) {
+        if (details && typeof details === "object" && (details.tabId === null || details.windowId === null)) {
+          details = Object.assign({}, details);
+          for (const key of ["tabId", "windowId"]) if (details[key] === null) delete details[key];
+        }
+        return original.call(this, details, ...rest);
+      };
+    }
+  }
   // Firefox's badge text colour: Artemis draws badges in one colour
   for (const action of gecko ? [api.action, api.browserAction] : []) {
     if (!action || typeof action.setBadgeTextColor === "function") continue;
@@ -2540,6 +3105,112 @@
     api.theme = { getCurrent: (windowId, cb) => settle(typeof windowId === "function" ? windowId : cb,
       Promise.resolve({ colors: null, images: null, properties: null })), onUpdated: inertEvent() };
   }
+  // Firefox names each tab's cookie store: the one whose tabs hold it, as getAllCookieStores names it
+  if (gecko && api.tabs) {
+    const stored = (stores) => (tab) => (tab && typeof tab === "object" && !tab.cookieStoreId
+      ? { ...tab, cookieStoreId: (stores.find((store) => (store.tabIds || []).includes(tab.id)) || {}).id
+          || (tab.incognito ? "firefox-private" : "firefox-default") } : tab);
+    for (const name of ["query", "get", "getCurrent", "create", "update", "duplicate"]) {
+      const original = api.tabs[name];
+      if (typeof original !== "function") continue;
+      api.tabs[name] = (...args) => {
+        const cb = typeof args[args.length - 1] === "function" ? args.pop() : null;
+        return settle(cb, Promise.resolve(original.apply(api.tabs, args)).then(async (found) => {
+          const named = stored(firefoxStores ? await firefoxStores().catch(() => []) : []);
+          return Array.isArray(found) ? found.map(named) : named(found);
+        }));
+      };
+    }
+  }
+  // === tabs.detectLanguage — the page's text, read natively ================
+  if (api.tabs) {
+    api.tabs.detectLanguage = (tabId, cb) => {
+      if (typeof tabId === "function") { cb = tabId; tabId = undefined; }
+      const tab = typeof tabId === "number" ? api.tabs.get(tabId)
+        : Promise.resolve(api.tabs.query({ active: true, currentWindow: true })).then((tabs) => tabs && tabs[0]);
+      return settle(cb, Promise.resolve(tab)
+        .then((found) => (found && found.url ? call("tabs.detectLanguage", { url: found.url }) : null))
+        .then((reply) => (reply && reply.language) || "und"));
+    };
+  }
+
+  // === system.cpu, system.memory — this Mac's ============================
+  if (!api.system && (declared.includes("system.cpu") || declared.includes("system.memory"))) {
+    const info = () => call("system.info").then((reply) => reply || {});
+    api.system = {};
+    if (declared.includes("system.cpu")) {
+      api.system.cpu = { getInfo: (cb) => settle(cb, info().then((mac) => ({
+        numOfProcessors: mac.cores || navigator.hardwareConcurrency, modelName: mac.model || "",
+        archName: /Intel/.test(mac.model || "") ? "x86_64" : "arm64", features: [], temperatures: [],
+        processors: Array.from({ length: mac.cores || navigator.hardwareConcurrency },
+          () => ({ usage: { user: 0, kernel: 0, idle: 0, total: 0 } })),
+      }))) };
+    }
+    if (declared.includes("system.memory")) {
+      api.system.memory = { getInfo: (cb) => settle(cb, info().then((mac) => (
+        { capacity: mac.memory || 0, availableCapacity: mac.available || 0 }))) };
+    }
+  }
+
+  // === declarativeContent — rules that show the action, matched by page URL ===
+  // a css condition can't be seen from here: such a rule goes by its pageUrl alone
+  const pageAction = api.action || api.pageAction || api.browserAction;
+  if (declared.includes("declarativeContent") && pageAction && api.tabs && api.tabs.onUpdated) {
+    const dc = api.declarativeContent = api.declarativeContent || {};
+    for (const name of ["PageStateMatcher", "ShowAction", "ShowPageAction", "SetIcon", "RequestContentScript"]) {
+      dc[name] = function (fields) { Object.assign(this, fields, { instanceType: "declarativeContent." + name }); };
+    }
+    const shown = new Set();
+    let rules = null, watching = false;
+    const load = () => (rules ? Promise.resolve(rules) : call("declarativeContent.rules")
+      .then((reply) => (rules = rules || JSON.parse((reply && reply.rules) || "[]")), () => (rules = rules || [])));
+    const shows = (rule, url) => (rule.actions || []).some((a) => /\.Show(Page)?Action$/.test(a.instanceType || ""))
+      && (rule.conditions || []).some((c) => !c.pageUrl || matchesFilter(c.pageUrl, url));
+    const apply = (tab) => {
+      if (!tab || typeof tab.id !== "number") return;
+      const show = !!tab.url && rules.some((rule) => shows(rule, tab.url));
+      if (show === shown.has(tab.id)) return;
+      if (show) shown.add(tab.id); else shown.delete(tab.id);
+      try { Promise.resolve(pageAction[show ? "enable" : "disable"](tab.id)).catch(() => {}); } catch (e) {}
+    };
+    const sweep = () => {
+      if (!watching && rules.length) {
+        watching = true;
+        api.tabs.onUpdated.addListener((id, change, tab) => { if (change && (change.url || change.status)) apply(tab); });
+        if (api.tabs.onRemoved) api.tabs.onRemoved.addListener((id) => shown.delete(id));
+      }
+      return Promise.resolve(api.tabs.query({})).then((tabs) => (tabs || []).forEach(apply), () => {});
+    };
+    const change = (edit) => (first, cb) => {
+      if (typeof first === "function") { cb = first; first = undefined; }
+      return settle(cb, load().then(() => {
+        const result = edit(first);
+        return call("declarativeContent.rules", { set: JSON.stringify(rules) }).catch(() => {}).then(sweep).then(() => result);
+      }));
+    };
+    const named = (ids) => (rule) => !Array.isArray(ids) || ids.includes(rule.id);
+    Object.assign(dc.onPageChanged = dc.onPageChanged || inertEvent(), {
+      addRules: change((added) => {
+        const fresh = (added || []).map((rule) => Object.assign({ priority: 100 },
+          JSON.parse(JSON.stringify(rule)), { id: rule.id || "_" + Math.random().toString(36).slice(2) }));
+        rules.push(...fresh);
+        return fresh;
+      }),
+      removeRules: change((ids) => { rules = rules.filter((rule) => !named(ids)(rule)); }),
+      getRules: (ids, cb) => {
+        if (typeof ids === "function") { cb = ids; ids = undefined; }
+        return settle(cb, load().then(() => rules.filter(named(ids))));
+      },
+    });
+    load().then(sweep);
+  }
+
+  // Firefox's pageAction.show and hide: the action, enabled or not for a tab
+  if (api.pageAction && typeof api.pageAction.show !== "function" && typeof pageAction.enable === "function") {
+    api.pageAction.show = (tabId, cb) => settle(cb, Promise.resolve(pageAction.enable(tabId)));
+    api.pageAction.hide = (tabId, cb) => settle(cb, Promise.resolve(pageAction.disable(tabId)));
+  }
+
   // answered as Firefox does with containers turned off
   if (!api.contextualIdentities && declared.includes("contextualIdentities")) {
     const disabled = () => Promise.reject(new Error("Contextual identities are currently disabled"));
@@ -2672,6 +3343,27 @@
       api.privacy.services.autofillAddressEnabled = makeSetting("autofillAddressEnabled", false);
     }
     api.privacy.websites = api.privacy.websites || {};
+    // settings Artemis has no switch for answer as Chrome does for one an extension can't control
+    const fixed = (value) => {
+      const state = () => ({ value, levelOfControl: "not_controllable" });
+      const done = (details, cb) => settle(typeof details === "function" ? details : cb, Promise.resolve());
+      return { onChange: makeEvent(), set: done, clear: done,
+        get: (details, cb) => settle(typeof details === "function" ? details : cb, Promise.resolve(state())) };
+    };
+    const fixedSettings = {
+      network: { networkPredictionEnabled: false },
+      services: { alternateErrorPagesEnabled: false, autofillEnabled: false, autofillCreditCardEnabled: false,
+        safeBrowsingEnabled: false, safeBrowsingExtendedReportingEnabled: false, searchSuggestEnabled: true,
+        spellingServiceEnabled: false, translationServiceEnabled: false },
+      websites: { hyperlinkAuditingEnabled: false, referrersEnabled: true, doNotTrackEnabled: false,
+        thirdPartyCookiesAllowed: false, protectedContentEnabled: true, topicsEnabled: false,
+        fledgeEnabled: false, adMeasurementEnabled: false, relatedWebsiteSetsEnabled: false },
+    };
+    for (const [group, settings] of Object.entries(fixedSettings)) {
+      for (const [name, value] of Object.entries(settings)) {
+        if (!api.privacy[group][name]) api.privacy[group][name] = fixed(value);
+      }
+    }
   }
 
   // --- proxy credentials (webRequest.onAuthRequired) ---------------------

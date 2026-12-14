@@ -24,8 +24,8 @@ enum ExtensionStores {
         }
     }
 
-    /// the Chrome build claimed to the update endpoint, which refuses outdated ones
-    private static let chromeProductVersion = "131.0.0.0"
+    /// the Chrome build claimed to the update endpoint, which offers nothing whose minimum Chrome is newer
+    private static let chromeProductVersion = "\(ChromeDisguise.major).0.0.0"
 
     /// the stores' hosts, where agents' native input never goes
     static let hosts: Set = ["chromewebstore.google.com", "chrome.google.com", "addons.mozilla.org"]
@@ -64,15 +64,22 @@ enum ExtensionStores {
     /// in for the Chrome Web Store's update service, which speaks Chrome's update2 protocol
     static func newerRelease(of ext: InstalledExtension, feed: URL? = nil) async throws -> Release? {
         let current = ext.version ?? "0"
-        let release: Release?
-        if let feed = feed ?? (ext.source == .chrome ? chromeUpdateService : nil) {
-            release = try await chromeRelease(id: ext.id, version: current, feed: feed)
-        } else if ext.source == .firefox, let addon = geckoID(of: ext.webExtension.manifest) {
-            release = try await firefoxRelease(slug: addon)
-        } else {
-            release = nil
+        guard let id = ext.source == .firefox ? geckoID(of: ext.webExtension.manifest) : ext.id,
+            let release = try await Self.release(of: id, from: ext.source, version: current, feed: feed),
+            release.version.compare(current, options: .numeric) == .orderedDescending
+        else { return nil }
+        return release
+    }
+
+    /// the store's current release of what it knows as `id`: a Chrome id, or a Firefox add-on id
+    static func release(of id: String, from source: ExtensionSource, version: String = "0", feed: URL? = nil) async throws
+        -> Release?
+    {
+        if let feed = feed ?? (source == .chrome ? chromeUpdateService : nil) {
+            return try await chromeRelease(id: id, version: version, feed: feed)
         }
-        return release.flatMap { $0.version.compare(current, options: .numeric) == .orderedDescending ? $0 : nil }
+        guard source == .firefox else { return nil }
+        return try await firefoxRelease(slug: id)
     }
 
     /// the add-on id a Firefox manifest declares

@@ -126,10 +126,10 @@ extension SelfTest {
             record("tabbar: a split's chip names each of its panes",
                 titles.count == 2 && labels().contains(titles.joined(separator: ", ")), "\(labels()) want \(titles)")
             if let group, let third = space.rows(in: .today).last(where: { if case .tab = $0.kind { true } else { false } })?.tabs.first {
-                func chip() -> StripCell? {
-                    bar.subviews.compactMap { $0 as? StripCell }.first { $0.accessibilityLabel()?.hasPrefix(titles[0] + ", ") == true }
-                }
-                func parts() -> Int { chip()?.accessibilityLabel()?.components(separatedBy: ", ").count ?? 0 }
+                // the cell drawing the pane that stays; a title can still change, or hold a comma
+                let anchor = group.tabIDs.first
+                func chip() -> StripCell? { bar.subviews.compactMap { $0 as? StripCell }.first { $0.members.contains { $0 == anchor } } }
+                func parts() -> Int { chip()?.members.count ?? 0 }
                 manager.addToSplit(group, tab: third)
                 await settle { parts() == 3 }
                 let grew = parts()
@@ -137,7 +137,7 @@ extension SelfTest {
                 await settle { parts() == 2 }
                 record("tabbar: a split's chip follows its panes as they join and leave",
                     grew == 3 && parts() == 2 && chip().map { $0.pane(at: $0.bounds.width - 1) } == 1,
-                    "grew \(grew) now \(chip()?.accessibilityLabel() ?? "none") members \(group.tabIDs.count)")
+                    "grew \(grew) now \(parts()) members \(group.tabIDs.count) label \(chip()?.accessibilityLabel() ?? "none")")
             }
             if let group { manager.dissolveSplit(group) }
             try? await Task.sleep(for: .milliseconds(250))

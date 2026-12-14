@@ -102,7 +102,7 @@ struct DownloadPill: View {
     }
 
     private func status(for item: DownloadItem, many: Bool) -> String {
-        if many || item.state == .downloading { return "\(Int(downloads.fraction * 100))%" }
+        if many || item.state == .downloading { return downloads.progressText }
         return item.state == .finished ? "Open" : ""
     }
 

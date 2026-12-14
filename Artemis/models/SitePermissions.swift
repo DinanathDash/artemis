@@ -166,6 +166,15 @@ final class SitePermissionStore {
         return text
     }
 
+    /// who a question or record of `origin` is shown as from: an extension by its name, a site by its host
+    @MainActor static func asker(_ origin: String) -> String {
+        let site = origin.replacingOccurrences(of: "https://", with: "").replacingOccurrences(of: "http://", with: "")
+        guard site == origin, let url = URL(string: origin) else { return site }
+        let context = WebExtensionRuntime.controllers.values.lazy
+            .compactMap { $0.extensionContexts.first { $0.baseURL.scheme == url.scheme && $0.baseURL.host() == url.host() } }.first
+        return context.flatMap { $0.webExtension.displayName ?? $0.webExtension.displayShortName } ?? site
+    }
+
     nonisolated static func originString(_ url: URL?) -> String? {
         guard let url, let scheme = url.scheme, let host = url.host() else { return nil }
         var text = "\(scheme)://\(host)"
@@ -175,5 +184,18 @@ final class SitePermissionStore {
             text += ":\(port)"
         }
         return text
+    }
+}
+
+/// the UI delegate of a web view no person looks at as a page: its camera and microphone requests are refused,
+/// where WebKit would otherwise ask in the app's own name
+final class MediaRefusal: NSObject, WKUIDelegate {
+    static let shared = MediaRefusal()
+
+    func webView(
+        _ webView: WKWebView, requestMediaCapturePermissionFor origin: WKSecurityOrigin, initiatedByFrame frame: WKFrameInfo,
+        type: WKMediaCaptureType, decisionHandler: @escaping (WKPermissionDecision) -> Void
+    ) {
+        decisionHandler(.deny)
     }
 }

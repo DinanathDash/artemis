@@ -46,7 +46,7 @@ struct ApplePasswordsImportSheet: View {
         }
         .frame(width: 460, height: 480)
         .overlay {
-            if dropping { RoundedRectangle(cornerRadius: 12).strokeBorder(.tint, lineWidth: 3).padding(4) }
+            if dropping { RoundedRectangle(cornerRadius: Radius.inner(Radius.window, padding: 4)).strokeBorder(.tint, lineWidth: 3).padding(4) }
         }
         .dropDestination(for: URL.self) { urls, _ in
             guard let url = urls.first, !run.isBusy else { return false }
@@ -117,7 +117,8 @@ struct ApplePasswordsImportSheet: View {
 
     private func choose() {
         let panel = NSOpenPanel()
-        panel.allowedContentTypes = [.commaSeparatedText, .json, .zip, .plainText]
+        panel.allowedContentTypes =
+            [.commaSeparatedText, .json, .zip, .plainText] + [UTType(filenameExtension: "1pux")].compactMap { $0 }
         // a picked file in iCloud-synced Documents can be refused (EPERM); Downloads is reliably readable
         panel.directoryURL = FileManager.default.urls(for: .downloadsDirectory, in: .userDomainMask)[0].resolvingSymlinksInPath()
         guard panel.runModal() == .OK, let url = panel.url else { return }

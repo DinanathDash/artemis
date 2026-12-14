@@ -117,6 +117,54 @@ extension SelfTest {
             "monitors: a click focuses the shown split's pane, never the last split's",
             manager.selectedTabID == made[3].id,
             made.firstIndex { $0.id == manager.selectedTabID }.map { "pane \($0)" } ?? "none")
+
+        manager.selectedTabID = made[2].id
+        manager.isCommandBarVisible = true
+        try? await Task.sleep(for: .milliseconds(500))
+        let onBar: NSPoint? = made[3].webHost.flatMap { host in
+            let r = host.convert(host.bounds, to: nil)
+            let grid: [NSPoint] = stride(from: r.maxY - 2, to: r.minY, by: -8).flatMap { y in
+                stride(from: r.minX + 4, to: r.maxX, by: 8).map { NSPoint(x: $0, y: y) }
+            }
+            return grid.first { p in
+                content.superview?.hitTest(p).map { view in
+                    sequence(first: view, next: { $0.superview }).contains { $0 is CommandBarHost }
+                } == true
+            }
+        }
+        if let onBar { click(onBar, in: window) }
+        record(
+            "monitors: a click on the command bar over another pane keeps the bar and the focus",
+            onBar != nil && manager.isCommandBarVisible && manager.selectedTabID == made[2].id,
+            "bar point \(onBar.map { "\($0)" } ?? "none") bar \(manager.isCommandBarVisible) "
+                + (made.firstIndex { $0.id == manager.selectedTabID }.map { "pane \($0)" } ?? "none"))
+        manager.isCommandBarVisible = false
+
+        // ⌘L grows the bar out of the pill in the window's own hosting view, not a CommandBarHost
+        await settle { manager.addressBarOrigin == nil }
+        manager.selectedTabID = made[3].id
+        await settle { made[2].webView.window === window }
+        manager.editAddress()
+        try? await Task.sleep(for: .milliseconds(600))
+        let height = content.bounds.height
+        let origin = manager.addressBarOrigin ?? .zero
+        // a stretch of the field's row, in top-left window points
+        let row = origin.isEmpty
+            ? (x: content.bounds.midX - 200, y: height * 0.2 + 22) : (x: origin.minX + 16, y: origin.midY)
+        let onAddress: NSPoint? = made[2].webHost.flatMap { host in
+            let r = host.convert(host.bounds, to: nil)
+            return stride(from: row.x, to: row.x + 560, by: 8).map { NSPoint(x: $0, y: height - row.y) }
+                .first { r.contains($0) }
+        }
+        if let onAddress { click(onAddress, in: window) }
+        record(
+            "monitors: a click on the ⌘L bar over another pane keeps the bar and the focus",
+            onAddress != nil && manager.isCommandBarVisible && manager.addressBarOrigin != nil
+                && manager.selectedTabID == made[3].id,
+            "origin \(String(describing: manager.addressBarOrigin)) point \(onAddress.map { "\($0)" } ?? "none") "
+                + "bar \(manager.isCommandBarVisible) "
+                + (made.firstIndex { $0.id == manager.selectedTabID }.map { "pane \($0)" } ?? "none"))
+        manager.isCommandBarVisible = false
     }
 }
 #endif

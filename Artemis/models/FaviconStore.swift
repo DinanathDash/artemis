@@ -281,7 +281,7 @@ final class FaviconStore {
         config.httpCookieStorage = nil
         config.urlCache = nil
         config.timeoutIntervalForResource = 15
-        if let proxy = ExtensionProxyBridge.shared.activeProxy(in: profile) {
+        if let proxy = ExtensionProxyBridge.shared.activeProxy(in: profile, isPrivate: isPrivate) {
             config.proxyConfigurations = [proxy.config]
         }
         let session = URLSession(configuration: config)

@@ -17,7 +17,9 @@ actor Intelligence {
     static let settingsSearchKey = "intelligenceSettingsSearch"
     static let routingRulesKey = "intelligenceRoutingRules"
     static let captureSecretsKey = "intelligenceCaptureSecrets"
-    static let featureKeys = [tidyTitlesKey, askPageKey, iconIdeasKey, settingsSearchKey, routingRulesKey, captureSecretsKey]
+    static let askHistoryKey = "intelligenceAskHistory"
+    static let sortTabsKey = "intelligenceSortTabs"
+    static let featureKeys = [tidyTitlesKey, askPageKey, iconIdeasKey, settingsSearchKey, routingRulesKey, captureSecretsKey, askHistoryKey, sortTabsKey]
 
     @MainActor
     static func isOn(_ key: String) -> Bool {
@@ -298,7 +300,7 @@ actor Intelligence {
     }
 
     /// prewarm only when the request is at least a second away (Apple's guidance)
-    private func prepareWarmSession(instructions: String) {
+    func prepareWarmSession(instructions: String) {
         guard Self.isReady, warmSessions[instructions] == nil else { return }
         let session = LanguageModelSession(instructions: instructions)
         session.prewarm()
@@ -313,7 +315,7 @@ actor Intelligence {
     /// nil on any failure, on `feature`'s engine. `seed` nil is greedy, so the same prompt
     /// gets the same answer; a seed samples, so answers the model is unsure of differ.
     /// on-device, each call takes an empty warm session and `limit` caps the reply's tokens
-    private func generate<T: Generable & Sendable>(
+    func generate<T: Generable & Sendable>(
         _ type: T.Type, _ key: String, for feature: String, instructions: String, prompt: String,
         seed: UInt64? = nil, limit: Int? = nil
     ) async -> T? {

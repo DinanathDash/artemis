@@ -44,6 +44,33 @@ extension SelfTest {
                 && events?.first?["sig"] as? String == event.sig && events?.first?["t"] is String,
             "\(report.map { Array($0.keys).sorted() } ?? [])")
 
+        let older = Reports.App(version: "0.9.0", build: "00000000-0000", channel: "beta", commit: "0123abc")
+        var theirs = Diagnostics.event(area: "selftest", message: "an older build's error")
+        theirs.app = older
+        let decoder = JSONDecoder()
+        decoder.dateDecodingStrategy = .iso8601
+        let line = #"{"t":"2026-11-10T22:02:57Z","level":"warning","area":"selftest","message":"no build","sig":"0123456789abcdef"}"#
+        let unstamped = try? decoder.decode(Diagnostics.Event.self, from: Data(line.utf8))
+        let filed = Reports.errorReports([event, theirs] + (unstamped.map { [$0] } ?? []))
+            .compactMap { try? JSONSerialization.jsonObject(with: $0) as? [String: Any] }
+        var messagesByBuild: [String: [String]] = [:]
+        var wireKeys = Set<String>()
+        for report in filed {
+            let build = (report["app"] as? [String: Any])?["build"] as? String ?? "?"
+            for sent in report["events"] as? [[String: Any]] ?? [] {
+                messagesByBuild[build, default: []].append(sent["message"] as? String ?? "?")
+                wireKeys.formUnion(sent.keys)
+            }
+        }
+        let ownBuild: [String]? = messagesByBuild[Reports.App.current.build]
+        let olderBuild: [String]? = messagesByBuild[older.build]
+        let filedByLogger: Bool = filed.count == 2 && ownBuild == [event.message] && olderBuild == [theirs.message]
+        let fiveKeys: Bool = wireKeys == ["t", "level", "area", "message", "sig"]
+        record(
+            "reports: an error is filed under the build that logged it, one with no build under none",
+            unstamped != nil && unstamped?.app == nil && filedByLogger && fiveKeys,
+            "\(filed.count) reports \(messagesByBuild) keys \(wireKeys.sorted())")
+
         func frames(_ chain: [(String, Int)]) -> [String] {
             let root = chain.reversed().reduce(nil as [String: Any]?) { caller, frame in
                 ["binaryName": frame.0, "offsetIntoBinaryTextSegment": frame.1, "subFrames": caller.map { [$0] } ?? []]
@@ -59,6 +86,47 @@ extension SelfTest {
                 && built == frames([(app, 140), ("SwiftUI", 7), ("AppKit", 9)])
                 && built != frames([(app, 100), ("SwiftUI", 8), ("AppKit", 9)]),
             built.joined(separator: "|"))
+
+        func crash(in build: String?, version: String = "0.9.0", bundle: String = "1") -> Data {
+            let frame: [String: Any] = [
+                "binaryName": "AppKit", "binaryUUID": "11111111-2222-3333-4444-555555555555",
+                "subFrames": build.map { [["binaryName": app, "binaryUUID": $0 + "-0000-0000-000000000000"]] } ?? [],
+            ]
+            let payload: [String: Any] = [
+                "diagnosticMetaData": ["appVersion": version, "appBuildVersion": bundle],
+                "callStackTree": ["callStacks": [["callStackRootFrames": [frame]]]],
+            ]
+            return (try? JSONSerialization.data(withJSONObject: ["payload": payload])) ?? Data()
+        }
+        let earlier = Reports.app(ofCrash: crash(in: "AAAAAAAA-BBBB"))
+        let frameless = Reports.app(ofCrash: crash(in: nil))
+        let bundle = Bundle.main.infoDictionary?["CFBundleVersion"] as? String ?? ""
+        let beta = Reports.App(version: "0.9.0", build: "AAAAAAAA-BBBB", channel: "beta", commit: "abc1234")
+        var betaError = Diagnostics.event(area: "selftest", message: "a beta build's error")
+        betaError.app = beta
+        let named = Reports.app(ofCrash: crash(in: "AAAAAAAA-BBBB"), logged: [betaError])
+        record(
+            "reports: a crash is filed under the build it ran in, not the one that sends it",
+            Reports.app(ofCrash: crash(in: Reports.App.current.build)) == .current
+                && earlier == Reports.App(version: "0.9.0", build: "AAAAAAAA-BBBB")
+                && frameless == Reports.App(version: "0.9.0", build: "1")
+                && Reports.app(ofCrash: crash(in: nil, version: Reports.App.current.version, bundle: bundle)) == .current,
+            "\(earlier) \(frameless)")
+        let ownError = Diagnostics.event(area: "selftest", message: "this build's error")
+        let batches = Reports.crashReports(
+            [crash(in: Reports.App.current.build), crash(in: "AAAAAAAA-BBBB")], logged: [ownError, betaError])
+        let sent = batches.compactMap { $0.body.flatMap { try? JSONSerialization.jsonObject(with: $0) as? [String: Any] } }
+        var crashMessages: [String: [String]] = [:]
+        for report in sent {
+            let app = report["app"] as? [String: Any]
+            let key = "\(app?["build"] as? String ?? "?") \(app?["channel"] as? String ?? "-")"
+            crashMessages[key] = (report["events"] as? [[String: Any]] ?? []).map { $0["message"] as? String ?? "?" }
+        }
+        record(
+            "reports: a crash from another build goes out with that build's channel and logged events",
+            named == beta && sent.count == 2 && batches.flatMap { $0.entries }.sorted() == [0, 1] && crashMessages["AAAAAAAA-BBBB beta"] == [betaError.message]
+                && crashMessages["\(Reports.App.current.build) \(Reports.App.current.channel ?? "-")"] == [ownError.message],
+            "\(named) \(crashMessages)")
 
         let logs = FileManager.default.temporaryDirectory.appendingPathComponent("selftest-logs-\(UUID().uuidString).json")
         let saved = await Reports.saveLogs(to: logs, diagnostics: ["tabs": 3])

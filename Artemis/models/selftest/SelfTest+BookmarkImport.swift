@@ -50,16 +50,34 @@ extension SelfTest {
         }
         record("import: an exported bookmarks file parses", true)
         record(
-            "import: a top-level folder becomes one space",
+            "import: each top-level folder keeps its own list of links",
             parsed.folders.count == 1 && parsed.folders.first?.name == "Work & Things",
             parsed.folders.map(\.name).joined(separator: ", "))
         record(
-            "import: nesting flattens into the folder rather than being dropped",
+            "import: that list takes in nested links rather than dropping them",
             parsed.folders.first?.links.count == 2,
             "\(parsed.folders.first?.links.count ?? -1) links")
         record(
             "import: a bookmarklet is not a page and doesn't come across",
             parsed.folders.first?.links.allSatisfy { $0.url.scheme == "https" } == true)
+        // a Safari export's bookmarks file keeps its nesting as the file had it
+        let file = FileManager.default.temporaryDirectory.appending(path: "bookmarks-\(UUID().uuidString).html")
+        try? Data(html.utf8).write(to: file)
+        let safari = await SafariImport.readExport(file)?.profiles.first?.bookmarks ?? []
+        try? FileManager.default.removeItem(at: file)
+        func shape(_ items: [ImportedItem]) -> [String] {
+            items.map { item in
+                switch item {
+                case .tab(let tab): URL(string: tab.url)?.host() ?? "?"
+                case .folder(let name, _, let children): "\(name)[\(shape(children).joined(separator: ","))]"
+                case .split: "split"
+                }
+            }
+        }
+        record(
+            "import: a Safari export's folders come in nested, empty ones too",
+            shape(safari) == ["Bookmarks[loose.example]", "Work & Things[one.example,Nested[two.example]]", "Empty[]"],
+            "\(shape(safari))")
         let firstLink: BookmarkImport.Link? = parsed.folders.first?.links.first
         let expected = BookmarkImport.Link(
             title: "First <page>", url: URL(string: "https://one.example/a?b=1&c=2")!)
@@ -131,44 +149,110 @@ extension SelfTest {
             "import: a file whose first 2 KB end mid-character still parses",
             BookmarkImport.parse(Data(split.utf8))?.loose.first?.url.host() == "split.example")
 
-        // and the translation into spaces: folders in, pinned tabs out, nothing loaded
-        let spacesBefore = manager.spaces.count
+        func shape(_ text: String) -> String {
+            func walk(_ nodes: [BookmarkImport.Node]) -> String {
+                nodes.map {
+                    switch $0 {
+                    case .folder(let name, let children): "\(name)[\(walk(children))]"
+                    case .link(let link): "\(link.title)"
+                    }
+                }.joined(separator: " ")
+            }
+            return BookmarkImport.parse(Data(text.utf8)).map { walk($0.tree) } ?? "nil"
+        }
+        let onetab = "https://a.example/ | A\r\nhttps://b.example/x,y | B\r\n\r\nhttps://c.example/ | C\r\n"
+        let buddy = "Work\nGitHub\nhttps://github.com/\nhttps://docs.example/\n\nhttps://d.example/"
+        let tsm = #"[{"name":"Morning","windows":{"2":{"9":{"url":"https://z.example/","title":"Z","index":1},"#
+            + #""8":{"url":"https://y.example/","title":"Y","index":0}},"1":{"7":{"url":"https://x.example/","title":"X"}}}}]"#
+        let buddyJSON = #"{"collections":[{"title":"Trip","folders":[{"links":[{"url":"https://t.example/","title":"T"}]}]}]}"#
+        let buddyCSV = "Collection,Folder,Title,URL\nTrip,Hotels,\"Inn, the\",https://inn.example/\nTrip,Hotels,,https://b.example/\n"
+        let pocket = "title,url,time_added,tags,status\nRead,https://r.example/,1,,archive\nLater,https://l.example/,2,,unread\n"
+        let shapes = [onetab, buddy, tsm, buddyJSON, buddyCSV, pocket, "url,username,password\nhttps://a.example,me,pw\n"].map(shape)
+        record(
+            "import: tab lists from OneTab, Session Buddy, Tab Session Manager and Pocket keep their groups as folders",
+            BookmarkImport.parse(Data(onetab.utf8))?.folders.count == 2
+                && shapes == [
+                    "Group 1[A B] Group 2[C]", "Work[GitHub docs.example] Group 2[d.example]",
+                    "Morning[Window 1[X] Window 2[Y Z]]", "Trip[Window 1[T]]", "Trip[Hotels[Inn, the b.example]]",
+                    "Pocket archive[Read] Pocket[Later]", "nil",
+                ],
+            shapes.joined(separator: " · "))
+
+        // and the landing: one collapsed folder pinned in the profile's first space, nesting kept, nothing loaded
+        let previous = manager.currentSpace.id
         // a name typed on another tab of the same page stays that tab's
         let typed = BrowserTab(restoring: URL(string: "https://two.example/")!, pinned: false)
         manager.currentSpace.tabs.append(typed)
         manager.currentSpace.normalizeTree()
         manager.rename(typed, to: "Named here")
-        let landed = manager.importBookmarks(parsed)
+        let profile = manager.createProfile(name: "Bookmarks Self-Test", icon: "person")
+        let shelf = manager.createSpace(
+            name: "Shelf", icon: "tray", appearance: SpacePreset.all[1].appearance, profileID: profile.id)
+        let spacesBefore = manager.spaces.count
+        let landed = manager.importBookmarks(parsed, from: "bookmarks.html", into: profile.id)
         defer {
             manager.close(typed)
-            for space in manager.spaces where space.name == "Work & Things" || space.name == "Imported" {
-                manager.deleteSpace(space)
+            for space in manager.spaces where space.profileID == profile.id { manager.deleteSpace(space) }
+            manager.deleteProfile(profile)
+            if let space = manager.spaces.first(where: { $0.id == previous }) { manager.selectSpace(space) }
+        }
+        func folder(named name: String, in entries: [SidebarEntry]) -> TabFolder? {
+            entries.lazy.compactMap { entry -> TabFolder? in
+                guard case .folder(let id) = entry, let folder = shelf.folder(id), folder.name == name else { return nil }
+                return folder
+            }.first
+        }
+        func shape(_ entries: [SidebarEntry]) -> [String] {
+            entries.map { entry in
+                switch entry {
+                case .tab(let id): shelf.tabs.first { $0.id == id }?.pinnedURL?.host() ?? "?"
+                case .folder(let id): shelf.folder(id).map { "\($0.name)[\(shape($0.children).joined(separator: ","))]" } ?? "?"
+                }
             }
         }
-        record("import: it lands you in the first new space", landed?.name == "Work & Things")
+        let mark = folder(named: "Imported bookmarks from bookmarks.html", in: shelf.pinnedEntries)
         record(
-            "import: one space per folder, plus one for the loose links",
-            manager.spaces.count == spacesBefore + 2,
-            "\(manager.spaces.count) vs \(spacesBefore + 2)")
-        let imported = manager.spaces.first { $0.name == "Work & Things" }
+            "import: a bookmarks file lands as one collapsed folder in the profile's first space, nesting and empty folders kept",
+            landed === shelf && manager.spaces.count == spacesBefore && mark?.isExpanded == false
+                && shape(mark?.children ?? []) == ["loose.example", "Work & Things[one.example,Nested[two.example]]", "Empty[]"],
+            "\(landed?.name ?? "nil"), \(manager.spaces.count - spacesBefore) new spaces, \(shape(mark?.children ?? []))")
+        func tabs(in entries: [SidebarEntry]) -> [BrowserTab] {
+            entries.flatMap { entry -> [BrowserTab] in
+                switch entry {
+                case .tab(let id): shelf.tabs.filter { $0.id == id }
+                case .folder(let id): tabs(in: shelf.folder(id)?.children ?? [])
+                }
+            }
+        }
+        let imported = tabs(in: mark?.children ?? [])
+        record("import: every link is pinned", imported.count == 3 && imported.allSatisfy(\.isPinned))
         record(
-            "import: every link is pinned", imported?.tabs.allSatisfy(\.isPinned) == true)
-        // everything except the page you land on stays lazy
-        let unopened: [BrowserTab] = (imported?.tabs ?? []).filter { $0.id != imported?.selectedTabID }
-        record(
-            "import: everything but the page you land on stays lazy",
-            !unopened.isEmpty && unopened.allSatisfy { $0.pendingURL != nil },
-            "\(unopened.filter { $0.pendingURL != nil }.count)/\(unopened.count) still lazy")
-        let firstTab: BrowserTab? = imported?.tabs.first
-        let importedName: String? = firstTab?.customName
+            "import: nothing loads",
+            imported.allSatisfy { $0.pendingURL != nil },
+            "\(imported.filter { $0.pendingURL != nil }.count)/\(imported.count) still lazy")
+        let firstTab = imported.first { $0.pinnedURL?.host() == "one.example" }
         record(
             "import: the name you filed it under is the name you see",
-            importedName == "First <page>", importedName ?? "nothing")
-        let second = imported?.tabs.first { $0.pinnedURL?.host() == "two.example" }
+            firstTab?.displayTitle == "First <page>", firstTab?.displayTitle ?? "nothing")
+        let second = imported.first { $0.pinnedURL?.host() == "two.example" }
         record(
             "import: a name typed on another tab of the page neither follows it in nor changes",
             second?.displayTitle == "Second" && typed.displayTitle == "Named here",
             "\(second?.displayTitle ?? "nothing") / \(typed.displayTitle)")
+        let again = manager.importBookmarks(parsed, from: "bookmarks.html", into: profile.id)
+        record(
+            "import: the same file twice adds nothing",
+            again === shelf && shelf.pinnedEntries.count == 1,
+            "\(shelf.pinnedEntries.count) pinned entries")
+        let another = manager.createProfile(name: "Bookmarks Self-Test 2", icon: "person")
+        let other = manager.createSpace(
+            name: "Other", icon: "tray", appearance: SpacePreset.all[2].appearance, profileID: another.id)
+        let elsewhere = manager.importBookmarks(parsed, from: "bookmarks.html", into: another.id)
+        record(
+            "import: the same file into another profile lands there too",
+            elsewhere === other && other.pinnedEntries.count == 1, elsewhere?.name ?? "nothing")
+        manager.deleteSpace(other)
+        manager.deleteProfile(another)
 
         let home = URL(string: "https://favourite.import.example/")!
         let favourites = BookmarkImport.Result(
@@ -176,10 +260,10 @@ extension SelfTest {
         defer {
             for tab in manager.essentials where tab.pinnedURL?.host() == home.host() { manager.removeEssential(tab) }
         }
-        manager.importBookmarks(favourites)
+        manager.importBookmarks(favourites, from: "favourites.plist")
         let favourite = manager.essentials.first { $0.pinnedURL == home }
         if let favourite { await navigate(favourite, to: home.appending(path: "thread")) }
-        manager.importBookmarks(favourites)
+        manager.importBookmarks(favourites, from: "favourites.plist")
         let copies = manager.essentials.filter { $0.pinnedURL?.host() == home.host() }
         record(
             "import: importing again while a favourite is off its home adds no second copy",
@@ -187,7 +271,7 @@ extension SelfTest {
             "\(copies.count) copies, at \(favourite?.url?.absoluteString ?? "nil")")
         favourite?.pinnedURL = home.appending(path: "thread")
         if let favourite { await navigate(favourite, to: home) }
-        manager.importBookmarks(favourites)
+        manager.importBookmarks(favourites, from: "favourites.plist")
         let homedElsewhere = manager.essentials.filter { $0.pinnedURL?.host() == home.host() }
         record(
             "import: importing again while a favourite sits on the link, its home elsewhere, adds no second copy",

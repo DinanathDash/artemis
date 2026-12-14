@@ -12,6 +12,14 @@ final class UserScriptWorld: NSObject, WKScriptMessageHandlerWithReply {
     /// one per running extension instance, keyed as `ExtensionAPIBridge.key`
     private static var running: [String: UserScriptWorld] = [:]
     private static let handlerName = "artemisUserScript"
+    /// a port's end, either side's, while its page was locked away: told once its tab opens or is gone, its world
+    /// stopped or not
+    private static var untold: [Untold] = []
+    private struct Untold {
+        weak var page: WKWebView?
+        weak var tab: BrowserTab?
+        let tell: (WKWebView?) -> Void
+    }
     private static let remove = NSSelectorFromString("_removeUserScript:")
     /// names a document the same in every world of its frame; compat.js's `frameKey` returns this expression
     static let frameKey =
@@ -19,14 +27,21 @@ final class UserScriptWorld: NSObject, WKScriptMessageHandlerWithReply {
 
     private let world: WKContentWorld
     private weak var context: WKWebExtensionContext?
-    private var installed: [(controller: WKUserContentController, scripts: [WKUserScript], handles: Bool)] = []
+    private var installed: [(controller: WKUserContentController, scripts: [WKUserScript])] = []
+    /// the controllers carrying the message handler: each one the world installs to while messaging is on, kept
+    /// with no script left so running pages still reach the extension, until `stop`
+    private var handled: [WKUserContentController] = []
     /// `contentScripts.register` scripts by id; `install` leaves them be
     private var registered: [String: [(controller: WKUserContentController, script: WKUserScript)]] = [:]
     /// the push ports of the extension pages that have a user-script listener
     private var listeners: [WKWebExtension.MessagePort] = []
     /// `silent`: the listening pages that have answered a message with nothing
-    private var replies: [String: (reply: (String?) -> Void, silent: Int)] = [:]
+    private var replies: [String: (reply: (String?) -> Void, silent: Int, page: WKWebView)] = [:]
     private var ports: [String: (webView: WKWebView, frame: WKFrameInfo)] = [:]
+    /// ports their pages opened while locked away, by name, reaching the extension once `reopen` finds them open
+    private var held: [String: String] = [:]
+    /// ports whose connect is queued or under way; `close` takes them out, so the extension never keeps a port we ended
+    private var connecting: Set<String> = []
     /// the documents with a script listening on `runtime.onMessage`, by frame key
     private var hearing: [String: WKFrameInfo] = [:]
     private var outbox = Task<Void, Never> {}
@@ -57,18 +72,32 @@ final class UserScriptWorld: NSObject, WKScriptMessageHandlerWithReply {
     static func stop(_ key: String) {
         guard let world = running.removeValue(forKey: key) else { return }
         world.uninstall()
+        for controller in world.handled { controller.removeScriptMessageHandler(forName: handlerName, contentWorld: world.world) }
+        world.handled = []
         for (controller, script) in world.registered.values.joined() { controller.perform(remove, with: script) }
         world.listeners = []
+        world.held = [:]
         world.drop()
     }
 
     private func install(_ context: WKWebExtensionContext, in profile: UUID) {
         uninstall()
-        guard let folder = ExtensionData.userScriptFolder(of: context, in: profile)?.folder,
-            let registry = (try? Data(contentsOf: folder.appendingPathComponent("registry.json")))
-                .flatMap({ try? JSONSerialization.jsonObject(with: $0) }) as? [String: Any],
-            let entries = registry["scripts"] as? [String: [String: Any]]
-        else { return }
+        let folder = ExtensionData.userScriptFolder(of: context, in: profile)?.folder
+        let registry = folder.flatMap { try? Data(contentsOf: $0.appendingPathComponent("registry.json")) }
+            .flatMap { try? JSONSerialization.jsonObject(with: $0) } as? [String: Any] ?? [:]
+        let controllers = [false, true].filter { !$0 || context.hasAccessToPrivateData }
+            .map { SharedWebContent.userContentController(for: profile, isPrivate: $0) }.filter { $0.responds(to: Self.remove) }
+        let messaging = (registry["world"] as? [String: Any])?["messaging"] as? Bool == true
+        let handles = messaging ? controllers : []
+        for controller in handled where !handles.contains(where: { $0 === controller }) {
+            controller.removeScriptMessageHandler(forName: Self.handlerName, contentWorld: world)
+            cut(controller)
+        }
+        for controller in handles where !handled.contains(where: { $0 === controller }) {
+            controller.addScriptMessageHandler(self, contentWorld: world, name: Self.handlerName)
+        }
+        handled = handles
+        guard let folder, let entries = registry["scripts"] as? [String: [String: Any]] else { return }
         let granted = context.currentPermissionMatchPatterns.map(\.string)
         var scripts: [WKUserScript] = []
         for script in (registry["order"] as? [String] ?? entries.keys.sorted()).compactMap({ entries[$0] })
@@ -83,19 +112,15 @@ final class UserScriptWorld: NSObject, WKScriptMessageHandlerWithReply {
             }
         }
         guard !scripts.isEmpty else { return }
-        let messaging = (registry["world"] as? [String: Any])?["messaging"] as? Bool == true
         if messaging, let runtime = Self.script(
             Self.runtime(id: context.baseURL.host() ?? ""), ["runAt": "document_start", "allFrames": true],
             granted: granted, in: world)
         {
             scripts.insert(runtime, at: 0)
         }
-        for isPrivate in [false, true] where !isPrivate || context.hasAccessToPrivateData {
-            let controller = SharedWebContent.userContentController(for: profile, isPrivate: isPrivate)
-            guard controller.responds(to: Self.remove) else { continue }
-            if messaging { controller.addScriptMessageHandler(self, contentWorld: world, name: Self.handlerName) }
+        for controller in controllers {
             scripts.forEach(controller.addUserScript)
-            installed.append((controller, scripts, messaging))
+            installed.append((controller, scripts))
         }
     }
 
@@ -124,8 +149,7 @@ final class UserScriptWorld: NSObject, WKScriptMessageHandlerWithReply {
     }
 
     private func uninstall() {
-        for (controller, scripts, handles) in installed {
-            if handles { controller.removeScriptMessageHandler(forName: Self.handlerName, contentWorld: world) }
+        for (controller, scripts) in installed {
             for script in scripts { controller.perform(Self.remove, with: script) }
         }
         installed = []
@@ -166,6 +190,8 @@ final class UserScriptWorld: NSObject, WKScriptMessageHandlerWithReply {
               fire: (...args) => [...fns].map((fn) => { try { return fn(...args); } catch (e) { console.error(e); } }) };
           };
           const ports = new Map();
+          // ports a page going into the back-forward cache ended; they end in the page when it comes back
+          const ended = [];
           const runtime = {
             id: "\(id)", onMessage: event(), onConnect: event(),
             sendMessage: (...args) => {
@@ -197,7 +223,11 @@ final class UserScriptWorld: NSObject, WKScriptMessageHandlerWithReply {
             if (!listening) { listening = true; send({ type: "listen" }); }
           };
           if (window === window.top) send({ type: "start" });
-          addEventListener("pageshow", (event) => { if (event.persisted && listening) send({ type: "listen" }); });
+          addEventListener("pageshow", (event) => {
+            if (!event.persisted) return;
+            for (const port of ended.splice(0)) port.onDisconnect.fire(port);
+            if (listening) send({ type: "listen" });
+          });
           Object.defineProperty(globalThis, "__artemisUserMessage", { value: (message) => new Promise((resolve) => {
             const respond = (reply) => resolve(text(reply));
             const waiting = runtime.onMessage.fire(JSON.parse(message), { id: runtime.id }, respond).filter((result) => {
@@ -214,8 +244,11 @@ final class UserScriptWorld: NSObject, WKScriptMessageHandlerWithReply {
             ports.delete(id);
             port.onDisconnect.fire(port);
           } });
-          addEventListener("pagehide", () => {
-            for (const id of [...ports.keys()]) { ports.delete(id); send({ type: "disconnect", port: id }); }
+          addEventListener("pagehide", (event) => {
+            const gone = [...ports];
+            ports.clear();
+            if (event.persisted) ended.push(...gone.map(([, port]) => port));
+            for (const [id] of gone) send({ type: "disconnect", port: id });
           });
           globalThis.chrome = globalThis.browser = { runtime };
         })();
@@ -235,27 +268,25 @@ final class UserScriptWorld: NSObject, WKScriptMessageHandlerWithReply {
         let text = body["message"] as? String
         switch body["type"] as? String {
         case "message":
+            guard !Self.lockedAway(webView) else { break }
             let id = UUID().uuidString
-            replies[id] = ({ replyHandler($0, nil) }, 0)
+            replies[id] = ({ replyHandler($0, nil) }, 0, webView)
             enqueue {
                 guard let text, let sender = await self.describe(frame, in: webView),
-                    await self.deliver(["event": "userScripts.message", "id": id, "message": text, "frame": sender])
+                    await self.deliver(["event": "userScripts.message", "id": id, "message": text, "frame": sender], from: webView)
                 else { return self.answer(id, nil) }
             }
             return
         case "connect":
             ports[port] = (webView, frame)
             let name = body["name"] as? String ?? ""
-            enqueue {
-                guard let sender = await self.describe(frame, in: webView),
-                    await self.deliver(["event": "userScripts.connect", "port": port, "name": name, "frame": sender])
-                else { return self.close(port) }
-            }
+            if Self.lockedAway(webView) { held[port] = name } else { connect(port, name: name) }
         case "post":
-            guard ports[port] != nil, let text else { break }
-            enqueue { _ = await self.deliver(["event": "userScripts.port", "port": port, "message": text]) }
+            guard ports[port] != nil, held[port] == nil, let text, !Self.lockedAway(webView) else { break }
+            enqueue { _ = await self.deliver(["event": "userScripts.port", "port": port, "message": text], from: webView) }
         case "start" where frame.isMainFrame:
             // a new main document ends every document its web view held
+            for (id, open) in ports where open.webView === webView { ended(id) }
             enqueue { self.hearing = self.hearing.filter { $0.value.webView != nil && $0.value.webView !== webView } }
         case "listen":
             enqueue {
@@ -263,8 +294,7 @@ final class UserScriptWorld: NSObject, WKScriptMessageHandlerWithReply {
                 self.hearing[key] = frame
             }
         case "disconnect":
-            guard ports.removeValue(forKey: port) != nil else { break }
-            enqueue { _ = await self.deliver(["event": "userScripts.port", "port": port, "closed": true], waking: false) }
+            ended(port)
         default:
             break
         }
@@ -290,24 +320,111 @@ final class UserScriptWorld: NSObject, WKScriptMessageHandlerWithReply {
         return ["key": found[0], "url": found[1], "page": webView.url?.absoluteString ?? ""]
     }
 
-    /// false when no page is listening, the background having been started to listen if `waking`
-    private func deliver(_ event: [String: Any], waking: Bool = true) async -> Bool {
-        if listeners.isEmpty, waking {
+    /// a page in a locked space and its extension's scripts reach each other in neither direction
+    private static func lockedAway(_ webView: WKWebView) -> Bool { tab(of: webView)?.isLockedAway == true }
+
+    /// a page put to sleep or closed stays its tab's until it is gone
+    private static func tab(of page: WKWebView) -> BrowserTab? {
+        BrowserWindows.shared.allManagers.lazy.compactMap { $0.tab(hosting: page) }.first ?? BrowserTab.tab(retiring: page)
+    }
+
+    /// false when no page is listening or `page` is locked away, the background having been started to listen if `waking`
+    private func deliver(_ event: [String: Any], from page: WKWebView? = nil, waking: Bool = true) async -> Bool {
+        let away = { page.map(Self.lockedAway) == true }
+        if listeners.isEmpty, waking, !away() {
             context?.loadBackgroundContent { _ in }
             for _ in 0..<100 where listeners.isEmpty { try? await Task.sleep(for: .milliseconds(50)) }
         }
+        guard !away() else { return false }
         for port in listeners { port.sendMessage(event, completionHandler: nil) }
         return !listeners.isEmpty
     }
 
     private func answer(_ id: String, _ reply: String?) {
-        replies.removeValue(forKey: id)?.reply(reply)
+        guard let waiting = replies.removeValue(forKey: id) else { return }
+        waiting.reply(Self.lockedAway(waiting.page) ? nil : reply)
     }
 
+    private func connect(_ port: String, name: String) {
+        guard let (webView, frame) = ports[port] else { return }
+        connecting.insert(port)
+        enqueue {
+            guard self.connecting.contains(port) else { return }
+            if let sender = await self.describe(frame, in: webView),
+                await self.deliver(["event": "userScripts.connect", "port": port, "name": name, "frame": sender], from: webView)
+            {
+                if self.connecting.remove(port) == nil {
+                    _ = await self.deliver(["event": "userScripts.port", "port": port, "closed": true], waking: false)
+                }
+                return
+            }
+            self.connecting.remove(port)
+            if Self.lockedAway(webView), self.ports[port] != nil { self.held[port] = name } else { self.close(port) }
+        }
+    }
+
+    /// after an unlock: the held ports of pages no longer locked away reach their extension
+    static func reopen() {
+        for world in running.values {
+            for (port, name) in world.held where world.ports[port].map({ !lockedAway($0.webView) }) == true {
+                world.held[port] = nil
+                world.connect(port, name: name)
+            }
+        }
+        let ends = untold
+        untold = ends.filter { $0.tab?.isLockedAway == true }
+        for end in ends where end.tab?.isLockedAway != true { end.tell(end.page) }
+    }
+
+    private static func tellWhenOpen(_ page: WKWebView, _ tell: @escaping (WKWebView?) -> Void) {
+        if let owner = tab(of: page), owner.isLockedAway {
+            untold.append(Untold(page: page, tab: owner, tell: tell))
+        } else {
+            tell(page)
+        }
+    }
+
+    /// the page's side of a port ended: its extension hears so once, when the page is open
+    private func ended(_ id: String) {
+        guard let page = ports.removeValue(forKey: id)?.webView, held.removeValue(forKey: id) == nil else { return }
+        tellEnded(id, from: page)
+    }
+
+    private func tellEnded(_ id: String, from page: WKWebView) {
+        Self.tellWhenOpen(page) { [weak self] _ in
+            self?.enqueue { _ = await self?.deliver(["event": "userScripts.port", "port": id, "closed": true], waking: false) }
+        }
+    }
+
+    /// `controller`'s pages lost messaging: their ports end both ways, and their waiting replies end
+    private func cut(_ controller: WKUserContentController) {
+        let on = { (page: WKWebView?) in page?.configuration.userContentController === controller }
+        for (id, waiting) in replies where on(waiting.page) { answer(id, nil) }
+        for (id, open) in ports where on(open.webView) {
+            // one still connecting is told by its own connect, or never heard of
+            if held[id] == nil, !connecting.contains(id) { tellEnded(id, from: open.webView) }
+            close(id)
+        }
+    }
+
+    /// `page`'s web content process ended, and with it every port of its documents
+    static func processEnded(_ page: WKWebView) {
+        for world in running.values {
+            for (id, port) in world.ports where port.webView === page { world.ended(id) }
+        }
+    }
+
+    #if ARTEMIS_LAB
+    static func holdsPorts(of page: WKWebView) -> Bool { running.values.contains { $0.ports.values.contains { $0.webView === page } } }
+    #endif
+
     private func close(_ id: String) {
+        held.removeValue(forKey: id)
+        connecting.remove(id)
         guard let port = ports.removeValue(forKey: id) else { return }
-        port.webView.callAsyncJavaScript(
-            "__artemisUserPort(id, null, true)", arguments: ["id": id], in: port.frame, in: world)
+        Self.tellWhenOpen(port.webView) { [world, frame = port.frame] page in
+            page?.callAsyncJavaScript("__artemisUserPort(id, null, true)", arguments: ["id": id], in: frame, in: world)
+        }
     }
 
     // MARK: - From the extension
@@ -327,7 +444,7 @@ final class UserScriptWorld: NSObject, WKScriptMessageHandlerWithReply {
     /// nothing is listening: every waiting reply is empty and every port closes
     private func drop() {
         for id in Array(replies.keys) { answer(id, nil) }
-        for id in Array(ports.keys) { close(id) }
+        for id in Array(ports.keys) where held[id] == nil { close(id) }
     }
 
     /// the shim's replies, port traffic, `tabs.sendMessage` and `userScripts.execute`
@@ -347,7 +464,7 @@ final class UserScriptWorld: NSObject, WKScriptMessageHandlerWithReply {
         case "userScripts.port" where message["closed"] as? Bool == true:
             world.close(id)
         case "userScripts.port":
-            guard let port = world.ports[id], let text = message["message"] as? String else { break }
+            guard let port = world.ports[id], let text = message["message"] as? String, !lockedAway(port.webView) else { break }
             port.webView.callAsyncJavaScript(
                 "__artemisUserPort(id, message, false)", arguments: ["id": id, "message": text], in: port.frame,
                 in: world.world)
@@ -359,26 +476,31 @@ final class UserScriptWorld: NSObject, WKScriptMessageHandlerWithReply {
         return ["ok": true]
     }
 
+    private func messages(_ page: WKWebView) -> Bool { handled.contains { $0 === page.configuration.userContentController } }
+
     /// `tabs.sendMessage` for the scripts of the documents `keys` names: whether any listens there, and the
     /// first answer. with no keys, whether any listens anywhere
     private func tell(_ message: [String: Any]) async -> [String: Any] {
         guard let keys = message["keys"] as? [String], let text = message["message"] as? String else {
-            return ["ok": true, "heard": !hearing.isEmpty]
+            return ["ok": true, "heard": hearing.values.contains { $0.webView.map(messages) == true }]
         }
-        let frames = keys.compactMap { key in hearing[key].flatMap { frame in frame.webView.map { ($0, frame) } } }
+        let frames: [(WKWebView, WKFrameInfo)] = keys.compactMap { key in
+            hearing[key].flatMap { frame in frame.webView.flatMap { Self.lockedAway($0) || !messages($0) ? nil : ($0, frame) } }
+        }
         guard !frames.isEmpty else { return ["ok": true, "heard": false] }
-        let replies = AsyncStream<String?> { replies in
-            for (webView, frame) in frames {
+        let replies = AsyncStream<(Int, String?)> { replies in
+            for (index, (webView, frame)) in frames.enumerated() {
                 webView.callAsyncJavaScript(
                     "return typeof __artemisUserMessage === 'function' ? __artemisUserMessage(message) : null",
                     arguments: ["message": text], in: frame, in: world
-                ) { replies.yield((try? $0.get()) as? String) }
+                ) { replies.yield((index, (try? $0.get()) as? String)) }
             }
         }
         var left = frames.count
-        for await reply in replies {
+        for await (index, reply) in replies {
             left -= 1
-            if let reply { return ["ok": true, "heard": true, "reply": reply] }
+            // a page locked away since it was asked keeps its answer
+            if let reply, !Self.lockedAway(frames[index].0) { return ["ok": true, "heard": true, "reply": reply] }
             if left == 0 { break }
         }
         return ["ok": true, "heard": true]
@@ -390,20 +512,21 @@ final class UserScriptWorld: NSObject, WKScriptMessageHandlerWithReply {
     ) async -> [String: Any] {
         guard let keys = message["keys"] as? [String], let code = message["code"] as? [String] else { return ["ok": false] }
         let tabs = BrowserWindows.shared.allManagers.flatMap(\.allTabs).filter {
-            ProfileStore.proxyProfile(of: $0.dataStore) == profile && !$0.isHibernated
+            ProfileStore.proxyProfile(of: $0.dataStore) == profile && !$0.isHibernated && !$0.isLockedAway
                 && (!$0.isPrivate || context.hasAccessToPrivateData)
         }
         for tab in tabs {
             guard let url = tab.url, context.hasAccess(to: url, in: tab),
                 let key = try? await tab.webView.evaluateJavaScript(Self.frameKey, contentWorld: .defaultClient) as? String,
-                keys.contains(key)
+                keys.contains(key), !tab.isLockedAway
             else { continue }
             var result: Any = NSNull()
             for source in code {
+                guard !tab.isLockedAway else { return ["ok": false] }
                 let value = try? await tab.webView.evaluateJavaScript(source, contentWorld: world)
                 result = value.flatMap { JSONSerialization.isValidJSONObject([$0]) ? $0 : nil } ?? NSNull()
             }
-            return ["ok": true, "result": result]
+            return tab.isLockedAway ? ["ok": false] : ["ok": true, "result": result]
         }
         return ["ok": false]
     }

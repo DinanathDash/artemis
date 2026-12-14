@@ -122,7 +122,7 @@ struct FolderPeek: View {
         .padding(.horizontal, 10)
         .frame(height: 30)
         // flat: the panel is already glass
-        .background(Capsule().fill(ink.opacity(0.09)))
+        .background(RoundedRectangle(cornerRadius: Radius.field, style: .continuous).fill(ink.opacity(0.09)))
         .contentShape(.rect)
         .onTapGesture { isSearchFocused = true }
     }
@@ -156,7 +156,7 @@ private struct FolderPeekRow: View {
                 pane(tab)
             }
         }
-        .background(RowHighlight(opacity: isHovering ? 0.09 : 0))
+        .background(RowHighlight(opacity: isHovering ? 0.09 : 0, radius: Radius.inner(Radius.card, padding: 6)))
         .onHover { isHovering = $0 }
         .animation(Motion.hover, value: isHovering)
     }

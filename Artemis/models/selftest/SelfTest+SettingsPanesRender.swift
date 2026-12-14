@@ -41,9 +41,8 @@ extension SelfTest {
             ("Search", AnyView(SearchSettings())),
             ("Media", AnyView(MediaSettings())),
             ("Extensions", AnyView(ExtensionsSettings())),
-            ("Add-ons", AnyView(AddonsSettings())),
-            ("Intelligence", AnyView(IntelligenceSettings())),
-        ]
+            ("Add-on Store", AnyView(AddonsSettings())),
+        ] + Addons.ID.allCases.map { ($0.title, AnyView(AddonPage(id: $0))) }
         for (name, pane) in panes {
             let hosting = NSHostingView(
                 rootView: pane

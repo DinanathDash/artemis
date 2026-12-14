@@ -107,7 +107,10 @@ extension SelfTest {
             INSERT INTO moz_places VALUES (1, 'https://fox.example/', 'Fox', 7, \(foxTime), 0, 1),
               (2, 'https://den.example/', 'Den', 0, 0, 0, 0),
               (3, 'https://fox-menu.example/', 'Menu link', 3, \(foxTime - 60_000_000), 0, 0),
-              (4, 'place:sort=8', 'Recent', 0, 0, 0, 0);
+              (4, 'place:sort=8', 'Recent', 0, 0, 0, 0), (5, 'https://wiki.example/?search=%s', 'Wiki', 0, 0, 0, 0),
+              (6, 'https://posted.example/', 'Posted', 0, 0, 0, 0);
+            CREATE TABLE moz_keywords(id INTEGER PRIMARY KEY, keyword TEXT UNIQUE, place_id INTEGER, post_data TEXT);
+            INSERT INTO moz_keywords VALUES (1, 'wk', 5, NULL), (2, 'pk', 6, 'q=%s'), (3, 'fox', 1, NULL);
             INSERT INTO moz_historyvisits VALUES (1, 1, \(foxTime), 2), (2, 1, \(foxTime - 1), 1);
             INSERT INTO moz_bookmarks VALUES (1, 2, NULL, 0, 0, '', 'root________'),
               (2, 2, NULL, 1, 0, 'menu', 'menu________'), (3, 2, NULL, 1, 1, 'toolbar', 'toolbar_____'),
@@ -130,6 +133,52 @@ extension SelfTest {
              "folders":[],"splitViewData":[],"groups":[]}
             """
         put(mozLz4(session), "\(zen)/Profiles/main/zen-sessions.jsonlz4")
+        put(
+            mozLz4(
+                #"{"version":12,"engines":[{"_name":"Fox Search","_loadPath":"[user]","_metaData":{"alias":"fx"},"#
+                    + #""_urls":[{"params":[],"rels":[],"template":"https://fox-search.example/find?q=%s"}]},"#
+                    + #"{"_name":"Param Search","_metaData":{"alias":"ps"},"_urls":[{"params":[],"rels":[],"#
+                    + #""template":"https://param.example/suggest?q={searchTerms}","type":"application/x-suggestions+json"},"#
+                    + #"{"params":[{"name":"q","value":"{searchTerms}"}],"rels":[],"template":"https://param.example/s"}]},"#
+                    + #"{"_name":"No Keyword","_metaData":{},"#
+                    + #""_urls":[{"params":[],"rels":[],"template":"https://none.example/?q={searchTerms}"}]},"#
+                    + #"{"_name":"Posted","_metaData":{"alias":"po"},"_urls":[{"params":[{"name":"q","value":"{searchTerms}"}],"#
+                    + #""rels":[],"template":"https://post.example/","method":"POST"}]}]}"#),
+            "\(zen)/Profiles/main/search.json.mozlz4")
+        put(
+            #"{"version":1,"addresses":[{"guid":"a1","given-name":"Fox","additional-name":"Q","family-name":"Person","#
+                + #""organization":"Den Co","street-address":"1 Den Lane\nFlat 3","address-level2":"Foxton","#
+                + #""address-level1":"Foxshire","postal-code":"FX1 1DN","country":"gb","#
+                + #""tel":"+441234567890","email":"fox@example.com"},"#
+                + #"{"guid":"a2","deleted":true},{"guid":"a3","name":"Only Name","street-address":"2 Lane","country":"US"}],"#
+                + #""creditCards":[{"guid":"c1","cc-name":"Fox Person","cc-number-encrypted":"sealed","#
+                + #""cc-exp-month":4,"cc-exp-year":2031}]}"#,
+            "\(zen)/Profiles/main/autofill-profiles.json")
+
+        // a Zen profile whose session file lost its spaces, read from its newest dated backup
+        let rescue = "zen-rescue"
+        put(mozLz4(#"{"spaces":[],"tabs":[],"folders":[]}"#), "\(rescue)/zen-sessions.jsonlz4")
+        put(mozLz4(#"{"spaces":[{"uuid":"{x}","name":"Old"}],"tabs":[]}"#), "\(rescue)/zen-sessions-backup/zen-sessions-2026-11-01-10.jsonlz4")
+        put(
+            mozLz4(
+                #"{"spaces":[{"uuid":"{b1}","name":"Work"},{"uuid":"{b2}","name":"Play"}],"tabs":["#
+                    + #"{"pinned":true,"zenWorkspace":"{b1}","zenSyncId":"p1","index":1,"entries":[{"url":"https://one.example/","title":"One"}]},"#
+                    + #"{"pinned":true,"zenWorkspace":"{b2}","zenSyncId":"p2","index":1,"entries":[{"url":"https://two.example/","title":"Two"}]},"#
+                    + #"{"pinned":true,"zenEssential":true,"groupId":"ef","zenSyncId":"e1","index":1,"entries":[{"url":"https://mail.example/"}]}],"#
+                    + #""folders":[{"id":"ef","name":"Mail","essential":true,"pinned":true,"workspaceId":"{b1}"}],"splitViewData":[]}"#),
+            "\(rescue)/zen-sessions-backup/zen-sessions-2026-12-01-10.jsonlz4")
+        put(
+            #"{"identities":[{"userContextId":5,"public":true,"name":"Private","icon":"fingerprint"},"#
+                + #"{"userContextId":6,"public":true,"name":"Work","icon":"briefcase"}]}"#,
+            "\(rescue)/containers.json")
+        let rescued = GeckoSession.layout(.zen, folder: root.appending(path: rescue), name: "Zen", namespace: "lab/", theme: nil)
+        let rescuedSpaces = rescued.spaces[0] ?? []
+        record(
+            "import flow: an empty Zen session falls back to its newest backup; essential folders and Waterfox's Private container stay out",
+            rescuedSpaces.map(\.name) == ["Work", "Play"] && rescuedSpaces.allSatisfy { $0.pinned.count == 1 }
+                && rescued.favourites.values.joined().count == 1 && rescued.containers.values.map(\.name) == ["Work"],
+            "\(rescuedSpaces.map { "\($0.name) \($0.pinned.count)" }) favourites \(rescued.favourites.values.joined().count) "
+                + "containers \(rescued.containers.values.map(\.name))")
         _ = database(
             "\(zen)/Profiles/old/places.sqlite",
             """
@@ -154,6 +203,15 @@ extension SelfTest {
                 ('^firstPartyDomain=old.example', 'sid', 'old-zen', '.old.example', '/', \(Int(t0) + 86_400 * 3650), 1, 0),
                 ('^firstPartyDomain=%28https%2Cwww.old.example%29', 'site', 'use-site', '.old.example', '/', \(Int(t0) + 86_400 * 3650), 1, 0);
             """)
+        put(
+            mozLz4(
+                #"{"windows":[],"cookies":[{"host":"old.example","name":"live","value":"session-old","path":"/","httponly":true,"#
+                    + #""sameSite":1,"originAttributes":{"userContextId":0,"partitionKey":"","#
+                    + #""privateBrowsingId":0,"firstPartyDomain":""}},"#
+                    + #"{"host":"old.example","name":"boxed","value":"in-box","path":"/","originAttributes":{"userContextId":2}},"#
+                    + #"{"host":"old.example","name":"third","value":"partitioned","path":"/","#
+                    + #""originAttributes":{"userContextId":0,"partitionKey":"(https,news.example)"}}]}"#),
+            "\(zen)/Profiles/old/sessionstore.jsonlz4")
 
         // Safari
         func leaf(_ url: String, _ title: String) -> [String: Any] {
@@ -287,6 +345,28 @@ extension SelfTest {
                 && links(zenOld.spaces.first?.pinned ?? []) == 1
                 && zenOld.favourites.map(\.url) == ["https://chat.example/?room=a|b"],
             zenOld.spaces.map { "\($0.name) \(links($0.pinned))" }.joined(separator: ", "))
+
+        record(
+            "browser import: Firefox's site searches (engines with a keyword, then bookmark keywords) and addresses come along; "
+                + "POST searches, deleted addresses and cards stay out",
+            zenMain.searches.map { "\($0.keyword) \($0.template)" }
+                == [
+                    "fx https://fox-search.example/find?q={q}", "ps https://param.example/s?q={q}",
+                    "wk https://wiki.example/?search={q}",
+                ]
+                && zenMain.addresses.map {
+                    [$0.givenName, $0.familyName, $0.street, $0.city, $0.region, $0.country, $0.phone].joined(separator: "|")
+                } == ["Fox Q|Person|1 Den Lane\nFlat 3|Foxton|Foxshire|GB|+441234567890", "Only Name||2 Lane|||US|"]
+                && zenMain.addresses.first?.email == "fox@example.com" && zenMain.addresses.first?.postalCode == "FX1 1DN",
+            "\(zenMain.searches.map { "\($0.keyword) \($0.template)" }) \(zenMain.addresses.map { "\($0.givenName) \($0.city)" })")
+
+        let oldJar = GeckoImport.cookies(zenOld.folder.appending(path: "cookies.sqlite"), container: 0).cookies
+        record(
+            "browser import: Firefox's session cookies come from its session file and stay session-only; "
+                + "another container's and partitioned ones stay out",
+            oldJar.first { $0.name == "live" }.map { $0.isSessionOnly && $0.value == "session-old" && $0.isHTTPOnly } == true
+                && !oldJar.contains { ["in-box", "partitioned"].contains($0.value) },
+            "\(oldJar.map { "\($0.name)=\($0.value) session \($0.isSessionOnly)" })")
 
         let unanchor = anchorSpaces(manager)
         defer { unanchor() }

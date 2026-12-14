@@ -63,6 +63,39 @@ extension SelfTest {
             await settle { found = labels(in: content).first { $0.contains(host) }; return found != nil }
             return found
         }
+        // the address says when a page isn't secure, except one on this Mac or its own network
+        let away = URL(string: "http://pill.selftest.example/")!, home = URL(string: "http://pill.localhost/")!
+        func says(_ text: String, at url: URL) async -> Bool {
+            await navigate(shown, to: url)
+            await settle { labels(in: content).contains(text) }
+            return labels(in: content).contains(text)
+        }
+        let warned = await says("Not Secure, \(away.absoluteString)", at: away)
+        let quiet = await says(home.absoluteString, at: home) && !labels(in: content).contains("Not Secure, \(home.absoluteString)")
+        record("trust: the address says Not Secure on a plain http page, and not on one at home", warned && quiet, "\(warned) \(quiet)")
+        await navigate(shown, to: away)
+        _ = try? await shown.webView.evaluateJavaScript(
+            "location.href = URL.createObjectURL(new Blob(['<p>made here</p>'], {type: 'text/html'})); 0")
+        await settle { shown.url?.scheme == "blob" && !shown.isLoading }
+        let made = await originLabel("Not Secure, blob:")
+        record(
+            "trust: a page an http site made itself is marked Not Secure too", made != nil,
+            "\(shown.url?.absoluteString ?? "nil") \(made ?? "unmarked")")
+
+        // a page's ⌘-click reaches no file: or data: address that WebKit wouldn't let the page reach itself
+        let routed = shown.onOpenLink
+        var opened: [URL] = []
+        shown.onOpenLink = { url, _ in opened.append(url) }
+        for (n, target) in ["https://links.selftest.example/next", "file:///private/etc/hosts", "data:text/html,hi"].enumerated() {
+            let page = URL(string: "https://links.selftest.example/\(n)")!
+            shown.webView.loadHTMLString("<a href='\(target)' style='position:fixed;inset:0'>link</a>", baseURL: page)
+            await settle { shown.url == page && !shown.isLoading }
+            await pressNatively(on: shown.webView, .command)
+            try? await Task.sleep(for: .milliseconds(400))
+        }
+        shown.onOpenLink = routed
+        record("links: a page's ⌘-click opens no file: or data: address", opened.map(\.scheme) == ["https"], "\(opened)")
+
         let insecure = URL(string: "http://peek-origin.selftest.example/")!
         manager.peek(insecure)
         guard let peek = manager.peekTab else { return record("trust: a Peek opens", false) }
@@ -74,7 +107,110 @@ extension SelfTest {
         record(
             "trust: and follows the Peek's own navigation",
             secure != nil && secure?.contains("Not Secure") == false, secure ?? "no label")
+        func closes(in e: NSObject, depth: Int = 0) -> [String] {
+            guard depth < 60, !(e is WKWebView) else { return [] }
+            let own = (ax(e, "accessibilityLabel") as? String).map { label in
+                label.hasPrefix("Close") ? ["\(label) | \(ax(e, "accessibilityHelp") as? String ?? "")"] : []
+            } ?? []
+            return own + (ax(e, "accessibilityChildren") as? [Any] ?? []).flatMap {
+                ($0 as? NSObject).map { closes(in: $0, depth: depth + 1) } ?? []
+            }
+        }
+        let close = closes(in: content)
+        record(
+            "tooltip: a Peek's close button shows its Esc shortcut as a keycap, not in its words",
+            close.contains("Close | esc") && !close.contains { $0.hasPrefix("Close (") }, "\(close)")
         manager.closePeek()
+
+        // a page that takes the whole screen is named over it by the app, each time it enters
+        func noticed(_ text: String = "fullscreen.selftest.example is full screen. Press Esc to exit.") -> Bool {
+            NSApp.windows.contains {
+                $0.isVisible && $0.ignoresMouseEvents && !$0.canBecomeKey && labels(in: $0).contains(text)
+                    && $0.frame.height < 120 && $0.frame.maxY > ($0.parent?.frame.maxY ?? .infinity) - 60
+            }
+        }
+        func placed() -> String {
+            NSApp.windows.filter { $0.isVisible && $0.ignoresMouseEvents && !$0.canBecomeKey }.map {
+                "\($0.frame) in \($0.parent.map { "\(type(of: $0)) \($0.frame)" } ?? "none") on \($0.screen?.frame ?? .zero)"
+            }.joined(separator: "; ")
+        }
+        func filling() -> Bool { shown.webView.fullscreenState == .inFullscreen }
+        func enter(_ mode: String, named: String = "fullscreen.selftest.example is full screen. Press Esc to exit.") async -> Bool {
+            _ = try? await shown.webView.evaluateJavaScript("window.mode = '\(mode)'; 0")
+            await pressNatively(on: shown.webView)
+            await settle(.seconds(5)) { filling() }
+            await settle { noticed(named) }
+            return filling()
+        }
+        func leave() async {
+            _ = try? await shown.webView.evaluateJavaScript("document.exitFullscreen?.().catch(() => {}); 0")
+            await settle(.seconds(5)) { shown.webView.fullscreenState == .notInFullscreen }
+        }
+        let theatre = URL(string: "https://fullscreen.selftest.example/")!
+        shown.webView.loadHTMLString("""
+            <body style='margin:0'><video id=v muted playsinline style='width:8px;height:8px'></video>
+            <div style='position:fixed;inset:0' onclick="mode == 'video' ? v.webkitEnterFullscreen() : document.documentElement.requestFullscreen()"></div>
+            <script>
+            addEventListener('keydown', e => { e.preventDefault(); e.stopImmediatePropagation() }, true)
+            const c = document.createElement('canvas'); c.getContext('2d').fillRect(0, 0, 8, 8)
+            v.srcObject = c.captureStream(); v.play()
+            </script>
+            """, baseURL: theatre)
+        await settle { shown.url == theatre && !shown.isLoading }
+        if await enter("page") {
+            let first = noticed()
+            await leave()
+            let gone = !noticed()
+            let again = await enter("page") && noticed()
+            let againAt = placed()
+            record(
+                "trust: a page taking the whole screen is named over it, out of its reach, each time it enters",
+                first && gone && again, "first \(first), gone after \(gone), again \(again) at \(againAt)")
+            for type in [NSEvent.EventType.keyDown, .keyUp] {
+                guard let esc = NSEvent.keyEvent(
+                    with: type, location: .zero, modifierFlags: [], timestamp: ProcessInfo.processInfo.systemUptime,
+                    windowNumber: shown.webView.window?.windowNumber ?? 0, context: nil,
+                    characters: "\u{1b}", charactersIgnoringModifiers: "\u{1b}", isARepeat: false, keyCode: 53)
+                else { continue }
+                shown.webView.window?.makeFirstResponder(shown.webView)
+                shown.webView.window?.sendEvent(esc)
+            }
+            await settle(.seconds(5)) { shown.webView.fullscreenState == .notInFullscreen }
+            record("trust: Esc leaves full screen even when the page swallows it", !filling(), "\(shown.webView.fullscreenState.rawValue)")
+            await leave()
+            let video = await enter("video")
+            let playing = (try? await shown.webView.evaluateJavaScript("v.webkitDisplayingFullscreen")) as? Bool == true
+            if video || playing {
+                record("trust: a video taken full screen is named too", noticed(), "state \(shown.webView.fullscreenState.rawValue) at \(placed())")
+            } else {
+                note("trust: the video never went full screen")
+            }
+            _ = try? await shown.webView.evaluateJavaScript("v.webkitExitFullscreen?.(); 0")
+            await leave()
+            let local = FileManager.default.temporaryDirectory.appending(path: "artemis-selftest-fullscreen.html")
+            try? Data("""
+                <body style='margin:0'><div style='position:fixed;inset:0' onclick="document.title = 'pressed'; \
+                document.documentElement.requestFullscreen().catch(e => document.title = e.name)"></div>
+                """.utf8).write(to: local)
+            let plain = manager.newTab(url: URL(string: "about:blank"), select: true)
+            try? await Task.sleep(for: .milliseconds(300))
+            plain.webView.loadFileURL(local, allowingReadAccessTo: local)
+            await settle { plain.url == local && !plain.isLoading }
+            try? await Task.sleep(for: .milliseconds(500))
+            await pressNatively(on: plain.webView)
+            await settle(.seconds(5)) { plain.webView.fullscreenState == .inFullscreen }
+            await settle { noticed("This page is full screen. Press Esc to exit.") }
+            record(
+                "trust: a page with no host is named as this page",
+                noticed("This page is full screen. Press Esc to exit."),
+                "state \(plain.webView.fullscreenState.rawValue), title \(plain.webView.title ?? "-")")
+            _ = try? await plain.webView.evaluateJavaScript("document.exitFullscreen?.().catch(() => {}); 0")
+            await settle(.seconds(5)) { plain.webView.fullscreenState == .notInFullscreen }
+            manager.close(plain)
+            try? FileManager.default.removeItem(at: local)
+        } else {
+            note("trust: the page never went full screen (lab window not frontmost?)")
+        }
 
         // a prompt waits for its tab to be shown, and a new page drops it
         let origin = "https://accounts.google.com.session-check.evil.com"

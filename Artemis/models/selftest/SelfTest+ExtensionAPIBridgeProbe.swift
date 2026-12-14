@@ -34,7 +34,7 @@ extension SelfTest {
         let manifest: [String: Any] = [
             "manifest_version": 3, "name": "Artemis Bridge Probe", "version": "1.0",
             "background": ["service_worker": "bg.js"],
-            "permissions": ["offscreen", "storage", "clipboardWrite", "identity", "sidePanel", "favicon"],
+            "permissions": ["offscreen", "storage", "clipboardWrite", "identity", "sidePanel", "favicon", "system.memory"],
             "side_panel": ["default_path": "off.html"],
         ]
         try? JSONSerialization.data(withJSONObject: manifest)
@@ -130,6 +130,21 @@ extension SelfTest {
             stray.close()
             record("bridge: a side panel attaches to the browser window, not the key one",
                 opened?["ok"] as? Bool == true && attached, opened.map { "\($0)" } ?? "nil")
+            let hostRefs = { () -> mach_port_urefs_t in
+                let host = mach_host_self()
+                defer { mach_port_deallocate(mach_task_self_, host) }
+                var refs: mach_port_urefs_t = 0
+                mach_port_get_refs(mach_task_self_, host, MACH_PORT_RIGHT_SEND, &refs)
+                return refs
+            }
+            let refsBefore = hostRefs()
+            var info: [String: Any]?
+            for _ in 0..<20 { info = await ExtensionAPIBridge.shared.handle(["artemisCompat": "system.info"], for: ext.context) }
+            let refsAfter = hostRefs()
+            let (available, memory) = (info?["available"] as? Double ?? 0, info?["memory"] as? Double ?? 0)
+            record("bridge: system.info reads free memory and gives back each host port reference it takes",
+                available > 0 && available < memory && refsAfter == refsBefore,
+                "\(refsBefore) → \(refsAfter) send refs, \(Int(available / 1e6)) of \(Int(memory / 1e6)) MB free")
         } catch {
             record("bridge: probe extension installs", false, error.localizedDescription)
         }

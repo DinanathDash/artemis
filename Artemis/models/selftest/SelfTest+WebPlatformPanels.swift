@@ -206,7 +206,6 @@ extension SelfTest {
 
         // an app link from a popup names its opener, and an empty site is never remembered
         let existing = Set(manager.currentSpace.tabs.map(\.id))
-        await settle { tab.webView.window != nil }
         await pressNatively(on: tab.webView)
         _ = try? await tab.webView.callAsyncJavaScript("window.open('mailto:someone@example.com')", contentWorld: .page)
         var popup: BrowserTab?

@@ -72,10 +72,10 @@ extension SelfTest {
             halves.count == 1 && box.value == 150, "\(halves.count) sliders, 200 → \(box.value)")
     }
 
-    /// Settings › Intelligence drawn with "Icon ideas" off, then on: its switch's frame in each, and the box
+    /// the Intelligence page drawn with "Icon ideas" off, then on: its switch's frame in each, and the box
     /// round every pixel left of the switches that differs, in points
     static func featureSwitchChange(withEngine: Bool, manager: TabManager) async -> (off: CGRect, on: CGRect, box: CGRect)? {
-        let defaults = UserDefaults.standard, key = Intelligence.iconIdeasKey, engineKey = Intelligence.engineKey(key)
+        let defaults = UserDefaults.standard, key = IntelligenceKeys.iconIdeas, engineKey = IntelligenceKeys.engine(key)
         let before = (defaults.object(forKey: key), defaults.object(forKey: engineKey), IntelligenceEngine.all)
         let engine = IntelligenceEngine(
             id: UUID(), name: "Selftest", baseURL: URL(string: "http://localhost:11434/v1")!, model: "selftest", wordBudget: 1500)
@@ -83,7 +83,7 @@ extension SelfTest {
         defaults.set(withEngine ? engine.id.uuidString : nil, forKey: engineKey)
         defaults.set(false, forKey: key)
         let hosting = NSHostingView(
-            rootView: IntelligenceSettings()
+            rootView: SettingsPage { IntelligenceSections() }
                 .environment(manager)
                 .environment(ExtensionManager.shared)
                 .environment(TooltipState()))

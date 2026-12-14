@@ -62,6 +62,32 @@ extension SelfTest {
         record("shortcuts: a row number past the end does nothing",
             manager.selectedTabID == second.id)
 
+        // a favourite shown over `second`: Next then Previous Tab come back to it
+        manager.toggleEssential(first)
+        manager.selectedTabID = second.id
+        manager.selectedTabID = first.id
+        manager.selectNextTab()
+        let next = manager.selectedTab
+        manager.selectPreviousTab()
+        record("shortcuts: Next then Previous Tab from a favourite come back to it",
+            manager.selectedTabID == first.id && next?.id != first.id,
+            "next \(next?.isEssential == true ? "favourite" : "tab") back \(manager.selectedTabID == first.id)")
+        manager.toggleEssential(first)
+
+        // a pinned tab on screen while its section is hidden: Next and Previous Tab still move
+        manager.togglePin(first)
+        manager.setPinnedCollapsed(manager.currentSpace, true)
+        manager.selectedTabID = first.id
+        manager.selectNextTab()
+        let forward = manager.selectedTabID
+        manager.selectedTabID = first.id
+        manager.selectPreviousTab()
+        let back = manager.selectedTabID
+        manager.setPinnedCollapsed(manager.currentSpace, false)
+        manager.togglePin(first)
+        record("shortcuts: Next and Previous Tab move from a pinned tab while pinned tabs are hidden",
+            forward != first.id && back != first.id, "moved \(forward != first.id) \(back != first.id)")
+
         // ⌃⇥: back to the tab you were on before this one
         manager.selectedTabID = first.id
         manager.selectedTabID = second.id

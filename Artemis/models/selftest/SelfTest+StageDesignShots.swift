@@ -128,7 +128,7 @@ extension SelfTest {
             let importing = ImportModel(browsers: browsers)
             importing.choose(browsers[0])
             let imported = ImportModel(browsers: browsers)
-            imported.phase = .done(["1,200 history items", "340 cookies"])
+            imported.phase = .done([.ok("1,200 history items"), .ok("340 cookies")])
             let writing = FeedbackDraft(page: URL(string: "https://designshots.test/page"), isPrivate: false)
             writing.message = "The sidebar flickers when I switch spaces."
             let sent = FeedbackDraft(page: nil, isPrivate: false)

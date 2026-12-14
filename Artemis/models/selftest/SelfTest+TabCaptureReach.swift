@@ -36,7 +36,7 @@ extension SelfTest {
         try? FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
         try? """
             {"manifest_version": 3, "name": "Artemis Capture Probe", "version": "1.0",
-             "permissions": ["tabCapture"], "host_permissions": ["https://capture.selftest.example/*"]}
+             "permissions": ["tabCapture", "activeTab"], "host_permissions": ["https://capture.selftest.example/*"]}
             """.write(to: folder.appendingPathComponent("manifest.json"), atomically: true, encoding: .utf8)
         guard let ext = try? await manager.installFromDisk(folder) else {
             return record("tab capture: the probe installs", false)
@@ -65,6 +65,31 @@ extension SelfTest {
         record(
             "tab capture: a captured tab that moves to a site the extension can't reach is out of its reach",
             first["ok"] as? Bool == true && moved["error"] as? String == "Cannot capture this tab.", "\(first) then \(moved)")
+        let french = """
+            <html lang="fr"><title>Page</title><body><p>Le chat dort sur le canapé pendant que la pluie tombe doucement
+            sur la ville, et les enfants lisent leurs livres préférés à côté de la cheminée.</p></body></html>
+            """
+        let language = { (address: String) async -> String in
+            site.webView.loadHTMLString(french, baseURL: URL(string: address))
+            await settle { site.url?.absoluteString == address && !site.isLoading }
+            let reply = await ExtensionAPIBridge.shared.handle(
+                ["artemisCompat": "tabs.detectLanguage", "url": address], for: context)
+            return reply?["language"] as? String ?? "nil"
+        }
+        let reached = await language("https://capture.selftest.example/fr")
+        let unreached = await language("https://elsewhere.selftest.example/fr")
+        record("bridge: tabs.detectLanguage reads only a page the extension may reach",
+            reached == "fr" && unreached == "und", "\(reached) then \(unreached)")
+        let twins = (0..<3).map { _ in tabs.newTab(url: nil, select: false) }
+        defer { twins.forEach { tabs.close($0) } }
+        let twinned = "https://elsewhere.selftest.example/twin"
+        for twin in twins { twin.webView.loadHTMLString(french, baseURL: URL(string: twinned)) }
+        await settle { twins.allSatisfy { $0.url?.absoluteString == twinned && !$0.isLoading } }
+        context.userGesturePerformed(in: twins[1])
+        let granted = await ExtensionAPIBridge.shared.handle(
+            ["artemisCompat": "tabs.detectLanguage", "url": twinned], for: context)?["language"] as? String ?? "nil"
+        record("bridge: tabs.detectLanguage reads the one of several same-address tabs the extension may reach",
+            granted == "fr", granted)
     }
 }
 #endif

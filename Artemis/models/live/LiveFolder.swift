@@ -131,11 +131,13 @@ extension TabManager {
     func newLiveFolder(fromFeed feed: URL, page: BrowserTab) {
         let space = currentSpace
         Task {
-            guard let found = await Feeds.discover(from: feed, in: space).first else {
+            let feeds = try? await Feeds.discover(from: feed, in: space)
+            guard let found = feeds?.first else {
                 guard LiveSource.admittedProfile(of: space) != nil else { return }
                 let draft = LiveFolderDraft(page: feed)
                 draft.kind = .feed
                 draft.found = []
+                draft.isUnreachable = feeds == nil
                 liveFolderDraft = draft
                 return
             }

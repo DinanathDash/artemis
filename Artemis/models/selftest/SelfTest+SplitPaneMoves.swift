@@ -60,6 +60,16 @@ extension SelfTest {
             "split panes: a drop beside a pane closed mid-drag keeps both remaining panes",
             trio.leafCount == 2 && trio.contains(panes[0].id), "\(trio.leafCount) panes")
         for tab in panes.prefix(2) { manager.close(tab) }
+
+        let three = (0..<3).map { _ in manager.newTab(url: nil, select: false) }
+        defer { for tab in three { manager.close(tab) } }
+        guard let tiles = manager.createSplit(three) else { return record("split panes: third split created", false) }
+        manager.rearrangeSplit(tiles, .besideLeaf(dragged: three[2].id, target: three[0].id, axis: .rows, before: false))
+        let row = manager.currentSpace.visibleRows.first { $0.id == "group-\(tiles.id)" }?.tabs.map(\.id) ?? []
+        let named = { (ids: [UUID]) in ids.map { id in String(three.firstIndex { $0.id == id } ?? -1) }.joined() }
+        record(
+            "split panes: after a pane moves in the content, the sidebar row lists the panes in tiling order",
+            row == tiles.tabIDs, "row \(named(row)) tiling \(named(tiles.tabIDs))")
     }
 }
 #endif

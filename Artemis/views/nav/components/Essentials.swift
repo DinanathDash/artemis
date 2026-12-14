@@ -12,6 +12,7 @@ struct EssentialsGrid: View {
     @Environment(SidebarDragState.self) private var drag
     @State private var frames: [EssentialFrame] = []
 
+    let tabs: [BrowserTab]
     /// the slot the favourites open a gap at while a drag hovers (nil = none).
     /// the gap is empty — the floating ghost shows what lands there
     var previewIndex: Int?
@@ -24,7 +25,7 @@ struct EssentialsGrid: View {
 
     /// the dragged favourite is left out
     private var items: [BrowserTab] {
-        tabManager.essentials.filter { $0.id != hiddenID }
+        tabs.filter { $0.id != hiddenID }
     }
 
     /// where the reflow gap sits in the rendered sequence, if shown at all
@@ -94,7 +95,7 @@ struct EssentialsGrid: View {
             .onChanged { value in
                 if drag.tab == nil {
                     guard let hit = frames.first(where: { $0.rect.contains(value.startLocation) }),
-                        let tab = tabManager.essentials.first(where: { $0.id == hit.id })
+                        let tab = tabs.first(where: { $0.id == hit.id })
                     else { return }
                     let grab = CGSize(
                         width: value.startLocation.x - hit.rect.minX,

@@ -190,6 +190,7 @@ final class WebNotifications: NSObject, WKScriptMessageHandler, UNUserNotificati
     /// A click reveals the tab in the window it answers to, waking it
     func respond(to identifier: String, clicked: Bool) {
         if ExtensionAPIBridge.shared.notificationResponded(identifier, clicked: clicked) { return }
+        if PageWatcher.shared.respond(to: identifier, clicked: clicked) { return }
         let parts = identifier.split(separator: "/", maxSplits: 1).map(String.init)
         guard parts.count == 2, let tabID = UUID(uuidString: parts[0]),
             let tab = BrowserWindows.shared.allManagers.lazy.flatMap(\.allTabs).first(where: { $0.id == tabID })

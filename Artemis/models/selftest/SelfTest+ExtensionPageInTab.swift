@@ -187,7 +187,40 @@ extension SelfTest {
             record(sandboxName + " (\(kind))", title == "refused refused evaluated ?role=detect#nonce undefined", title)
             tabs.close(tab)
         }
+        let asked = SitePermissionStore.originString(context.baseURL) ?? ""
+        let shown = [asked, "https://selftest.example", "http://127.0.0.1:8080"].map(SitePermissionStore.asker)
+        record(
+            "extension page: its camera or microphone question is shown under the extension's name, a site's under its host",
+            shown == ["Artemis Sandbox Probe", "selftest.example", "127.0.0.1:8080"], "\(asked) -> \(shown)")
+        let hidden = [PageWatcher.labHiddenView(), BoostEditorHost(source: "", language: "css", text: "").webView]
+        var answers: [WKPermissionDecision?] = []
+        let frames = FrameCatcher()
+        let probe = WKWebView(frame: .zero, configuration: WKWebViewConfiguration())
+        probe.navigationDelegate = frames
+        probe.loadHTMLString("<p>x", baseURL: URL(string: "https://selftest.example/"))
+        for _ in 0..<50 where frames.frame == nil { try? await Task.sleep(for: .milliseconds(100)) }
+        if let frame = frames.frame {
+            for view in hidden {
+                var answer: WKPermissionDecision?
+                view.uiDelegate?.webView?(view, requestMediaCapturePermissionFor: frame.securityOrigin, initiatedByFrame: frame, type: .camera) {
+                    answer = $0
+                }
+                answers.append(answer)
+            }
+        }
+        record(
+            "hidden pages: a watched page's and the Boost editor's web views refuse the camera themselves",
+            answers == [.deny, .deny], "\(answers.map { $0.map { "\($0.rawValue)" } ?? "unanswered" })")
         manager.remove(ext)
+    }
+}
+
+private final class FrameCatcher: NSObject, WKNavigationDelegate {
+    var frame: WKFrameInfo?
+
+    func webView(_ webView: WKWebView, decidePolicyFor action: WKNavigationAction) async -> WKNavigationActionPolicy {
+        frame = action.targetFrame
+        return .allow
     }
 }
 #endif

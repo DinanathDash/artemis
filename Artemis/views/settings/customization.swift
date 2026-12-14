@@ -516,6 +516,8 @@ private struct AppIconTile: View {
     let isSelected: Bool
     let isFetching: Bool
     let select: () -> Void
+    /// concentric with the icon's plate: its 215/1024 corner, 100/1024 inside the 64 pt frame, plus the padding
+    private static let corner: CGFloat = (215 + 100) * 64 / 1024 + 6
 
     var body: some View {
         Button(action: select) {
@@ -536,7 +538,7 @@ private struct AppIconTile: View {
             .padding(6)
             .frame(maxWidth: .infinity)
             .background(
-                RoundedRectangle(cornerRadius: Radius.row, style: .continuous)
+                RoundedRectangle(cornerRadius: Self.corner, style: .continuous)
                     .fill(isSelected ? Color.accentColor.opacity(0.18) : .clear))
             .contentShape(Rectangle())
         }

@@ -52,9 +52,11 @@ extension SelfTest {
             </body></html>
             """
         guard let served = serveLoopback(page) else { return record("devmode: serves its page", false) }
-        let tab = manager.newTab(url: URL(string: "http://127.0.0.1:\(served.port)/")!, select: false)
+        let selected = manager.selectedTabID
+        let tab = manager.newTab(url: URL(string: "http://127.0.0.1:\(served.port)/")!, select: true)
         defer {
             close(served.socket)
+            manager.selectedTabID = selected
             manager.close(tab)
             UserDefaults.standard.removeObject(forKey: DevMode.enabledKey)
             DevMode.enabledChanged()
@@ -183,6 +185,9 @@ extension SelfTest {
         } else {
             record("devmode: the Web Inspector opens docked under the page, with no window of its own on screen at any moment", false, "no inspector command")
         }
+        // the records below lay the page out in hosts of their own: a blank tab shown in its space keeps every browser window off it
+        let aside = manager.newTab(opensBar: false)
+        defer { manager.close(aside) }
         record(
             "devmode: the inspector answers the bar's console, network and element picker",
             ["isVisible", "showConsole", "showResources", "toggleElementSelection"].allSatisfy {
@@ -209,6 +214,7 @@ extension SelfTest {
         window.orderFront(nil)
         defer { window.orderOut(nil) }
         // a host only takes a page no browser window holds
+        await settle(.seconds(4)) { tab.webView.window == nil }
         tab.webView.removeFromSuperview()
         host.host(tab.webView, borrowed: false)
         func inner() async -> String {
@@ -321,16 +327,23 @@ extension SelfTest {
                 && DevMode.code("http://192.168.1.20:5173/").map { $0.width == $0.height && $0.width > 20 } == true,
             DevMode.lanAddress ?? "no address")
         let system = String((await inner()).suffix(5))
+        func scheme(awaiting want: String) async -> String {
+            var seen = ""
+            for _ in 0..<20 {
+                seen = String((await inner()).suffix(5))
+                if seen == want { break }
+                try? await Task.sleep(for: .milliseconds(150))
+            }
+            return seen
+        }
         tab.devDark = system != " dark"
-        try? await Task.sleep(for: .milliseconds(300))
-        let flipped = String((await inner()).suffix(5))
+        let flipped = await scheme(awaiting: system == " dark" ? "light" : " dark")
         tab.devDark = nil
-        try? await Task.sleep(for: .milliseconds(300))
-        let restored = String((await inner()).suffix(5))
+        let restored = await scheme(awaiting: system)
         record(
             "devmode: the appearance override flips the page's colour scheme, and off gives the system's back",
             flipped != system && [" dark", "light"].contains(flipped) && restored == system,
-            "system\(system), overridden\(flipped)")
+            "system\(system), overridden\(flipped), restored\(restored)")
         tab.devDark = system != " dark"
         tab.devPrint = true
         tab.hibernate()
@@ -385,7 +398,7 @@ extension SelfTest {
         incognito.close(secret)
 
         let scout = ScoutWindow.open(URL(string: "http://127.0.0.1:\(served.port)/scout")!)
-        let scoutTab = { BrowserWindows.shared.manager(for: scout)?.allTabs.first }
+        let scoutTab = { BrowserWindows.shared.manager(for: scout)?.privateSpace?.tabs.first }
         await settle(.seconds(8)) { scoutTab()?.devLog.count == 4 }
         func labels(_ e: NSObject, _ depth: Int = 0) -> [String] {
             guard depth < 60 else { return [] }
@@ -413,17 +426,25 @@ extension SelfTest {
         manager.isCommandBarVisible = false
         tab.devOpen = nil
         try? await Task.sleep(for: .seconds(1))
-        let quiet = await mainTurns(5), restingMemory = footprint()
+        let quiet = await mainTurns(5)
+        var flooded = (steady: Int.max, worst: 0), samples = [footprint()]
         _ = try? await tab.webView.evaluateJavaScript(Self.floodSource)
-        let flooded = await mainTurns(8), floodMemory = footprint()
+        for _ in 0..<8 {
+            let second = await mainTurns(1)
+            flooded = (min(flooded.steady, second.steady), max(flooded.worst, second.worst))
+            samples.append(footprint())
+        }
         tab.devOpen = .console
         let kept = tab.devLog.count
         _ = try? await tab.webView.evaluateJavaScript("clearInterval(window.flood); 0")
+        // MB a second the flood holds on to: the median second, so a one-off step elsewhere in the app can't count
+        let growth = zip(samples, samples.dropFirst()).map { $1 - $0 }.sorted()[samples.count / 2 - 1]
         record(
             "devmode: a page logging 10,000 lines a second keeps 500 rows and leaves the window its turns",
-            kept == 500 && flooded.steady <= quiet.steady + 12 && flooded.worst < 500 && floodMemory - restingMemory < 64,
+            kept == 500 && flooded.steady <= quiet.steady + 12 && flooded.worst < 500 && growth < 1,
             "longest turn, calmest second / worst second: quiet \(quiet.steady) / \(quiet.worst) ms; flooded \(flooded.steady) / \(flooded.worst) ms; "
-                + "app memory \(Int(restingMemory)) -> \(Int(floodMemory)) MB; \(kept) rows")
+                + "app memory each second \(samples.map { String(Int($0)) }.joined(separator: " ")) MB, "
+                + "median \(String(format: "%.2f", growth)) MB/s; \(kept) rows")
 
         tab.webViewWebContentProcessDidTerminate(tab.webView)
         await settle(.seconds(8)) { !tab.isLoading && counts() == "3 errors, 2 warnings" }

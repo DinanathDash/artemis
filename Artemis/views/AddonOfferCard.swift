@@ -32,8 +32,9 @@ struct AddonOfferCard: View {
                         guard addons.installed.contains(id), manager.card == .addon(id) else { return }
                         manager.card = nil
                         if id == .agent { manager.showAgent() }
-                        if id == .intelligence { SettingsView.open(.intelligence) }
-                        if id == .capture, let tab = manager.unlockedContentTab, tab.url != nil { PageCaptureFlow.pick(on: tab) }
+                        if id == .intelligence { SettingsView.open(.addon(.intelligence)) }
+                        if id == .easels { manager.newEasel() }
+                        if id == .capture, let tab = manager.unlockedContentTab, tab.url != nil { Addons.capture?.pick(on: tab.webView) }
                         if let tab = manager.unlockedContentTab, tab.url != nil,
                             let command = AddonPlugins.shared.commands.first(where: { $0.owner == id })
                         {

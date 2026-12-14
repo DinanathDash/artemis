@@ -15,6 +15,8 @@ nonisolated enum Diagnostics {
         let area: String
         let message: String
         let sig: String
+        /// the build that logged it; a log line without one decodes as nil
+        var app: Reports.App? = .current
     }
 
     static let capacity = 300

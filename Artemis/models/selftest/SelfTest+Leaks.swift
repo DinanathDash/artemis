@@ -53,6 +53,20 @@ extension SelfTest {
         // AppKit's focus ring and SwiftUI each keep the last closed page's shell, never its process
         await expectGone("leaks: dismissed Peeks take their pages with them", peeks.count == 3 ? peeks.dropLast().flatMap { $0 } : [])
 
+        var splits: [[Held]] = []
+        for round in 0..<3 {
+            let left = manager.newTab(url: page("leak-pane\(round)a"), select: true)
+            let right = manager.newTab(url: page("leak-pane\(round)b"), select: false)
+            await left.settle()
+            await right.settle()
+            guard manager.createSplit([left, right]) != nil else { break }
+            try? await Task.sleep(for: .milliseconds(300))
+            splits.append(pageRefs(left, "split \(round) left") + pageRefs(right, "split \(round) right"))
+            manager.close(right)
+            manager.close(left)
+        }
+        await expectGone("leaks: closed split panes take their pages with them", splits.count == 3 ? splits.dropLast().flatMap { $0 } : [])
+
         for round in 0..<3 {
             let window = ScoutWindow.open(page("leak-scout\(round)"))
             await settle { BrowserWindows.shared.manager(for: window) != nil }

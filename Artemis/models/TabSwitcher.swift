@@ -45,7 +45,7 @@ final class TabSwitcher {
         guard !isActive, let manager else { return }
         let recent = manager.recentTabs
         guard !recent.isEmpty else { return }
-        let current = manager.selectedTab.map { [$0] } ?? []
+        let current = SpaceLock.shared.unlocked(manager.selectedTab, in: manager.currentSpace).map { [$0] } ?? []
         cards = Array((current + recent).prefix(Self.cap))
         selection = min(current.count + offset - 1, cards.count - 1)
         guard isControlDown, let window = BrowserWindows.shared.window(of: manager),

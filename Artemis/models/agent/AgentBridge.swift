@@ -16,7 +16,7 @@ final class AgentSession: Identifiable {
     private(set) var parentPath = ""
     /// the launcher's verified code signature, which an approval is remembered under
     let signer: String?
-    @ObservationIgnored fileprivate var isApproved = false
+    fileprivate var isApproved = false
     /// why the session's calls are refused, said to the agent
     @ObservationIgnored fileprivate var refusal: String?
     @ObservationIgnored fileprivate var isClosed = false
@@ -217,6 +217,22 @@ nonisolated enum AgentPower: String, CaseIterable, Identifiable, Sendable {
     }
 }
 
+/// how long an approved coding agent stays approved, the first being what the prompt offers
+enum AgentApprovalSpan: Int, CaseIterable {
+    case month = 30, quarter = 90, year = 365, forever = 0
+
+    var title: String {
+        switch self {
+        case .month: "30 days"
+        case .quarter: "90 days"
+        case .year: "1 year"
+        case .forever: "Never"
+        }
+    }
+
+    var end: Date? { self == .forever ? nil : Calendar.current.date(byAdding: .day, value: rawValue, to: .now) }
+}
+
 /// lets agents drive tabs over MCP: owns the socket while coding agents are allowed or a
 /// built-in task runs, approves each coding agent's identity once, and runs the tools against
 /// the spaces the user has shared, or a task's own tabs
@@ -228,6 +244,7 @@ final class AgentBridge {
     private static let scriptsKey = "agentsAllowScripts"
     private static let spacesKey = "agentsAllowedSpaces"
     private static let approvedKey = "agentsApproved"
+    private static let untilKey = "agentsApprovedUntil"
     /// the single Advanced switch's profiles, read once into `AgentPower.storageKey`
     static let advancedKey = "agentsAdvancedProfiles"
     static let advancedTools = Set(AgentPower.tools.keys)
@@ -257,6 +274,10 @@ final class AgentBridge {
     /// the `AgentSession.identity` values the user has allowed, each once; launcher paths are no longer honoured
     var approved = AgentBridge.unique((UserDefaults.standard.stringArray(forKey: approvedKey) ?? []).filter { !$0.contains(" — ") }) {
         didSet { UserDefaults.standard.set(approved, forKey: Self.approvedKey) }
+    }
+    /// when each approval lapses; one without a date stands until forgotten
+    private(set) var approvedUntil = AgentBridge.storedExpiries() {
+        didSet { UserDefaults.standard.set(approvedUntil, forKey: Self.untilKey) }
     }
     /// what outside agents may do beyond the basic tools, per profile
     var powers = AgentPower.stored() {
@@ -296,6 +317,11 @@ final class AgentBridge {
     private var all: [AgentSession] = []
     /// the coding agents connected now
     var sessions: [AgentSession] { all.filter { $0.task == nil } }
+    /// what the window says while coding agents the user let in are connected
+    var connectedTitle: String? {
+        let names = sessions.filter(\.isApproved).map(\.name)
+        return names.isEmpty ? nil : names.count == 1 ? "\(names[0]) Connected" : "\(names.count) Agents Connected"
+    }
     @ObservationIgnored private var tasks: [AgentTask] = []
     /// why the socket couldn't open, shown in Settings
     private(set) var socketError: String?
@@ -327,19 +353,43 @@ final class AgentBridge {
         launcher.replacing(/(^|[^\w.*])v?\d+(?:\.\d+)+(?=$|[^\w.])/) { "\($0.1)*" }
     }
 
+    /// approvals from before they had dates get the default span from the first launch that has them
+    private static func storedExpiries() -> [String: Date] {
+        if let stored = UserDefaults.standard.dictionary(forKey: untilKey) as? [String: Date] { return stored }
+        let end = AgentApprovalSpan.month.end
+        let dated = Dictionary(
+            (UserDefaults.standard.stringArray(forKey: approvedKey) ?? []).compactMap { identity in end.map { (identity, $0) } },
+            uniquingKeysWith: { first, _ in first })
+        UserDefaults.standard.set(dated, forKey: untilKey)
+        return dated
+    }
+
+    /// whether `identity`'s approval stands; one past its date is forgotten, so its agent is asked about again
+    private func isCurrent(_ identity: String) -> Bool {
+        guard approved.contains(identity) else { return false }
+        guard let until = approvedUntil[identity], until <= .now else { return true }
+        approved.removeAll { $0 == identity }
+        approvedUntil[identity] = nil
+        return false
+    }
+
+    #if ARTEMIS_LAB
+    func lapse(_ identity: String) { approvedUntil[identity] = .now }
+    #endif
+
     static func unique(_ identities: [String]) -> [String] {
         var seen: Set<String> = []
         return identities.map(identity).filter { seen.insert($0).inserted }
     }
 
     static let agentsOff =
-        "Artemis is open, but coding agents are switched off. Ask the user to turn on Artemis › Settings › Intelligence › “Allow coding agents to use Artemis”, then call this tool again."
+        "Artemis is open, but coding agents are switched off. Ask the user to turn on Artemis › Settings › Agent › “Allow coding agents to use Artemis”, then call this tool again."
 
     /// how long a call waits on the user's answer to a new agent before it's dropped
     static var approvalPatience = Duration.seconds(20)
 
     private static func declined(_ name: String) -> String {
-        "The user chose Don't Allow when “\(name)” asked to use Artemis. Don't retry unless the user asks you to. To be asked again, they can turn Settings › Intelligence › “Allow coding agents to use Artemis” off and on, or reopen Artemis."
+        "The user chose Don't Allow when “\(name)” asked to use Artemis. Don't retry unless the user asks you to. To be asked again, they can turn Settings › Agent › “Allow coding agents to use Artemis” off and on, or reopen Artemis."
     }
 
     /// spaces a coding agent may reach: shared by the user, never locked
@@ -421,7 +471,7 @@ final class AgentBridge {
                 } else { approve(session) }
             } else if !isEnabled {
                 session.refusal = Self.agentsOff
-            } else if let identity = session.identity, approved.contains(identity) {
+            } else if let identity = session.identity, isCurrent(identity) {
                 approve(session)
             } else if let identity = session.identity, denied.contains(identity) {
                 session.refusal = Self.declined(session.name)
@@ -434,6 +484,10 @@ final class AgentBridge {
             // only the stdio server says which tool use a call is
             arguments.removeValue(forKey: Self.useKey)
             if let use = call["use"] as? String { arguments[Self.useKey] = use }
+            if session.isApproved, session.task == nil, let identity = session.identity, !isCurrent(identity) {
+                session.isApproved = false
+                requestApproval(session)
+            }
             if session.isApproved { run(id, name, arguments, for: session) } else {
                 session.waiting.append((id, name, arguments))
                 if session.refusal != nil { refuse(session) } else { expire(id, of: session) }
@@ -454,11 +508,14 @@ final class AgentBridge {
         where ids.contains(tab.id) && !stillUsed.contains(tab.id) {
             tab.agentName = nil
             tab.agentGate = nil
+            // its archive clock starts when the agent lets go
+            tab.touch()
         }
     }
 
     func forget(_ identity: String) {
         approved.removeAll { $0 == identity }
+        approvedUntil[identity] = nil
         for session in all where session.identity == identity { session.close() }
     }
 
@@ -491,8 +548,13 @@ final class AgentBridge {
             if identity.map(denied.contains) == true {
                 next.refusal = Self.declined(next.name)
                 refuse(next)
-            } else if identity.map(approved.contains) == true || ask(next) {
-                if let identity, !approved.contains(identity) { approved.append(identity) }
+            } else if identity.map(isCurrent) == true {
+                approve(next)
+            } else if let span = ask(next) {
+                if let identity {
+                    approved.append(identity)
+                    approvedUntil[identity] = span.end
+                }
                 approve(next)
             } else {
                 if let identity { denied.insert(identity) }
@@ -521,18 +583,27 @@ final class AgentBridge {
         }
     }
 
-    private func ask(_ session: AgentSession) -> Bool {
+    /// how long the user allows the agent for; nil when they don't
+    private func ask(_ session: AgentSession) -> AgentApprovalSpan? {
         let alert = NSAlert()
         alert.messageText = "Allow “\(session.name)” to use Artemis?"
-        var detail = "It will be able to read and control tabs in the spaces you've shared with agents in Settings › Intelligence."
+        var detail = "It will be able to read and control tabs in the spaces you've shared with agents in Settings › Agent."
         if !session.parentPath.isEmpty { detail += "\n\nLaunched by \(session.parentPath)" }
         detail += session.signer.map { "\nSigned as \($0)" } ?? "\n\nIts launcher has no developer signature, so Artemis will ask each time."
         alert.informativeText = detail
         // click-only: a Return typed for something else must not let an agent in
         alert.addButton(withTitle: "Allow").keyEquivalent = ""
         alert.addButton(withTitle: "Don't Allow").keyEquivalent = "\u{1b}"
+        let spans = NSPopUpButton()
+        if session.identity != nil {
+            spans.addItems(withTitles: AgentApprovalSpan.allCases.map(\.title))
+            let row = NSStackView(views: [NSTextField(labelWithString: "Ask again after"), spans])
+            row.setFrameSize(row.fittingSize)
+            alert.accessoryView = row
+        }
         NSApp.activate()
-        return alert.runModal() == .alertFirstButtonReturn
+        guard alert.runModal() == .alertFirstButtonReturn else { return nil }
+        return AgentApprovalSpan.allCases[max(spans.indexOfSelectedItem, 0)]
     }
 
     // MARK: - Tools
@@ -576,7 +647,7 @@ final class AgentBridge {
         case "list_spaces":
             let spaces = reachableSpaces
             guard !spaces.isEmpty else {
-                throw AgentFailure("No spaces are shared with agents. The user can choose some in Artemis › Settings › Intelligence.")
+                throw AgentFailure("No spaces are shared with agents. The user can choose some in Artemis › Settings › Agent.")
             }
             return Self.text(Self.json(spaces.map {
                 ["id": $0.id.uuidString, "name": $0.name, "tabCount": $0.tabs.count]
@@ -609,7 +680,7 @@ final class AgentBridge {
             let query = try Self.required(arguments["query"] as? String, "query")
             let open = reachableSpaces.flatMap(\.tabs).filter { has(.markup, $0) && !$0.holdsAgentFill }
             guard !open.isEmpty else {
-                throw AgentFailure("Advanced agent tools are off in every profile shared with agents, or no tab is open there. Only the user can turn them on, in Artemis › Settings › Intelligence › Advanced Agent Tools.")
+                throw AgentFailure("Advanced agent tools are off in every profile shared with agents, or no tab is open there. Only the user can turn them on, in Artemis › Settings › Agent › Advanced Agent Tools.")
             }
             let key = { (url: URL) in url.absoluteString.split(separator: "#", maxSplits: 1).first.map(String.init) ?? "" }
             let tabs = Dictionary(open.compactMap { tab in Self.location(of: tab).map { (key($0), tab) } }) { first, _ in first }
@@ -895,7 +966,7 @@ final class AgentBridge {
         _ arguments: [String: Any], on tab: BrowserTab, in task: AgentTask, _ reachable: () throws -> Void
     ) async throws -> [String: Any] {
         guard UserDefaults.standard.bool(forKey: AgentTask.fillsSavedKey) else {
-            throw AgentFailure("The user keeps saved passwords and cards from the agent (Artemis › Settings › Intelligence). Ask them to enter it themselves.")
+            throw AgentFailure("The user keeps saved passwords and cards from the agent (Artemis › Settings › Agent). Ask them to enter it themselves.")
         }
         let kind = arguments["kind"] as? String ?? "login", site = Self.location(of: tab)?.host() ?? "this page"
         func one<T>(_ offered: [T], _ label: (T) -> String) async throws -> T {
@@ -993,7 +1064,7 @@ final class AgentBridge {
         if let missing = wanted.compactMap({ $0 }).first(where: { !has($0, tab) }) {
             throw AgentFailure(
                 tab.isPrivate ? "Advanced agent tools never work in incognito windows."
-                    : "Advanced agent tools are off for this in this tab's profile (“\(missing.title)”). Only the user can turn it on, in Artemis › Settings › Intelligence › Advanced Agent Tools.")
+                    : "Advanced agent tools are off for this in this tab's profile (“\(missing.title)”). Only the user can turn it on, in Artemis › Settings › Agent › Advanced Agent Tools.")
         }
         let acts: Set = ["click", "hover", "fill", "type_text", "press_key", "scroll", "navigate", "upload_files", "download"]
         if session.task == nil, acts.contains(name), has(.dialogs, tab), let standing = session.dialogAnswers.removeValue(forKey: tab.id) {
@@ -1454,9 +1525,9 @@ final class AgentBridge {
     }
 
     private static let scriptsOff = AgentFailure(
-        "Running scripts is off. The user can allow it in Artemis › Settings › Intelligence › “Let agents run scripts in pages”.")
+        "Running scripts is off. The user can allow it in Artemis › Settings › Agent › “Let agents run scripts in pages”.")
     private static let advancedOff = AgentFailure(
-        "Advanced agent tools are off in every profile shared with agents. Only the user can turn them on, in Artemis › Settings › Intelligence › Advanced Agent Tools.")
+        "Advanced agent tools are off in every profile shared with agents. Only the user can turn them on, in Artemis › Settings › Agent › Advanced Agent Tools.")
 
     private func replCall(_ name: String, _ json: String, for session: AgentSession) async throws -> String {
         let arguments = (try? JSONSerialization.jsonObject(with: Data(json.utf8))) as? [String: Any] ?? [:]
@@ -1519,7 +1590,7 @@ final class AgentBridge {
             lstat(folder.path, &info) == 0, info.st_mode & S_IFMT == S_IFDIR
         else {
             throw AgentFailure(
-                "The user hasn't picked a folder for agent files, it has moved or become a link, or it lies among passwords, keys or sign-ins. Only the user can pick one, in Artemis › Settings › Intelligence › Advanced Agent Tools.")
+                "The user hasn't picked a folder for agent files, it has moved or become a link, or it lies among passwords, keys or sign-ins. Only the user can pick one, in Artemis › Settings › Agent › Advanced Agent Tools.")
         }
         return folder
     }

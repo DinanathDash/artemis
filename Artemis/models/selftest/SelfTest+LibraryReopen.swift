@@ -157,33 +157,56 @@ extension SelfTest {
         func widens(_ label: String, peek: Bool) async {
             if peek { manager.sidebarPeekRequest += 1 }
             await rest()
+            // a peeked lens is sampled on a warm open: its first one mounts the Library on the main thread
+            if peek {
+                manager.isLibraryOpen = true
+                await rest()
+                manager.isLibraryOpen = false
+                await rest()
+            }
             _ = try? await page.webView.evaluateJavaScript("window.__resizes = 0")
-            let still = rect(card), shut = panelEdge() ?? -1
+            let still = rect(card)
             // a floating glass lens slides in SwiftUI; every other panel's edge is the host's masked spring
             let masked = !peek || manager.currentSpace.appearance.fill != .glass
-            manager.isLibraryOpen = true
-            var edges: [Int] = []
-            var spring: (from: CGFloat, to: CGFloat)?
-            let start = ContinuousClock.now
-            while ContinuousClock.now - start < .milliseconds(900) {
-                if let edge = panelEdge() { edges.append(Int(edge.rounded())) }
-                if spring == nil, let mask = host.layer?.mask,
-                    let slide = mask.animationKeys()?.first.flatMap(mask.animation(forKey:)) as? CASpringAnimation,
-                    let from = slide.fromValue as? CGFloat, let to = slide.toValue as? CGFloat
-                {
-                    spring = (from, to)
+            // each open from a settled close that has unmounted the Library
+            var slid = true, opens: [String] = []
+            for _ in 0..<(masked ? 1 : 12) {
+                try? await Task.sleep(for: .seconds(Motion.panelSpring.settlingDuration + 0.5))
+                let shut = panelEdge() ?? -1
+                var edges: [Int] = []
+                var spring: (from: CGFloat, to: CGFloat)?
+                // read on each display frame, so only a frame the app failed to draw goes missing
+                let ticks = Bench.FrameCounter()
+                ticks.onTick = { _ in
+                    if let edge = panelEdge() { edges.append(Int(edge.rounded())) }
+                    if spring == nil, let mask = host.layer?.mask,
+                        let slide = mask.animationKeys()?.first.flatMap(mask.animation(forKey:)) as? CASpringAnimation,
+                        let from = slide.fromValue as? CGFloat, let to = slide.toValue as? CGFloat
+                    {
+                        spring = (from, to)
+                    }
                 }
-                try? await Task.sleep(for: .milliseconds(4))
+                ticks.start(in: content)
+                manager.isLibraryOpen = true
+                try? await Task.sleep(for: .milliseconds(900))
+                ticks.stop()
+                await rest()
+                let open = panelEdge() ?? -1
+                let between = edges.filter { CGFloat($0) > shut + 6 && CGFloat($0) < open - 6 }
+                let mechanism =
+                    masked
+                    ? spring.map { abs($0.from - (shut - open)) <= 1 && $0.to == 0 } == true && host.layer?.mask == nil
+                    : spring == nil
+                // a masked edge is a spring in the render server, drawn however busy the main thread is
+                let ok = open - shut > 100 && (masked || between.count >= 3) && mechanism
+                slid = slid && ok
+                opens.append(
+                    "\(Int(shut)) → \(Int(open)), \(between.count) between, spring "
+                        + (spring.map { "\(Int($0.from)) → \(Int($0.to))" } ?? "none")
+                        + (ok ? "" : " \(edges.prefix(12))"))
+                manager.isLibraryOpen = false
+                await rest()
             }
-            await rest()
-            let open = panelEdge() ?? -1
-            let between = edges.filter { CGFloat($0) > shut + 6 && CGFloat($0) < open - 6 }
-            let mechanism =
-                masked
-                ? spring.map { abs($0.from - (shut - open)) <= 1 && $0.to == 0 } == true && host.layer?.mask == nil
-                : spring == nil
-            manager.isLibraryOpen = false
-            await rest()
             // eight more opens, timed on the display link and the main run loop without probes
             let counter = Bench.FrameCounter(), busy = Bench.BusyMeter()
             for _ in 0..<8 {
@@ -200,9 +223,8 @@ extension SelfTest {
             let resized = (try? await page.webView.evaluateJavaScript("window.__resizes")) as? Int ?? -1
             record(
                 "library widen (\(label)): the panel widens from the sidebar to the Library over frames, and the page never moves",
-                open - shut > 100 && between.count >= 3 && rect(card) == still && resized == 0 && mechanism,
-                "edge \(Int(shut)) → \(Int(open)), \(between.count) frames between: \(edges); page resizes \(resized); "
-                    + "\(masked ? "masked" : "SwiftUI") edge, spring \(spring.map { "\(Int($0.from)) → \(Int($0.to))" } ?? "none"); "
+                slid && rect(card) == still && resized == 0,
+                "\(masked ? "masked" : "SwiftUI") edge: \(opens.joined(separator: "; ")); page resizes \(resized); "
                     + "8 opens: \(counter.frames) frames, \(counter.longFrames) long, main busy \(Int(busy.busy * 1000 / 8)) ms per open")
         }
 
@@ -211,11 +233,127 @@ extension SelfTest {
         try? await Task.sleep(for: .milliseconds(900))
         if widen { await widens("pinned", peek: false) } else { await sweep("pinned", peek: false) }
         manager.isSidebarCollapsed = true
+        // a pointer left where a closing Library shrinks the rig from under it dismisses the peek
+        if let screen = window.screen?.visibleFrame, let primary = NSScreen.screens.first {
+            CGWarpMouseCursorPosition(CGPoint(x: screen.maxX - 60, y: primary.frame.maxY - screen.midY))
+        }
         await settle(.seconds(3)) { host.frame.maxX <= 0 }
         try? await Task.sleep(for: .milliseconds(600))
         if widen { return await widens("peeked", peek: true) }
+        let retracted = Int(host.frame.maxX)
+        let hidden = Set(scrollViews(host).map(ObjectIdentifier.init))
+        manager.openLibrary(.history)
+        await rest()
+        let inView = libraryShown(besides: hidden), hostX = Int(host.frame.minX)
+        manager.isLibraryOpen = false
+        await settle(.seconds(2)) { host.frame.maxX <= 0 }
+        let gone = Int(host.frame.maxX)
+        record(
+            "library reopen: opened while the collapsed sidebar is out of sight, the Library comes into view and leaves with its close",
+            retracted <= 0 && inView && gone <= 0,
+            "sidebar host's right edge at \(retracted), then x \(hostX) while open, then right edge \(gone) once closed")
+        // open while the sidebar collapses away from the pointer, so the Library stays open out of sight
+        manager.isSidebarCollapsed = false
+        try? await Task.sleep(for: .milliseconds(900))
+        manager.openLibrary(.history)
+        await rest()
+        manager.isSidebarCollapsed = true
+        await settle(.seconds(3)) { host.frame.maxX <= 0 }
+        let away = Int(host.frame.maxX), stillOpen = manager.isLibraryOpen
+        manager.openLibrary(.history)
+        await rest()
+        let back = Int(host.frame.maxX)
+        manager.isLibraryOpen = false
+        await settle(.seconds(2)) { host.frame.maxX <= 0 }
+        record(
+            "library reopen: asked for again while open out of sight, the Library comes back into view",
+            stillOpen && away <= 0 && back > 0, "sidebar host's right edge at \(away) while open out of sight, then \(back) once asked")
+        // a peek the Library asked for outlasts releases that are not its close
+        manager.openLibrary(.history)
+        await rest()
+        manager.isDraggingWindow = true
+        try? await Task.sleep(for: .milliseconds(100))
+        manager.isDraggingWindow = false
+        try? await Task.sleep(for: .milliseconds(800))
+        let afterDrag = Int(host.frame.maxX)
+        manager.isLibraryOpen = false
+        await settle(.seconds(2)) { host.frame.maxX <= 0 }
+        manager.sidebarGlanceRequest += 1
+        try? await Task.sleep(for: .milliseconds(300))
+        manager.openLibrary(.history)
+        try? await Task.sleep(for: .seconds(2.5))
+        let afterGlance = Int(host.frame.maxX), glanceOpen = manager.isLibraryOpen
+        manager.isLibraryOpen = false
+        await settle(.seconds(2)) { host.frame.maxX <= 0 }
+        record(
+            "library reopen: a peek the Library asked for stays while it is open, through a window drag's end and a glance's timer",
+            afterDrag > 0 && afterGlance > 0 && glanceOpen,
+            "sidebar host's right edge \(afterDrag) after the drag ended, \(afterGlance) after the glance ran out")
+        // asked for just after the Library shuts, a peek or glance is the request's own: the close slide's rest leaves it up
+        var stayed: [Bool] = []
+        for ask in [{ manager.sidebarPeekRequest += 1 }, { manager.sidebarGlanceRequest += 1 }] {
+            manager.openLibrary(.history)
+            await rest()
+            manager.isLibraryOpen = false
+            try? await Task.sleep(for: .milliseconds(50))
+            ask()
+            try? await Task.sleep(for: .milliseconds(1500))
+            stayed.append(manager.isSidebarInSight)
+            manager.isSidebarCollapsed = false
+            try? await Task.sleep(for: .milliseconds(300))
+            manager.isSidebarCollapsed = true
+            await settle(.seconds(2)) { host.frame.maxX <= 0 }
+        }
+        record(
+            "library reopen: a peek or glance asked for as the Library shuts stays up once its close slide has rested",
+            stayed == [true, true], "in sight 1.5 s on: peek \(stayed[0]), glance \(stayed[1])")
+        // the menu item closes a Library whose peek is still sliding in
+        func walk(_ menu: NSMenu?) -> [NSMenuItem] { (menu?.items ?? []).flatMap { [$0] + walk($0.submenu) } }
+        NSApp.mainMenu.map(AppDelegate.refresh)
+        let item = walk(NSApp.mainMenu).first { $0.title == "Library" && $0.submenu == nil && $0.action != nil }
+        manager.openLibrary(.history)
+        try? await Task.sleep(for: .milliseconds(250))
+        let settled = manager.isSidebarSettled, inSight = manager.isSidebarInSight
+        if let item, let action = item.action { NSApp.sendAction(action, to: item.target, from: item) }
+        await settle { !manager.isLibraryOpen }
+        record(
+            "library reopen: the menu's Library item closes a Library in a peek still sliding in",
+            item != nil && !manager.isLibraryOpen,
+            "item \(item != nil), settled \(settled), in sight \(inSight), key \(window.isKeyWindow), open after \(manager.isLibraryOpen)")
+        manager.isLibraryOpen = false
+        await settle(.seconds(2)) { host.frame.maxX <= 0 }
         window.setFrame(NSRect(x: visible.minX + 60, y: visible.minY + 60, width: 390, height: 600), display: true)
         await sweep("peeked, 390pt window", peek: true)
+        // a private window has no Library, so with tabs on top its toolbar offers none
+        let topKey = defaults.object(forKey: WindowChrome.tabsOnTopKey), offered = WindowChrome.offersTop
+        let locking = defaults.object(forKey: SpaceLock.incognitoRequiresUnlockKey)
+        WindowChrome.offersTop = true
+        defaults.set(true, forKey: WindowChrome.tabsOnTopKey)
+        defaults.set(false, forKey: SpaceLock.incognitoRequiresUnlockKey)
+        IncognitoWindow.open()
+        var privateWindow: NSWindow?
+        await settle(.seconds(5)) {
+            privateWindow = NSApp.windows.first { BrowserWindows.shared.manager(for: $0)?.kind == .incognito }
+            return privateWindow != nil
+        }
+        func labels(_ element: NSObject, _ depth: Int = 0) -> [String] {
+            func ax(_ key: String) -> Any? { element.responds(to: Selector(key)) ? element.value(forKey: key) : nil }
+            guard depth < 40 else { return [] }
+            let children = (ax("accessibilityChildren") as? [Any] ?? []).compactMap { $0 as? NSObject }
+            return [ax("accessibilityLabel") as? String].compactMap { $0 } + children.flatMap { labels($0, depth + 1) }
+        }
+        await settle(.seconds(3)) { privateWindow.map { labels($0).contains("Back") } ?? false }
+        let seen = privateWindow.map { labels($0) } ?? []
+        privateWindow?.close()
+        WindowChrome.offersTop = offered
+        defaults.set(topKey, forKey: WindowChrome.tabsOnTopKey)
+        defaults.set(locking, forKey: SpaceLock.incognitoRequiresUnlockKey)
+        // the deferred unpin is a no-op until this window leaves tabs on top
+        await settle(.seconds(3)) { manager.tabsOnTop == WindowChrome.allowsTop(defaults.bool(forKey: WindowChrome.tabsOnTopKey)) }
+        record(
+            "library reopen: with tabs on top, a private window's toolbar offers no Library",
+            seen.contains("Back") && !seen.contains("Library"),
+            "private window \(privateWindow != nil), toolbar \(seen.contains("Back")), Library \(seen.contains("Library"))")
     }
 }
 #endif

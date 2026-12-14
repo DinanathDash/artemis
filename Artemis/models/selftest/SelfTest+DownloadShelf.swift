@@ -34,6 +34,15 @@ extension SelfTest {
         }
         record("downloads: a name loses the bidi controls that could reverse its extension, and the dot that hides it",
             reversed == "photogpj.commandgpj.command", reversed)
+        let broken = ["\u{2028}", "\u{2029}", "\u{85}", "\u{0C}"].map { DownloadItem.plainName("invoice.pdf\($0).command") }
+        record("downloads: a name loses the line breaks that could push its extension off the label",
+            broken.allSatisfy { $0 == "invoice.pdf.command" }, broken.map { $0.unicodeScalars.count.description }.joined(separator: ","))
+        var climbed: URL?
+        DownloadItem.chooseDestination(for: "../../Library/LaunchAgents/agent:x.plist", in: nil) { url, _ in climbed = url }
+        record("downloads: a name with slashes or colons still lands in the downloads folder itself",
+            climbed?.standardizedFileURL.deletingLastPathComponent().path == DownloadManager.defaultFolder.standardizedFileURL.path
+                && climbed?.lastPathComponent.contains(":") == false,
+            climbed?.path ?? "nil")
         let previous = manager.selectedTabID
         let tab = manager.newTab(select: false)
         defer {
@@ -49,7 +58,6 @@ extension SelfTest {
         manager.selectedTabID = tab.id
         let earlier = Set(DownloadManager.shared.items.map(\.id))
         // a page's download needs the user's press in it
-        await settle { tab.webView.window != nil }
         await pressNatively(on: tab.webView)
         _ = try? await tab.webView.evaluateJavaScript("document.getElementById('file').click()")
         await settle { DownloadManager.shared.shelf.contains { !earlier.contains($0.id) } }
@@ -79,7 +87,7 @@ extension SelfTest {
 
         // a save that can't write still lands on the shelf, as failed
         let unwritable = Set(DownloadManager.shared.items.map(\.id))
-        DownloadManager.shared.save(Data("hello".utf8), as: "missing-\(UUID().uuidString.prefix(8))/\(name)", from: nil, in: tab.webView)
+        DownloadManager.shared.save(Data("hello".utf8), as: String(repeating: "n", count: 300) + name, from: nil, in: tab.webView)
         await settle { DownloadManager.shared.items.contains { !unwritable.contains($0.id) } }
         let failed = DownloadManager.shared.items.first { !unwritable.contains($0.id) }
         record("downloads: a save that can't write shows as failed", failed?.state == .failed && failed?.errorText != nil,
@@ -123,7 +131,32 @@ extension SelfTest {
                 "downloads: a link to a file in a new tab saves it unasked",
                 opened?.state == .finished && manager.permissionQueue.isEmpty,
                 "\(opened.map { "\($0.state)" } ?? "nothing") asked=\(manager.permissionQueue.count)")
-            for extra in manager.currentSpace.tabs where !tabs.contains(extra.id) { manager.close(extra) }
+            let left = manager.currentSpace.tabs.filter { !tabs.contains($0.id) }
+            record(
+                "downloads: the tab a link opened only for a file closes, its opener shown again",
+                left.isEmpty && manager.selectedTabID == tab.id, "left \(left.count) opener shown \(manager.selectedTabID == tab.id)")
+            for extra in left { manager.close(extra) }
+
+            let menuSPI = NSSelectorFromString("_webView:contextMenuDidCreateDownload:")
+            let beforeMenu = Set(DownloadManager.shared.items.map(\.id))
+            // handed over in the completion, as the menu does, before WebKit asks the download where to save
+            await withCheckedContinuation { (made: CheckedContinuation<Void, Never>) in
+                tab.webView.startDownload(using: URLRequest(url: URL(string: site + "/file")!)) { download in
+                    tab.webView(tab.webView, contextMenuDidCreateDownload: download)
+                    made.resume()
+                }
+            }
+            let menuItem = DownloadManager.shared.items.first { !beforeMenu.contains($0.id) }
+            if let menuItem { await settle(.seconds(10)) { menuItem.state != .downloading } }
+            let menuFile = menuItem?.destination
+            record(
+                "downloads: Download Image and Download Linked File from the page's menu save the file",
+                tab.responds(to: menuSPI) && menuItem?.state == .finished
+                    && menuFile.map { FileManager.default.fileExists(atPath: $0.path) } == true,
+                "spi=\(tab.responds(to: menuSPI)) \(menuItem.map { "\($0.state) \($0.filename)" } ?? "nothing")")
+            if let menuItem { DownloadManager.shared.remove(menuItem) }
+            if let menuFile { try? FileManager.default.removeItem(at: menuFile) }
+
             store.set(.deny, for: site, .downloads, ephemeral: false)
             let refused = await click("dl")
             record(
@@ -210,6 +243,56 @@ extension SelfTest {
             } else {
                 note("downloads: skipped the private failure log check (WebKit kept the page alive)")
             }
+            // two running: each has its own Cancel in Library › Downloads
+            var running: [DownloadItem] = []
+            for _ in 0..<2 {
+                DownloadManager.shared.register(await tab.webView.startDownload(using: request))
+                running.append(DownloadManager.shared.items[0])
+            }
+            let shown = (manager.isLibraryOpen, UserDefaults.standard.object(forKey: LibraryMode.storageKey))
+            manager.openLibrary(.downloads)
+            func ax(_ e: NSObject, _ key: String) -> Any? { e.responds(to: Selector(key)) ? e.value(forKey: key) : nil }
+            func cancels(in e: NSObject, depth: Int = 0) -> [NSAccessibilityCustomAction] {
+                let own = (ax(e, "accessibilityCustomActions") as? [NSAccessibilityCustomAction] ?? []).filter { $0.name == "Cancel" }
+                guard depth < 60 else { return own }
+                return own + (ax(e, "accessibilityChildren") as? [Any] ?? []).flatMap { ($0 as? NSObject).map { cancels(in: $0, depth: depth + 1) } ?? [] }
+            }
+            let content = BrowserWindows.shared.window(of: manager)?.contentView ?? NSView()
+            await settle { cancels(in: content).count >= 2 }
+            let offered = cancels(in: content).count
+            let pressed = cancels(in: content).first.map { $0.handler?() ?? ($0.target?.perform($0.selector) != nil) } ?? false
+            await settle { running.contains { $0.state == .cancelled } }
+            record(
+                "downloads: with two running, Library › Downloads cancels each on its own",
+                offered == 2 && pressed && running.filter { $0.state == .cancelled }.count == 1,
+                "offered \(offered) pressed \(pressed) \(running.map { "\($0.state)" })")
+            for item in running {
+                item.cancel()
+                DownloadManager.shared.remove(item)
+            }
+            manager.isLibraryOpen = shown.0
+            UserDefaults.standard.set(shown.1, forKey: LibraryMode.storageKey)
+
+            // alone on the shelf, a download of unknown size shows what has arrived
+            DownloadManager.shared.clearFinished()
+            let unsized = await tab.webView.startDownload(using: request)
+            DownloadManager.shared.register(unsized)
+            let unsizedItem = DownloadManager.shared.items[0]
+            unsizedItem.download(unsized, decideDestinationUsing: reply, suggestedFilename: "unsized-\(UUID().uuidString.prefix(8)).zip") { _ in }
+            unsized.progress.totalUnitCount = -1
+            unsized.progress.completedUnitCount = 5_000_000
+            func pill(in e: NSObject, depth: Int = 0) -> String? {
+                if (ax(e, "accessibilityLabel") as? String)?.hasPrefix("unsized-") == true { return ax(e, "accessibilityValue") as? String }
+                guard depth < 60 else { return nil }
+                return (ax(e, "accessibilityChildren") as? [Any] ?? []).lazy.compactMap { ($0 as? NSObject).flatMap { pill(in: $0, depth: depth + 1) } }.first
+            }
+            await settle { pill(in: content).map { $0 != "0%" } == true }
+            record(
+                "downloads: a download of unknown size shows what has arrived, not a 0% that never moves",
+                pill(in: content) == ByteCountFormatter.string(fromByteCount: 5_000_000, countStyle: .file), pill(in: content) ?? "no pill")
+            unsizedItem.cancel()
+            DownloadManager.shared.remove(unsizedItem)
+            unsized.cancel(nil)
             for download in [lateFail, lateFinish, stuck, privateDownload] { download.cancel(nil) }
         } else {
             record("downloads: a stalled local server for the cancel checks", false)
@@ -245,6 +328,7 @@ extension SelfTest {
         let listed = FileManager.default.temporaryDirectory.appendingPathComponent("artemis-listed-\(UUID().uuidString)")
         try? FileManager.default.createDirectory(at: listed, withIntermediateDirectories: true)
         try? Data("x".utf8).write(to: listed.appendingPathComponent("listed.pdf"))
+        try? Data("x".utf8).write(to: listed.appendingPathComponent("running.zip.download"))
         defaults.set(listed.path, forKey: DownloadManager.folderKey)
         let files = await DownloadFile.loadAllOffMain(in: DownloadManager.folder)
         defaults.set(picked, forKey: DownloadManager.folderKey)
@@ -254,6 +338,9 @@ extension SelfTest {
             files.map(\.name) == ["listed.pdf"] && files[0].contentType == .pdf
                 && files[0].dragItem.hasItemConformingToTypeIdentifier(UTType.fileURL.identifier),
             files.map { "\($0.name) \($0.contentType?.identifier ?? "nil") \($0.dragItem.registeredTypeIdentifiers)" }.joined(separator: ", "))
+        record(
+            "downloads: the Library leaves out the partial file of a download still running",
+            !files.contains { $0.name.hasSuffix(".download") }, files.map(\.name).joined(separator: ", "))
 
         let dir = FileManager.default.temporaryDirectory.appendingPathComponent("artemis-selftest-\(UUID().uuidString)")
         try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)

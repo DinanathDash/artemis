@@ -94,7 +94,7 @@ struct PrivacySettings: View {
                 } else {
                     ForEach(permissions.sorted) { record in
                         HStack(alignment: .firstTextBaseline) {
-                            Text(record.origin.replacingOccurrences(of: "https://", with: ""))
+                            Text(SitePermissionStore.asker(record.origin))
                                 .lineLimit(1)
                                 .truncationMode(.middle)
                             Spacer(minLength: 12)

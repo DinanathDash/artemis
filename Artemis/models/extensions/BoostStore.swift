@@ -17,6 +17,8 @@ final class BoostStore {
     /// what may leave this run: every Boost not made in incognito
     var saved: [Boost] { boosts.filter { !unsaved.contains($0.id) } }
 
+    func isSaved(_ boost: Boost) -> Bool { !unsaved.contains(boost.id) && boosts.contains { $0.id == boost.id } }
+
     /// after every change to `boosts`, saved or synced
     @ObservationIgnored var onChange: (() -> Void)?
 
@@ -44,6 +46,14 @@ final class BoostStore {
         persist()
     }
 
+    /// the last incognito window closed: the Boosts it made go with it
+    func forgetUnsaved() {
+        guard !unsaved.isEmpty else { return }
+        boosts.removeAll { unsaved.contains($0.id) }
+        unsaved = []
+        onChange?()
+    }
+
     func setEnabled(_ boost: Boost, _ enabled: Bool) {
         guard let i = boosts.firstIndex(where: { $0.id == boost.id }) else { return }
         boosts[i].isEnabled = enabled
@@ -58,17 +68,21 @@ final class BoostStore {
         persist()
     }
 
-    /// Settings' editor's Save: its site, CSS, script and page access over the Boost as stored now
+    /// Settings' editor's Save: its site, CSS, script and page access over the Boost as stored now.
+    /// an approval it had stays; code that arrived unapproved still waits for review
     func save(_ edited: Boost) {
         guard var current = boosts.first(where: { $0.id == edited.id }) else { return }
+        let keepsTrust = BoostInjection.isTrusted(current)
         (current.host, current.css, current.js, current.pageAccess) = (edited.host, edited.css, edited.js, edited.pageAccess)
         update(current)
+        if keepsTrust, let saved = boosts.first(where: { $0.id == edited.id }) { BoostInjection.trust(saved) }
     }
 
     /// adds `boost` or replaces the one with its id. a preview skips the disk until the change that ends it;
-    /// `unsaved` keeps a Boost this adds in memory only
+    /// `unsaved` keeps a Boost this adds in memory only, and leaves a saved one as it is
     func put(_ boost: Boost, saving: Bool = true, unsaved: Bool = false) {
         if let i = boosts.firstIndex(where: { $0.id == boost.id }) {
+            guard !unsaved || self.unsaved.contains(boost.id) else { return }
             boosts[i] = boost
         } else {
             boosts.append(boost)

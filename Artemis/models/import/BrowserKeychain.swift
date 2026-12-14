@@ -19,8 +19,9 @@ nonisolated enum BrowserKeychain {
     private static let version = Data("v10".utf8)
 
     enum Failure: Error {
-        /// no keychain item, or the user said no at the prompt
-        case noKey
+        case missing
+        /// the user said no at the prompt; also every test run, which never prompts
+        case refused
         case badCiphertext
     }
 
@@ -28,19 +29,29 @@ nonisolated enum BrowserKeychain {
     /// ends the lookup. Only when every candidate is missing are item attributes
     /// (no prompt) searched for a `… Safe Storage`/`… Storage Key` naming `browser`.
     static func key(for candidates: [KeychainItem], browser: String) throws -> Data {
-        guard !AppStorageLocation.isTestRun else { throw Failure.noKey }
+        #if ARTEMIS_LAB
+        if let labPassphrase { return try derive(from: labPassphrase) }
+        #endif
+        guard !AppStorageLocation.isTestRun else { throw Failure.refused }
         for candidate in candidates {
             switch passphrase(candidate) {
             case .success(let secret): return try derive(from: secret)
             case .failure(.missing): continue
-            case .failure(.refused): throw Failure.noKey
+            case .failure(.refused): throw Failure.refused
             }
         }
-        guard let found = search(browser), case .success(let secret) = passphrase(found) else {
-            throw Failure.noKey
+        guard let found = search(browser) else { throw Failure.missing }
+        switch passphrase(found) {
+        case .success(let secret): return try derive(from: secret)
+        case .failure(.missing): throw Failure.missing
+        case .failure(.refused): throw Failure.refused
         }
-        return try derive(from: secret)
     }
+
+    #if ARTEMIS_LAB
+    /// stands in for the keychain in a lab: what a browser run with `--use-mock-keychain` seals with
+    nonisolated(unsafe) static var labPassphrase: Data?
+    #endif
 
     private enum Lookup: Error { case missing, refused }
 
@@ -96,7 +107,7 @@ nonisolated enum BrowserKeychain {
         }
         // a failed derivation leaves the buffer zeroed, which would look like a
         // perfectly good key and unseal nothing
-        guard status == kCCSuccess else { throw Failure.noKey }
+        guard status == kCCSuccess else { throw Failure.missing }
         return Data(key)
     }
 

@@ -37,6 +37,7 @@ final class BoostEditorHost: NSObject, WKScriptMessageHandler, WKNavigationDeleg
         super.init()
         configuration.userContentController.add(self, name: Self.handler)
         webView.navigationDelegate = self
+        webView.uiDelegate = MediaRefusal.shared
         webView.setSPIValue(false, forKey: "drawsBackground")
         webView.loadHTMLString(Self.page, baseURL: nil)
     }

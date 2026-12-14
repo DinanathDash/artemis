@@ -109,7 +109,10 @@ nonisolated enum NookImport {
             if let id = (row["id"] as? String)?.uppercased() { rows[id] = row }
         }
         let names = Dictionary(spaces.map { ($0.id, $0.raw["name"] as? String ?? "Space") }) { first, _ in first }
-        let entries = json(tabs.appending(path: "archive.json"))?["entries"] as? [[String: Any]] ?? []
+        var unread: [String] = []
+        let entries = Importers.read(tabs.appending(path: "archive.json"), as: "archived tabs", unread: &unread) {
+            ((try? JSONSerialization.jsonObject(with: $0)) as? [String: Any])?["entries"] as? [[String: Any]]
+        } ?? []
         let store = root.appending(path: "default.store")
         let hasStore = FileManager.default.fileExists(atPath: store.path)
 
@@ -169,7 +172,7 @@ nonisolated enum NookImport {
                 historyCount: owner.map {
                     SQLiteCopy.count(store, "SELECT count(DISTINCT ZURL) FROM ZHISTORYENTITY WHERE \(ownedBy($0, includeUnowned: isDefault));")
                 } ?? 0,
-                cookieCount: jars.reduce(0) { $0 + BinaryCookies.count($1.0) })
+                cookieCount: jars.reduce(0) { $0 + BinaryCookies.count($1.0) }, unreadable: unread)
         }
         guard !profiles.isEmpty else { return [] }
         return [ImportedBrowser(name: "Nook", bundleID: bundleID, family: .nook, root: root, profiles: profiles)]

@@ -11,6 +11,8 @@ nonisolated struct ArchiveEntry: Codable, Identifiable {
     var archivedAt: Date
     /// the name of the space the tab was archived from
     var spaceName: String
+    /// that space; nil when filed before spaces were recorded or on another device
+    var space: UUID?
     /// the name you gave the tab, which it takes back when restored
     var name: String?
     /// true when it was closed by hand; any other aged out, or nobody kept which
@@ -51,8 +53,10 @@ final class ArchiveStore {
     }
 
     /// file a freshly-archived tab at the front, under the tab's own id: a tab is filed once
-    func add(id: UUID, url: URL, title: String, spaceName: String, name: String?, isManual: Bool? = nil) {
-        add(ArchiveEntry(id: id, url: url, title: title, spaceName: spaceName, name: name, isManual: isManual))
+    func add(id: UUID, url: URL, title: String, spaceName: String, space: UUID? = nil, name: String?, isManual: Bool? = nil) {
+        var entry = ArchiveEntry(id: id, url: url, title: title, spaceName: spaceName, name: name, isManual: isManual)
+        entry.space = space
+        add(entry)
     }
 
     private func add(_ entry: ArchiveEntry) {
@@ -120,11 +124,19 @@ final class ArchiveStore {
         saveNow(keepsBackup: false)
     }
 
-    /// matches for a query — title or url substring, recency order
-    func search(_ query: String) -> [ArchiveEntry] {
+    /// whether one of `spaces` filed an entry: by the space's id, or by its name for an entry that predates recorded spaces
+    static func filed(by spaces: [Space]) -> (ArchiveEntry) -> Bool {
+        let ids = Set(spaces.map(\.id)), names = Set(spaces.map(\.name))
+        return { entry in entry.space.map(ids.contains) ?? names.contains(entry.spaceName) }
+    }
+
+    /// matches for a query — title or url substring, recency order — less what `locked` spaces filed
+    func search(_ query: String, hiding locked: [Space] = []) -> [ArchiveEntry] {
+        let hidden = Self.filed(by: locked)
+        let shown = entries.filter { !hidden($0) }
         let q = query.lowercased().trimmingCharacters(in: .whitespaces)
-        guard !q.isEmpty else { return entries }
-        return entries.filter {
+        guard !q.isEmpty else { return shown }
+        return shown.filter {
             $0.title.lowercased().contains(q)
                 || $0.url.absoluteString.lowercased().contains(q)
         }

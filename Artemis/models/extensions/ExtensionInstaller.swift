@@ -13,6 +13,7 @@ nonisolated enum ExtensionInstaller {
         case noManifest
         case holdsLink
         case unproven
+        case notOffered
         case copyFailed(String)
 
         var errorDescription: String? {
@@ -21,6 +22,7 @@ nonisolated enum ExtensionInstaller {
             case .noManifest: "No manifest.json was found in the extension."
             case .holdsLink: "The extension holds a symbolic link or can't be unpacked, so Artemis won't install it."
             case .unproven: "This package's signature doesn't match its contents, so Artemis won't install it."
+            case .notOffered: "The store has no version of this extension for Artemis."
             case .copyFailed(let why): "Couldn't store the extension: \(why)"
             }
         }
@@ -56,7 +58,9 @@ nonisolated enum ExtensionInstaller {
         // a CRX keeps the id its signature proves, so `runtime.id` matches what
         // the extension and the sites it talks to expect
         let crx = kind == "crx" ? proven(crx: data) : nil
-        guard kind != "crx" || crx != nil else { throw InstallError.unproven }
+        guard kind != "crx" || crx != nil else {
+            throw fromStore && !data.starts(with: Array("Cr24".utf8)) ? InstallError.notOffered : InstallError.unproven
+        }
         let storeID = crx?.id
         try fm.createDirectory(at: storageRoot, withIntermediateDirectories: true)
         // creating the folder is what claims the id; a store id already taken leaves a fresh one

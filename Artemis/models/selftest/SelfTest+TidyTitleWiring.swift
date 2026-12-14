@@ -25,17 +25,17 @@ extension SelfTest {
     /// the wiring, not the model: loading a page in a pinned tab ends with that tab
     /// showing a shorter name
     static func testTidyTitleWiring(manager: TabManager) async {
-        guard Intelligence.isReady else {
+        guard (Addons.intelligence?.isReady ?? false) else {
             note("tidy wiring: no on-device model here, skipping")
             return
         }
         let defaults = UserDefaults.standard
-        let wasEnabled = defaults.object(forKey: Intelligence.tidyTitlesKey)
-        defaults.set(true, forKey: Intelligence.tidyTitlesKey)
+        let wasEnabled = defaults.object(forKey: IntelligenceKeys.tidyTitles)
+        defaults.set(true, forKey: IntelligenceKeys.tidyTitles)
         let previous = manager.selectedTabID
         let tab = manager.newTab(url: nil, select: true)
         defer {
-            defaults.set(wasEnabled, forKey: Intelligence.tidyTitlesKey)
+            defaults.set(wasEnabled, forKey: IntelligenceKeys.tidyTitles)
             manager.close(tab)
             manager.selectedTabID = previous
         }
@@ -160,6 +160,38 @@ extension SelfTest {
                     + manager.tidyTrail.suffix(3).joined(separator: " / "))
         }
         manager.close(churnTab)
+
+        // the title moves on while its name is asked for and stays moved until that ask ends, then comes back
+        let back = URL(string: "https://back.selftest.example/watch?v=abc123")!
+        let backTitle = "How do I make WKWebView call didFinish for a local HTML string? - Stack Overflow"
+        let asked = "asking for: \(backTitle.prefix(60))"
+        TabNameStore.shared.setGenerated(nil, for: back)
+        let backTab = manager.newTab(url: nil, select: false)
+        backTab.webView.loadHTMLString("<html><title>New Tab</title><body>x</body></html>", baseURL: back)
+        await settle { !backTab.isLoading && backTab.url == back }
+        manager.togglePin(backTab)
+        func show(_ title: String) async {
+            backTab.webView.evaluateJavaScript("document.title = \(jsString(title))") { _, _ in }
+            await settle { backTab.title == title }
+        }
+        // this block's own lines, from its first ask on
+        func trail() -> ArraySlice<String> { manager.tidyTrail.drop { $0 != asked } }
+        await show(backTitle)
+        await show("YouTube")
+        await settle(.seconds(20)) {
+            TabNameStore.shared.generatedFrom(for: back) == backTitle
+                || trail().contains { $0.hasPrefix("title moved on") || $0.hasPrefix("model declined twice for: How do I") }
+        }
+        if trail().contains(where: { $0.hasPrefix("title moved on") }) {
+            await show(backTitle)
+            await settle(.seconds(5)) { trail().filter { $0 == asked }.count > 1 }
+            record(
+                "tidy wiring: a title whose name arrived after it moved on is asked again when it comes back",
+                trail().filter { $0 == asked }.count > 1, trail().joined(separator: " / "))
+        } else {
+            note("tidy wiring: the model declined the title or answered before it moved; race not held — \(trail().joined(separator: " / "))")
+        }
+        manager.close(backTab)
     }
 
     /// a JS string literal for embedding in evaluateJavaScript

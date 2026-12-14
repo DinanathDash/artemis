@@ -15,9 +15,20 @@ enum PasswordManagerBridge {
     /// `BiometricsStatus.PlatformUnsupported` in bitwarden/clients, which hides the biometrics option
     private static let biometricsPlatformUnsupported = 5
 
+    /// where the user saves an export named `fileName`; the self-test swaps it, so no panel opens
+    static var destination: (String) -> URL? = { fileName in
+        #if ARTEMIS_LAB
+            if ExtensionLab.isRequested { return nil }
+        #endif
+        let panel = NSSavePanel()
+        panel.canCreateDirectories = true
+        panel.nameFieldStringValue = fileName
+        return panel.runModal() == .OK ? panel.url : nil
+    }
+
     /// nil, the host missing, for a sender without both clipboard permissions, which Bitwarden declares,
     /// and for an unverified package
-    static func handle(_ message: [String: Any], from context: WKWebExtensionContext) -> Any? {
+    static func handle(_ message: [String: Any], from context: WKWebExtensionContext) async -> Any? {
         guard ExtensionData.declares("clipboardRead", context), context.hasPermission(.clipboardWrite),
             ExtensionInstaller.packageOrigin(forStoredID: context.uniqueIdentifier) != ExtensionInstaller.unverifiedXPI
         else { return nil }
@@ -49,15 +60,10 @@ enum PasswordManagerBridge {
             let type = (parsed["blobOptions"] as? [String: Any])?["type"] as? String
             let data = type == "text/plain"
                 ? Data(blob.utf8) : (Data(base64Encoded: blob) ?? Data(blob.utf8))
-            #if ARTEMIS_LAB
-                if ExtensionLab.isRequested { return [:] }
-            #endif
-            let panel = NSSavePanel()
-            panel.canCreateDirectories = true
-            panel.nameFieldStringValue = fileName
-            guard panel.runModal() == .OK, let url = panel.url else { return [:] }
+            guard let url = destination(fileName) else { return [:] }
             do {
                 try data.write(to: url)
+                DownloadItem.quarantine(url, from: nil)
             } catch {
                 debugLog("bitwarden bridge: vault export not saved — \(error.localizedDescription)")
                 NSAlert(error: error).runModal()
@@ -73,6 +79,8 @@ enum PasswordManagerBridge {
             return biometricsReply(command: command, message: message, response: false)
 
         case "sleep":
+            // Bitwarden's vault-timeout check loops on this answer; its own host gives it after 10 s
+            try? await Task.sleep(for: .seconds(10))
             return [:]
 
         default:
