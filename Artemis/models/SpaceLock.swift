@@ -16,6 +16,11 @@ final class SpaceLock {
     static let incognitoRequiresUnlockKey = "incognitoRequiresUnlock"
 
     private var unlocked: Set<UUID> = []
+    /// bumped each time `relock()` runs so a dismissed lock prompt can ask again on return
+    private(set) var relockGeneration = 0
+    /// bumped when an active prompt is declined so the key window doesn't immediately re-ask
+    private(set) var declinedEpoch = 0
+    @ObservationIgnored private(set) var lastDeclinedID: Space.ID?
     /// spaces another device stopped locking: the lock comes off here at the next unlock
     var lockOffElsewhere: Set<UUID> = []
     @ObservationIgnored private var observers: [NSObjectProtocol] = []
@@ -45,6 +50,8 @@ final class SpaceLock {
 
     /// locks every space again, as when the app loses focus
     func relock() {
+        relockGeneration += 1
+        lastDeclinedID = nil
         unlocked.removeAll()
         let player = BrowserCore.shared.miniPlayer
         if let tab = player.tab, tab.manager?.space(of: tab).map(isLocked) == true {
@@ -108,8 +115,16 @@ final class SpaceLock {
         guard again || isLocked(space) else { return true }
         let isIncognito = incognitoSpaces.contains { $0 === space }
         let reason = reason ?? (isIncognito ? "open your incognito window" : "open the \u{201C}\(space.name)\u{201D} space")
-        guard !OwnerUnlock.isPrompting, await OwnerUnlock.check(reason) else { return false }
+        guard !OwnerUnlock.isPrompting else { return false }
+        guard await OwnerUnlock.check(reason) else {
+            if isLocked(space) {
+                lastDeclinedID = space.id
+                declinedEpoch += 1
+            }
+            return false
+        }
         guard isLocked(space) else { return true }
+        lastDeclinedID = nil
         unlocked.insert(space.id)
         UserScriptWorld.reopen()
         if lockOffElsewhere.remove(space.id) != nil {
@@ -130,12 +145,39 @@ final class SpaceLock {
 /// stands in for a locked space's page until Touch ID or the account password opens it
 struct LockedSpaceView: View {
     @Environment(\.chromeInk) private var ink
-    @Environment(\.controlActiveState) private var activeState
+    @Environment(TabManager.self) private var tabManager
+    @State private var dismissedSpaceID: Space.ID?
+    @State private var isPrompting = false
+    @State private var unlockTask: Task<Void, Never>?
     let space: Space
+
+    #if ARTEMIS_LAB
+        static var allowAutoPromptForTesting = false
+    #endif
+
+    private static var shouldAutoPrompt: Bool {
+        #if ARTEMIS_LAB
+            !SelfTest.isRequested || allowAutoPromptForTesting
+        #else
+            true
+        #endif
+    }
+
+    private var canAutoPrompt: Bool {
+        Self.shouldAutoPrompt
+            && NSApp.isActive
+            && SpaceLock.shared.isLocked(space)
+            && !OwnerUnlock.isPrompting
+            && !isPrompting
+            && dismissedSpaceID != space.id
+            && BrowserWindows.shared.window(of: tabManager).map {
+                !Lobby.isLobby($0) && $0.isKeyWindow && $0.attachedSheet == nil
+            } == true
+    }
 
     var body: some View {
         VStack(spacing: 12) {
-            Button { Task { await SpaceLock.shared.unlock(space) } } label: {
+            Button { scheduleUnlock(automatic: false) } label: {
                 Image(systemName: LockedSpaceView.glyph)
                     .font(.system(size: 48, weight: .light))
                     .frame(width: 96, height: 96)
@@ -151,13 +193,78 @@ struct LockedSpaceView: View {
         }
         .foregroundStyle(ink.opacity(0.85))
         .frame(maxWidth: .infinity, maxHeight: .infinity)
-        // arriving on the space in the key window asks at once; a cancel waits for a click.
-        // a self-test locks spaces in place under a check that always passes
+        // arriving on the space or returning to its key window asks at once; a cancel waits for a click or another leave.
+        // a self-test locks spaces in place under a check that always passes unless explicitly enabled
         .task(id: space.id) {
-            #if ARTEMIS_LAB
-                if SelfTest.isRequested { return }
-            #endif
-            if activeState == .key { await SpaceLock.shared.unlock(space) }
+            if dismissedSpaceID != space.id { dismissedSpaceID = nil }
+            await promptUnlock(automatic: true)
+        }
+        .onChange(of: SpaceLock.shared.relockGeneration) {
+            dismissedSpaceID = nil
+        }
+        .onChange(of: SpaceLock.shared.declinedEpoch) {
+            if SpaceLock.shared.lastDeclinedID == space.id,
+                BrowserWindows.shared.window(of: tabManager)?.isKeyWindow == true
+            {
+                dismissedSpaceID = space.id
+            }
+        }
+        .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
+            scheduleUnlock(automatic: true)
+        }
+        .onReceive(NotificationCenter.default.publisher(for: NSWindow.didBecomeKeyNotification)) { note in
+            guard let window = note.object as? NSWindow, window === BrowserWindows.shared.window(of: tabManager) else { return }
+            scheduleUnlock(automatic: true)
+        }
+        .onReceive(NotificationCenter.default.publisher(for: NSWindow.didResignKeyNotification)) { note in
+            guard !OwnerUnlock.isPrompting,
+                let window = note.object as? NSWindow,
+                window === BrowserWindows.shared.window(of: tabManager)
+            else { return }
+            dismissedSpaceID = nil
+        }
+        .onReceive(NotificationCenter.default.publisher(for: BrowserWindows.didRegisterNotification)) { note in
+            guard let window = note.object as? NSWindow, window === BrowserWindows.shared.window(of: tabManager) else { return }
+            scheduleUnlock(automatic: true)
+        }
+        .onDisappear {
+            unlockTask?.cancel()
+            unlockTask = nil
+        }
+    }
+
+    private func scheduleUnlock(automatic: Bool) {
+        guard unlockTask == nil, !isPrompting, !OwnerUnlock.isPrompting else { return }
+        if automatic, !canAutoPrompt { return }
+        unlockTask = Task { await promptUnlock(automatic: automatic) }
+    }
+
+    private func promptUnlock(automatic: Bool) async {
+        guard !Task.isCancelled else {
+            unlockTask = nil
+            return
+        }
+        if automatic {
+            guard canAutoPrompt else {
+                unlockTask = nil
+                return
+            }
+        } else {
+            guard !OwnerUnlock.isPrompting, !isPrompting else {
+                unlockTask = nil
+                return
+            }
+        }
+        let targetID = space.id
+        let generation = SpaceLock.shared.relockGeneration
+        isPrompting = true
+        defer {
+            isPrompting = false
+            unlockTask = nil
+        }
+        let opened = await SpaceLock.shared.unlock(space)
+        if !opened, SpaceLock.shared.isLocked(space), SpaceLock.shared.relockGeneration == generation {
+            dismissedSpaceID = targetID
         }
     }
 
