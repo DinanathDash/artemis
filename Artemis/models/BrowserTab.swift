@@ -263,10 +263,14 @@ final class BrowserTab: NSObject, Identifiable {
     var manager: TabManager? {
         guard isShared, maker?.peekTab !== self else { return maker }
         let windows = BrowserWindows.shared
-        let mains = [windows.browserScope].compactMap { $0 } + windows.mainManagers
-        return mains.first { $0.isShowing(self) }
-            ?? mains.first { isEssential ? $0.currentProfile.id == profileID : $0.space(of: self) === $0.currentSpace }
-            ?? mains.first ?? windows.seed ?? maker
+        if let showing = windows.mainManagers.first(where: { $0.isShowing(self) }) { return showing }
+        let matchesHome: (TabManager) -> Bool = {
+            self.isEssential ? $0.currentProfile.id == self.profileID : $0.space(of: self) === $0.currentSpace
+        }
+        if let scope = windows.browserScope, matchesHome(scope) { return scope }
+        let shared = windows.sharedMainManagers
+        return shared.first(where: matchesHome)
+            ?? windows.browserScope ?? shared.first ?? windows.seed ?? maker
     }
 
     /// rebuilt (not mutated) when the tab changes profile — WebKit fixes a web

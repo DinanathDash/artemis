@@ -25,7 +25,8 @@ struct SpaceBall: View {
     private enum Mode { case tapped, held }
 
     private var shown: [Space] {
-        order?.compactMap { id in tabManager.spaces.first { $0.id == id } } ?? tabManager.spaces
+        guard tabManager.isSharedBrowser else { return [tabManager.currentSpace] }
+        return order?.compactMap { id in tabManager.spaces.first { $0.id == id } } ?? tabManager.spaces
     }
 
     var body: some View {
@@ -33,16 +34,18 @@ struct SpaceBall: View {
         Color.clear
             .frame(width: Self.side, height: Self.side)
             .contentShape(.circle)
-            .gesture(press)
+            .gesture(press, isEnabled: tabManager.isSharedBrowser)
             .overlay(alignment: .leading) { pill }
             .animation(Motion.pop, value: mode)
             .tooltip(mode == nil ? current.name : "")
             .accessibilityElement(children: .ignore)
             .accessibilityLabel("Space: \(current.name)")
-            .accessibilityAddTraits(.isButton)
+            .accessibilityAddTraits(tabManager.isSharedBrowser ? .isButton : [])
             .accessibilityActions {
-                ForEach(tabManager.spaces) { space in
-                    Button("Switch to \(space.name)") { tabManager.selectSpace(space) }
+                if tabManager.isSharedBrowser {
+                    ForEach(tabManager.spaces) { space in
+                        Button("Switch to \(space.name)") { tabManager.selectSpace(space) }
+                    }
                 }
             }
     }

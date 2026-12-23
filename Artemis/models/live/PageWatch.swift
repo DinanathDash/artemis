@@ -234,7 +234,7 @@ final class PageWatcher {
             let profile = BrowserCore.shared.profiles.first(where: { $0.pageWatches.watches.contains { $0.id == id } }),
             let watch = profile.pageWatches.watches.first(where: { $0.id == id }),
             let space = Self.space(for: watch, in: profile),
-            let manager = BrowserWindows.shared.mainManagers.first
+            let manager = BrowserWindows.shared.browserScope
         else { return true }
         let open = (space.tabs + BrowserCore.shared.profile(of: space).essentials)
             .first { ($0.url ?? $0.pendingURL).map { PageWatch.same($0, watch.url) } == true }

@@ -91,6 +91,25 @@ extension SelfTest {
         await expectGone("leaks: a second browser window closed takes its manager with it", refs)
 
         do {
+            let before = Set(BrowserWindows.shared.mainManagers.map(ObjectIdentifier.init))
+            IncognitoWindow.chooseNewWindowItem(.newWindow)
+            await settle {
+                BrowserWindows.shared.mainManagers.contains { !before.contains(ObjectIdentifier($0)) }
+            }
+            let blank = BrowserWindows.shared.mainManagers.first { !before.contains(ObjectIdentifier($0)) }
+            let window = blank.flatMap { BrowserWindows.shared.window(of: $0) }
+            let tab = blank?.newTab(url: page("leak-blank"), select: true)
+            await tab?.settle()
+            try? await Task.sleep(for: .milliseconds(300))
+            refs = window == nil || blank?.hasLocalSpace != true
+                ? []
+                : [Held("blank manager", blank), Held("blank window", window)]
+                    + (tab.map { pageRefs($0, "blank") } ?? [])
+            window?.performClose(nil)
+        }
+        await expectGone("leaks: a closed blank window takes its manager and page with it", refs)
+
+        do {
             let incognito = await Scripting.openWindow(incognito: true)
             let window = incognito.flatMap { BrowserWindows.shared.window(of: $0) }
             var pages: [BrowserTab] = []

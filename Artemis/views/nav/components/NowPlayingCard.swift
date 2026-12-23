@@ -17,8 +17,8 @@ struct NowPlayingCard: View {
     private var sources: [(tab: BrowserTab, media: PageMedia)] {
         guard isEnabled else { return [] }
         let managers = BrowserWindows.shared.allManagers
-        // `spaces` is every main window's; an incognito or Scout window reaches only its own
-        let reach = tabManager.kind == .main ? tabManager.spaces : [tabManager.currentSpace]
+        // `spaces` is every shared window's; a window-local one reaches only its own
+        let reach = tabManager.isSharedBrowser ? tabManager.spaces : [tabManager.currentSpace]
         let open = reach.filter { !SpaceLock.shared.isLocked($0) }
         return (open.flatMap(\.tabs) + tabManager.essentials)
             .compactMap { tab in

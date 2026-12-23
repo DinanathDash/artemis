@@ -151,8 +151,8 @@ struct CommandBarEngine {
     /// the engine picked for this bar only
     var searchEngine: SearchEngine?
 
-    /// an incognito window reaches only its own tabs: no spaces, no undo stack
-    private var spaces: [Space] { manager.kind == .main ? manager.spaces : [] }
+    /// a local-space or incognito window does not switch among shared spaces
+    private var spaces: [Space] { manager.isSharedBrowser ? manager.spaces : [] }
     private var closedTabs: [ClosedTab] { manager.kind == .main ? manager.reopenable : [] }
     /// what the bar learned, for the profile on screen; nothing in incognito
     private var habits: InputHistory? { manager.kind == .incognito ? nil : manager.currentProfile.inputHistory }
@@ -817,6 +817,8 @@ struct CommandBarEngine {
                     "captures",
                 ].contains($0.id)
             }
+        } else if !manager.isSharedBrowser {
+            out.removeAll { $0.id == "new-space" }
         }
         if manager.kind == .main, SortTabs.loose(in: manager.currentSpace).count > 1 {
             out.append(CommandAction(

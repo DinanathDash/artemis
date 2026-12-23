@@ -138,8 +138,14 @@ struct ArtemisApp: App {
                 .disabled(tabManager.kind == .scout)
 
                 Button("New Window") {
-                    BrowserWindows.shared.pendingSpaceID = browser.selectedSpaceID
-                    openWindow(id: Self.browserWindowID)
+                    if windows.seed != nil {
+                        windows.pendingSpaceID = browser.selectedSpaceID
+                        openWindow(id: Self.browserWindowID)
+                    } else {
+                        BlankWindow.open(
+                            openWindow,
+                            like: windows.browserScope?.currentSpace ?? browser.currentSpace)
+                    }
                 }
                 .keyboardShortcut(shortcuts[.newWindow])
 
@@ -656,7 +662,7 @@ struct ArtemisApp: App {
                     shown(browser).isSpaceCreatorVisible = true
                 }
                 .keyboardShortcut(shortcuts[.newSpace])
-                .disabled(tabManager.kind != .main)
+                .disabled(!tabManager.isSharedBrowser)
 
                 Divider()
 
@@ -664,13 +670,13 @@ struct ArtemisApp: App {
                     shown(browser).cycleSpace(by: -1)
                 }
                 .keyboardShortcut(shortcuts[.previousSpace])
-                .disabled(tabManager.kind != .main)
+                .disabled(!tabManager.isSharedBrowser)
 
                 Button("Next Space") {
                     shown(browser).cycleSpace(by: 1)
                 }
                 .keyboardShortcut(shortcuts[.nextSpace])
-                .disabled(tabManager.kind != .main)
+                .disabled(!tabManager.isSharedBrowser)
 
                 Divider()
 
@@ -682,10 +688,25 @@ struct ArtemisApp: App {
                     }
                     .keyboardShortcut(
                         KeyEquivalent(Character("\(index + 1)")), modifiers: .control)
-                    .disabled(tabManager.kind != .main)
+                    .disabled(!tabManager.isSharedBrowser)
                 }
             }
         }
+
+        // blank normal windows: independent local space, never restored or handed an external link
+        WindowGroup(id: BlankWindow.id) {
+            BlankWindowRoot()
+                .environment(ExtensionManager.shared)
+                .navigationTitle("")
+        }
+        .restorationBehavior(.disabled)
+        .defaultLaunchBehavior(.suppressed)
+        .handlesExternalEvents(matching: [])
+        .defaultSize(width: 1000, height: 640)
+        .windowStyle(.hiddenTitleBar)
+        .windowToolbarStyle(.unifiedCompact)
+        .windowResizability(.contentMinSize)
+        .commands { CommandGroup(replacing: .saveItem) {} }
 
         // incognito: never restored, opened at launch, or handed an external link
         WindowGroup(id: IncognitoWindow.id) {
@@ -705,7 +726,7 @@ struct ArtemisApp: App {
 
         Settings {
             SettingsView()
-                .environment(browser)
+                .environment(windows.browserOrSeed ?? seedManager)
                 .environment(ExtensionManager.shared)
         }
     }
@@ -877,7 +898,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     /// clicking the Dock icon with no browser window open brings one back. Returning
     /// true with nothing visible makes SwiftUI open a second one of its own
     func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows: Bool) -> Bool {
-        if BrowserWindows.shared.hasMainWindow { return true }
+        if BrowserWindows.shared.hasMainWindow || !BrowserWindows.shared.mainManagers.isEmpty { return true }
         openBrowserWindow()
         return false
     }

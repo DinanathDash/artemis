@@ -309,7 +309,7 @@ final class LiveRefresh {
 
     private func tick() {
         reschedule()
-        guard let manager = BrowserWindows.shared.mainManagers.first,
+        guard let manager = BrowserWindows.shared.browserOrSeed,
             let next = Self.due(in: BrowserCore.shared.spaces, at: Date()).first
         else { return }
         Task { await manager.refreshLive(next.folder, in: next.space) }

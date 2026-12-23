@@ -114,7 +114,7 @@ final class SpaceLock {
         UserScriptWorld.reopen()
         if lockOffElsewhere.remove(space.id) != nil {
             space.requiresUnlock = false
-            BrowserWindows.shared.mainManagers.first?.scheduleSave()
+            BrowserWindows.shared.browserOrSeed?.scheduleSave()
         }
         for manager in BrowserWindows.shared.allManagers where manager.currentSpace === space { manager.prepareCurrentSpace() }
         BrowserWindows.shared.current?.offerHandoff()
