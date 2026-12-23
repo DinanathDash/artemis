@@ -1378,6 +1378,7 @@ enum SelfTest {
             ("incognitoandcreator", { await testIncognitoAndCreator(manager: manager) }),
             ("themeeditor", { await testThemeEditor() }),
             ("incognitobar", { await testIncognitoBar(manager: manager) }),
+            ("incognitolinkmenu", { await testIncognitoLinkMenu(manager: manager) }),
             ("proxycompat", { await testProxyCompat() }),
             ("webrtcrelay", { await testWebRTCRelay() }),
             (

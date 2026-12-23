@@ -124,6 +124,137 @@ extension SelfTest {
         if let main = mainWindow() { becomeKey(main) }
     }
 
+    /// right-clicking a link offers Open Link in New Incognito Window after Open Link in New Tab and opens it privately
+    static func testIncognitoLinkMenu(manager: TabManager) async {
+        final class Hit: NSObject {
+            @objc let absoluteLinkURL: URL
+            init(_ url: URL) { absoluteLinkURL = url }
+        }
+        final class Element: NSObject {
+            @objc let hitTestResult: Hit
+            init(_ url: URL) { hitTestResult = Hit(url) }
+        }
+        let defaults = UserDefaults.standard
+        let wasLocking = defaults.bool(forKey: SpaceLock.incognitoRequiresUnlockKey)
+        defaults.set(false, forKey: SpaceLock.incognitoRequiresUnlockKey)
+        defer { defaults.set(wasLocking, forKey: SpaceLock.incognitoRequiresUnlockKey) }
+
+        let base = URL(string: "https://selftest-linkmenu.example/")!
+        let target = base.appendingPathComponent("secret")
+        let tab = manager.newTab(select: true)
+        defer {
+            manager.hoveredLinkURL = nil
+            manager.close(tab)
+            if let main = mainWindow() { becomeKey(main) }
+        }
+        tab.webView.loadHTMLString("<a href='\(target)'>link</a>", baseURL: base)
+        await settle { tab.url == base && !tab.isLoading }
+        guard let view = tab.webView as? ArtemisWebView, let window = view.window,
+            let event = NSEvent.mouseEvent(
+                with: .rightMouseDown, location: view.convert(NSPoint(x: view.bounds.midX, y: view.bounds.midY), to: nil),
+                modifierFlags: [], timestamp: ProcessInfo.processInfo.systemUptime, windowNumber: window.windowNumber,
+                context: nil, eventNumber: 0, clickCount: 1, pressure: 1)
+        else { return record("incognito link menu: the page is up in a window", false) }
+
+        let menuSelector = NSSelectorFromString("_webView:getContextMenuFromProposedMenu:forElement:userInfo:completionHandler:")
+        let protoHasSelector = objc_getProtocol("WKUIDelegatePrivate").map {
+            protocol_getMethodDescription($0, menuSelector, false, true).name != nil
+        } ?? false
+        record(
+            "incognito link menu: WebKit UI delegate declares the context-menu element SPI",
+            protoHasSelector && tab.responds(to: menuSelector))
+
+        func linkMenu() -> NSMenu {
+            let menu = NSMenu()
+            let openInNewWindow = NSMenuItem(title: "Open Link in New Window", action: nil, keyEquivalent: "")
+            openInNewWindow.identifier = NSUserInterfaceItemIdentifier("WKMenuItemIdentifierOpenLinkInNewWindow")
+            menu.addItem(openInNewWindow)
+            return menu
+        }
+
+        let proposed = linkMenu()
+        var forwarded: NSMenu?
+        tab.webView(view, getContextMenuFromProposedMenu: proposed, forElement: Element(target), userInfo: nil) {
+            forwarded = $0
+        }
+        let captured = view.contextMenuLink
+        view.willOpenMenu(proposed, with: event)
+        let openIndex = proposed.items.firstIndex { $0.title == "Open Link in New Tab" }
+        let incognitoIndex = proposed.items.firstIndex { $0.title == "Open Link in New Incognito Window" }
+        record(
+            "incognito link menu: captures link from WebKit element and inserts item after Open Link in New Tab",
+            forwarded === proposed && captured == target && view.contextMenuLink == nil
+                && openIndex != nil && incognitoIndex == openIndex.map { $0 + 1 }
+                && (incognitoIndex.flatMap { proposed.items[$0].representedObject as? URL }) == target,
+            "titles \(proposed.items.map(\.title))")
+
+        let plainMenu = NSMenu()
+        plainMenu.addItem(withTitle: "Reload", action: nil, keyEquivalent: "")
+        view.willOpenMenu(plainMenu, with: event)
+        record(
+            "incognito link menu: plain page menu omits the link item",
+            !plainMenu.items.contains { $0.title == "Open Link in New Incognito Window" })
+
+        let mailtoMenu = linkMenu()
+        tab.webView(
+            view, getContextMenuFromProposedMenu: mailtoMenu,
+            forElement: Element(URL(string: "mailto:test@example.com")!), userInfo: nil) { _ in }
+        view.willOpenMenu(mailtoMenu, with: event)
+        record(
+            "incognito link menu: non-web scheme omits the incognito item",
+            !mailtoMenu.items.contains { $0.title == "Open Link in New Incognito Window" })
+
+        manager.hoveredLinkURL = target
+        let hoverMenu = linkMenu()
+        view.willOpenMenu(hoverMenu, with: event)
+        manager.hoveredLinkURL = nil
+        record(
+            "incognito link menu: falls back to hoveredLinkURL when element info is absent",
+            hoverMenu.items.contains {
+                $0.title == "Open Link in New Incognito Window" && ($0.representedObject as? URL) == target
+            })
+
+        let beforeManagers = Set(BrowserWindows.shared.allManagers.map(ObjectIdentifier.init))
+        let beforeTabs = manager.allTabs.count
+        if let incognitoIndex { proposed.performActionForItem(at: incognitoIndex) }
+        await settle(.seconds(3)) {
+            BrowserWindows.shared.allManagers.contains {
+                $0.kind == .incognito && !beforeManagers.contains(ObjectIdentifier($0))
+            }
+        }
+        let opened = BrowserWindows.shared.allManagers.first {
+            $0.kind == .incognito && !beforeManagers.contains(ObjectIdentifier($0))
+        }
+        if let opened {
+            await settle { opened.selectedTab != nil }
+        }
+        record(
+            "incognito link menu: opens a private window on the link without touching the main browser",
+            opened?.currentProfile.id == tab.profileID
+                && opened?.currentSpace.tabs.count == 1
+                && opened?.selectedTab?.isPrivate == true
+                && opened?.selectedTab?.lastAttemptedURL == target
+                && opened?.isCommandBarVisible == false
+                && manager.allTabs.count == beforeTabs,
+            "tabs \(opened?.currentSpace.tabs.count ?? -1) url \(String(describing: opened?.selectedTab?.lastAttemptedURL))")
+        if let opened { BrowserWindows.shared.window(of: opened)?.close() }
+
+        let afterManagers = Set(BrowserWindows.shared.allManagers.map(ObjectIdentifier.init))
+        IncognitoWindow.open()
+        await settle(.seconds(3)) {
+            BrowserWindows.shared.allManagers.contains {
+                $0.kind == .incognito && !afterManagers.contains(ObjectIdentifier($0))
+            }
+        }
+        let blankIncognito = BrowserWindows.shared.allManagers.first {
+            $0.kind == .incognito && !afterManagers.contains(ObjectIdentifier($0))
+        }
+        defer { if let blankIncognito { BrowserWindows.shared.window(of: blankIncognito)?.close() } }
+        record(
+            "incognito link menu: a subsequent plain New Incognito Window opens empty",
+            blankIncognito != nil && blankIncognito?.currentSpace.tabs.isEmpty == true)
+    }
+
     // MARK: - chrome.proxy compat layer
 }
 #endif
