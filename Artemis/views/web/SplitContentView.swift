@@ -94,7 +94,8 @@ struct SplitContentView: View {
     private func startFocusMonitor() {
         stopFocusMonitor()
         focusMonitor = NSEvent.addLocalMonitorForEvents(matching: .leftMouseDown) { event in
-            guard let window = event.window, BrowserWindows.shared.manager(for: window) === tabManager,
+            guard !tabManager.hasPointerLock,
+                let window = event.window, BrowserWindows.shared.manager(for: window) === tabManager,
                 let content = window.contentView, let shown = tabManager.displayedSplitGroup
             else { return event }
             // NSEvent is bottom-left origin; SwiftUI .global is top-left
@@ -490,7 +491,9 @@ struct SplitDivider: NSViewRepresentable {
             monitor.map(NSEvent.removeMonitor)
             monitor = window.map { window in
                 NSEvent.addLocalMonitorForEvents(matching: .mouseMoved) { [weak self, weak window] event in
-                    guard let self, let window, event.window === window else { return event }
+                    guard let self, let window, event.window === window,
+                        BrowserWindows.shared.manager(for: window)?.hasPointerLock != true
+                    else { return event }
                     let inside = !isHiddenOrHasHiddenAncestor && bounds.contains(convert(event.locationInWindow, from: nil))
                     defer { claimed = inside }
                     guard inside else {

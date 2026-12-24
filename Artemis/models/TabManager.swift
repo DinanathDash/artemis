@@ -722,16 +722,29 @@ final class TabManager {
     /// straight from one link to another doesn't flash the capsule away
     private func setHoveredLink(_ url: URL?, at pointer: CGPoint?, in page: WKWebView?) {
         clearHoverTask?.cancel()
+        clearHoverTask = nil
+        guard !hasPointerLock else {
+            if hoveredLinkURL != nil { hoveredLinkURL = nil }
+            hoveredLinkPage = nil
+            return
+        }
         if let url {
             hoveredLinkURL = url
             hoveredLinkPointer = pointer
             hoveredLinkPage = page.map(ObjectIdentifier.init)
-        } else {
+        } else if hoveredLinkURL != nil {
             clearHoverTask = Task { @MainActor in
                 try? await Task.sleep(for: .milliseconds(40))
                 if !Task.isCancelled { hoveredLinkURL = nil }
             }
         }
+    }
+
+    func clearHoveredLinkForPointerLock() {
+        clearHoverTask?.cancel()
+        clearHoverTask = nil
+        if hoveredLinkURL != nil { hoveredLinkURL = nil }
+        hoveredLinkPage = nil
     }
 
     /// a page that loads another, or is no longer on screen, never reports the pointer leaving its link:
@@ -3595,6 +3608,13 @@ final class TabManager {
     private var displayedSplitTabs: [BrowserTab] {
         guard let group = displayedSplitGroup else { return [] }
         return currentSpace.tabs(in: group)
+    }
+
+    /// true while any page shown in this window holds pointer lock
+    var hasPointerLock: Bool {
+        peekTab?.isPointerLocked == true
+            || unlockedContentTab?.isPointerLocked == true
+            || (unlockedSplitGroup != nil && displayedSplitTabs.contains { $0.isPointerLocked })
     }
 
     /// tabs marked with ⌘/⇧-click in the sidebar, the target of every bulk action

@@ -832,7 +832,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 return nil
             }
             let fKey = event.charactersIgnoringModifiers?.unicodeScalars.first.map { (0xF704...0xF726).contains($0.value) } == true
-            guard fKey || !event.modifierFlags.isDisjoint(with: [.command, .control]), let menu = NSApp.mainMenu else { return event }
+            guard fKey || !event.modifierFlags.isDisjoint(with: [.command, .control]),
+                Self.isTabSwitchKey(event), let menu = NSApp.mainMenu
+            else { return event }
             guard let (holder, index) = Self.tabSwitchItem(in: Self.refresh(menu, for: event), for: event) else { return event }
             holder.performActionForItem(at: index)
             return nil
@@ -933,10 +935,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     /// Next Tab and Previous Tab's keys switch tabs from the key monitor, before AppKit's search of every menu and before the
     /// page; not under a modal panel, nor in the Web Inspector, whose own panels switch on them
+    static func isTabSwitchKey(_ event: NSEvent) -> Bool {
+        guard PerfFlags.reservesTabKeys, NSApp.modalWindow == nil, !inInspector(event.window), let combo = KeyCombo(event)
+        else { return false }
+        return [ShortcutCommand.nextTab, .previousTab].contains(where: { Shortcuts.shared.combo($0) == combo })
+    }
+
     static func tabSwitchItem(in menus: [NSMenu], for event: NSEvent) -> (NSMenu, Int)? {
-        guard PerfFlags.reservesTabKeys, NSApp.modalWindow == nil, !inInspector(event.window), let combo = KeyCombo(event),
-            [ShortcutCommand.nextTab, .previousTab].contains(where: { Shortcuts.shared.combo($0) == combo })
-        else { return nil }
+        guard isTabSwitchKey(event), let combo = KeyCombo(event) else { return nil }
         for menu in menus {
             if let index = menu.items.firstIndex(where: { $0.isEnabled && KeyCombo($0) == combo }) { return (menu, index) }
         }

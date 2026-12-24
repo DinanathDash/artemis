@@ -83,9 +83,12 @@ struct SpaceSwitcher: View {
         .onAppear {
             guard tabManager.kind == .main, flagsMonitor == nil else { return }
             flagsMonitor = NSEvent.addLocalMonitorForEvents(matching: .flagsChanged) {
-                [tabManager] event in
-                showsNumbers = BrowserWindows.shared.manager(for: event.window) === tabManager
+                [weak tabManager] event in
+                guard let tabManager else { return event }
+                let next = !tabManager.hasPointerLock
+                    && BrowserWindows.shared.manager(for: event.window) === tabManager
                     && event.modifierFlags.intersection([.shift, .control, .option, .command]) == .control
+                if showsNumbers != next { showsNumbers = next }
                 return event
             }
         }

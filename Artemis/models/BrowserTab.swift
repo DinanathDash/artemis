@@ -342,6 +342,10 @@ final class BrowserTab: NSObject, Identifiable {
     var stillFrame: NSImage?
     /// the mini-player owns the web view; the slot stays empty while this holds
     var isMiniPlayerActive = false
+    /// true while WebKit granted this page pointer lock and has not reported losing it
+    @ObservationIgnored private(set) var isPointerLocked = false
+
+    func clearPointerLock() { isPointerLocked = false }
 
     // MARK: - JavaScript dialogs
 
@@ -887,6 +891,7 @@ final class BrowserTab: NSObject, Identifiable {
     /// a page being dropped: cut off from this tab and silent at once, closed once any fade
     /// over it has landed, so nothing that still holds the view can keep it playing
     func retire() {
+        clearPointerLock()
         endPageTranslation()
         dropAgentUploads()
         guard let webView = madeWebView else { return }
@@ -1932,6 +1937,7 @@ extension BrowserTab: WKNavigationDelegate {
     /// adopt the new site's zoom here, before the page paints
     func webView(_ webView: WKWebView, didCommit navigation: WKNavigation!) {
         traceLoad("didCommit", navigation)
+        clearPointerLock()
         dropAgentUploads()
         if let asked, asked.navigation !== navigation {
             traceLoad("commit re-asks", asked.navigation)
@@ -2151,6 +2157,7 @@ extension BrowserTab: WKNavigationDelegate {
     func webViewWebContentProcessDidTerminate(_ webView: WKWebView) {
         debugLog("web content process terminated: \(url?.absoluteString ?? "-")")
         traceLoad("process ended", ended: true)
+        clearPointerLock()
         UserScriptWorld.processEnded(webView)
         abandonDialog()
         resetFrameState()
@@ -2895,6 +2902,32 @@ extension BrowserTab: WKUIDelegate {
         ) { decision in
             decisionHandler(decision == .allow ? .grant : .deny)
         }
+    }
+
+    /// Pointer lock request from `element.requestPointerLock()`. WebKit prioritizes the legacy
+    /// `_webViewRequestPointerLock:` (no handler) if implemented and rejects with WrongDocumentError,
+    /// so only the completion-handler SPI is implemented here.
+    @objc(_webViewDidRequestPointerLock:completionHandler:)
+    func _webView(
+        _ webView: WKWebView,
+        didRequestPointerLockWithCompletionHandler completionHandler: @escaping (Bool) -> Void
+    ) {
+        let allowed = webView === madeWebView
+            && webView.window?.isKeyWindow == true
+            && !webView.isHiddenOrHasHiddenAncestor
+            && manager?.isCommandBarVisible != true
+            && pendingDialog == nil
+        if allowed {
+            isPointerLocked = true
+            manager?.clearHoveredLinkForPointerLock()
+        }
+        completionHandler(allowed)
+    }
+
+    @objc(_webViewDidLosePointerLock:)
+    func _webViewDidLosePointerLock(_ webView: WKWebView) {
+        guard webView === madeWebView else { return }
+        clearPointerLock()
     }
 }
 
