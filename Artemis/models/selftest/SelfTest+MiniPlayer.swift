@@ -238,6 +238,67 @@ extension SelfTest {
         await testMiniPlayerWideLayout(manager: manager)
         await testMiniPlayerShorts(manager: manager)
         await testMiniPlayerHostileState(manager: manager)
+        await testMiniPlayerSeekControls(manager: manager)
+    }
+
+    /// the mini-player's back/forward seek buttons step immediately on press without blocking on JS or bleeding across sessions
+    static func testMiniPlayerSeekControls(manager: TabManager) async {
+        let player = manager.miniPlayer
+        let tab = manager.newTab(url: nil, select: false)
+        await load(tab, html: """
+            <html><body><video></video><script>
+            var cur = 0; window.__seeks = [];
+            window.__artemisPip = { apply: () => true, remove() {}, pause() {}, buttons: () => [],
+              caption: () => '', ccList: () => [], setCaptionRender() {},
+              seek: t => { cur = t; window.__seeks.push(t); },
+              state: () => ({ playing: false, duration: 120, current: cur, w: 640, h: 360 }) };
+            </script></body></html>
+            """)
+        let windows = Set(NSApp.windows.map(ObjectIdentifier.init))
+        player.toggle(tab)
+        let panel = NSApp.windows.first { !windows.contains(ObjectIdentifier($0)) && $0.level == .floating }
+        await settle(.seconds(3)) { !player.controlsFrame.isEmpty && player.duration == 120 }
+        let step = max(1, UserDefaults.standard.object(forKey: MiniPlayer.skipSecondsKey) as? Double
+            ?? MiniPlayer.defaultSkipSeconds)
+        func ax(_ e: NSObject, _ key: String) -> Any? { e.responds(to: Selector(key)) ? e.value(forKey: key) : nil }
+        func button(named label: String, in e: NSObject, depth: Int = 0) -> NSObject? {
+            if ax(e, "accessibilityLabel") as? String == label { return e }
+            guard depth < 24 else { return nil }
+            for case let child as NSObject in ax(e, "accessibilityChildren") as? [Any] ?? [] {
+                if let found = button(named: label, in: child, depth: depth + 1) { return found }
+            }
+            return nil
+        }
+        let forwardLabel = "Forward \(step) seconds"
+        let backLabel = "Back \(step) seconds"
+        player.chromeHovering = true
+        await settle(.seconds(2)) {
+            panel.flatMap { button(named: forwardLabel, in: $0) } != nil
+                && panel.flatMap { button(named: backLabel, in: $0) } != nil
+        }
+        let press = Selector(("accessibilityPerformPress"))
+        let forward = panel.flatMap { button(named: forwardLabel, in: $0) }
+        let back = panel.flatMap { button(named: backLabel, in: $0) }
+        _ = forward?.perform(press)
+        _ = forward?.perform(press)
+        _ = back?.perform(press)
+        let stepped = abs(player.currentTime - step) < 0.01
+        await settle(.seconds(2)) {
+            ((try? await tab.webView.evaluateJavaScript("window.__seeks.length")) as? Int) == 3
+        }
+        let seeks = (try? await tab.webView.evaluateJavaScript("window.__seeks")) as? [Double] ?? []
+        let expected = [step, step * 2, step]
+        let synced = seeks.count == 3 && zip(seeks, expected).allSatisfy { abs($0 - $1) < 0.01 }
+        player.dismiss()
+        let clearedContent = panel?.contentView == nil
+        player.toggle(tab)
+        let reset = player.isActive && player.currentTime == 0
+        record(
+            "mini-player: seek buttons step cleanly, sync to the page, and release/reset across sessions",
+            forward != nil && back != nil && stepped && synced && clearedContent && reset,
+            "forward=\(forward != nil) back=\(back != nil) stepped=\(stepped) seeks=\(seeks) cleared=\(clearedContent) reset=\(reset)")
+        player.dismiss()
+        manager.close(tab)
     }
 
     /// a page that replaces `__artemisPip` with absurd numbers gets a bounded clock and an unchanged panel shape

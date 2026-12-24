@@ -388,6 +388,8 @@ final class MiniPlayer {
         volume = 1
         isScrubbing = false
         isAdjustingVolume = false
+        seekTarget = nil
+        lastTime = 0
         chromeHovering = false
         adActive = false
         isSkippable = false
@@ -942,7 +944,7 @@ private struct MiniPlayerChrome: View {
                     // ads block seeking
                     CenterButton(
                         symbol: Self.skipSymbol(forward: false, seconds: skipSeconds),
-                        label: "Back \(skipSeconds) seconds", size: 20
+                        label: "Back \(skipSeconds) seconds", size: 20, spin: .counterClockwise
                     ) { player.skip(-1) }
                     .opacity(player.adActive ? 0.25 : 1)
                     .disabled(player.adActive)
@@ -952,7 +954,7 @@ private struct MiniPlayerChrome: View {
                     ) { player.playPause() }
                     CenterButton(
                         symbol: Self.skipSymbol(forward: true, seconds: skipSeconds),
-                        label: "Forward \(skipSeconds) seconds", size: 20
+                        label: "Forward \(skipSeconds) seconds", size: 20, spin: .clockwise
                     ) { player.skip(1) }
                     .opacity(player.adActive ? 0.25 : 1)
                     .disabled(player.adActive)
@@ -1423,18 +1425,26 @@ private struct CallButton: View {
 
 /// a transport glyph for the centre cluster, on a glass circle
 private struct CenterButton: View {
+    enum Spin { case clockwise, counterClockwise }
+
     let symbol: String
     /// the spoken name: the panel has no tooltip layer to supply one
     var label: String
     var size: CGFloat
+    var spin: Spin? = nil
     let action: () -> Void
     @State private var hovering = false
+    @State private var spinTrigger = 0
 
     var body: some View {
-        Button(action: action) {
+        Button {
+            if spin != nil, !Motion.reduceMotion { spinTrigger &+= 1 }
+            action()
+        } label: {
             Image(systemName: symbol)
                 .font(.system(size: size, weight: .semibold))
                 .foregroundStyle(.white.opacity(hovering ? 1 : 0.92))
+                .modifier(CenterButtonSpin(spin: spin, trigger: spinTrigger))
                 .shadow(color: .black.opacity(0.35), radius: 1.5, y: 0.5)
                 .frame(width: size + 22, height: size + 22)
                 .glassEffect(.regular, in: .circle)
@@ -1444,6 +1454,22 @@ private struct CenterButton: View {
         }
         .buttonStyle(.plain)
         .onHover { hovering = $0 }
+    }
+}
+
+private struct CenterButtonSpin: ViewModifier {
+    let spin: CenterButton.Spin?
+    let trigger: Int
+
+    func body(content: Content) -> some View {
+        switch spin {
+        case .clockwise:
+            content.symbolEffect(.rotate.clockwise.byLayer, options: .nonRepeating.speed(1.5), value: trigger)
+        case .counterClockwise:
+            content.symbolEffect(.rotate.counterClockwise.byLayer, options: .nonRepeating.speed(1.5), value: trigger)
+        case nil:
+            content
+        }
     }
 }
 
