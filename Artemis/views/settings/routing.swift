@@ -10,6 +10,7 @@ struct LinksSettings: View {
     @Environment(TabManager.self) private var tabManager
     @AppStorage("externalLinkRouting") private var externalRaw = ExternalLinkRouting.scout.rawValue
     @AppStorage(PeekControlsCorner.storageKey) private var peekControlsCornerRaw = PeekControlsCorner.topTrailing.rawValue
+    @AppStorage(LinkHoverCorner.storageKey) private var linkHoverCornerRaw = LinkHoverCorner.bottomLeft.rawValue
     @State private var routing = RoutingStore.shared
     @State private var draftPattern = ""
     @State private var draftSpaceID: UUID?
@@ -107,6 +108,22 @@ struct LinksSettings: View {
 
             SettingsCard(title: "Scout") {
                 ScoutBarSetting().settingsAnchor(.scoutFrame)
+            }
+
+            SettingsCard(title: "Link Preview") {
+                SettingsTiles(
+                    title: "Address corner",
+                    info: "The bottom corner that shows a link's address when you point at it. Moves to the other corner if the pointer comes near.",
+                    selection: $linkHoverCornerRaw.undoable("Link Preview Corner"),
+                    options: LinkHoverCorner.allCases.map { (value: $0.rawValue, label: $0.label) }
+                ) { option in
+                    Capsule()
+                        .frame(width: 18, height: 5)
+                        .padding(3)
+                        .frame(width: 44, height: 26, alignment: LinkHoverCorner(rawValue: option)?.alignment ?? .bottomLeading)
+                        .background(.primary.opacity(0.1), in: .rect(cornerRadius: 3, style: .continuous))
+                }
+                .settingsAnchor(.linkHoverCorner)
             }
         }
     }

@@ -4,16 +4,42 @@
 import AppKit
 import SwiftUI
 
+/// which bottom corner of the page the hovered-link capsule rests in
+enum LinkHoverCorner: String, CaseIterable, Identifiable {
+    case bottomLeft, bottomRight
+
+    var id: String { rawValue }
+
+    var label: String {
+        switch self {
+        case .bottomLeft: "Bottom Left"
+        case .bottomRight: "Bottom Right"
+        }
+    }
+
+    var alignment: Alignment {
+        switch self {
+        case .bottomLeft: .bottomLeading
+        case .bottomRight: .bottomTrailing
+        }
+    }
+
+    static let storageKey = "linkHoverCorner"
+}
+
 /// the status-style capsule that floats at the bottom of the content while the
 /// cursor is over a link, showing where it points. holding a link modifier flips
 /// it to where that click would open ("Open … in Peek", "… in Split View", …)
 struct LinkHoverCapsule: View {
     @Environment(TabManager.self) private var tabManager
+    @AppStorage(LinkHoverCorner.storageKey) private var cornerRaw = LinkHoverCorner.bottomLeft.rawValue
     @State private var click: LinkClick?
     @State private var flagsMonitor: Any?
     @State private var moveMonitor: Any?
     @State private var card: CGRect = .zero
     @State private var size: CGSize = .zero
+
+    private var homeCorner: LinkHoverCorner { LinkHoverCorner(rawValue: cornerRaw) ?? .bottomLeft }
 
     var body: some View {
         Group {
@@ -33,7 +59,7 @@ struct LinkHoverCapsule: View {
         .allowsHitTesting(false)
         // part of the page, which is never mirrored
         .environment(\.layoutDirection, .leftToRight)
-        .onChange(of: tabManager.hoveredLinkURL != nil) { _, hovering in
+        .onChange(of: tabManager.hoveredLinkURL != nil, initial: true) { _, hovering in
             if hovering { startMoveMonitor() } else { stopMoveMonitor() }
         }
         .onChange(of: tabManager.onScreenTabIDs) { tabManager.dropStaleHoveredLink() }
@@ -44,15 +70,21 @@ struct LinkHoverCapsule: View {
         }
     }
 
-    /// bottom-left is home; bottom-right only while the last pointer written lies on the left corner's capsule
+    /// rests in `homeCorner`; flips to the opposite corner while the last pointer written lies on its capsule
     private var isRight: Bool {
-        tabManager.hoveredLinkPointer.map { Self.dodged($0, size: size, card: card) } ?? false
+        let dodged = tabManager.hoveredLinkPointer.map { Self.dodged($0, size: size, card: card, from: homeCorner) } ?? false
+        return homeCorner == .bottomRight ? !dodged : dodged
     }
 
-    /// `pointer` is within 24pt of the left corner's capsule, and the right corner's is not as close
-    static func dodged(_ pointer: CGPoint, size: CGSize, card: CGRect) -> Bool {
-        pointer.y > card.maxY - size.height - 36 && pointer.x < card.minX + size.width + 36
-            && pointer.x <= card.maxX - size.width - 36
+    /// `pointer` is within 24pt of `corner`'s capsule, and the opposite corner's is not as close
+    static func dodged(_ pointer: CGPoint, size: CGSize, card: CGRect, from corner: LinkHoverCorner = .bottomLeft) -> Bool {
+        guard pointer.y > card.maxY - size.height - 36 else { return false }
+        switch corner {
+        case .bottomLeft:
+            return pointer.x < card.minX + size.width + 36 && pointer.x <= card.maxX - size.width - 36
+        case .bottomRight:
+            return pointer.x > card.maxX - size.width - 36 && pointer.x >= card.minX + size.width + 36
+        }
     }
 
     /// the page reports a link once, as the pointer enters it: this follows the pointer along it.
@@ -62,15 +94,20 @@ struct LinkHoverCapsule: View {
         stopMoveMonitor()
         Self.refresh($click, NSEvent.modifierFlags)
         moveMonitor = NSEvent.addLocalMonitorForEvents(matching: .mouseMoved) {
-            [weak tabManager, click = $click, size = $size, card = $card] event in
+            [weak tabManager, click = $click, size = $size, card = $card, corner = $cornerRaw] event in
             Self.refresh(click, event.modifierFlags)
             if let tabManager, let window = BrowserWindows.shared.window(of: tabManager),
                 event.window == nil || event.window === window
             {
                 let at = event.window == nil ? window.convertPoint(fromScreen: event.locationInWindow) : event.locationInWindow
                 let pointer = CGPoint(x: at.x, y: (window.contentView?.bounds.height ?? 0) - at.y)
-                let dodged = { Self.dodged($0, size: size.wrappedValue, card: card.wrappedValue) }
-                if dodged(pointer) != (tabManager.hoveredLinkPointer.map(dodged) ?? false) {
+                let home = LinkHoverCorner(rawValue: corner.wrappedValue) ?? .bottomLeft
+                let capsuleSize = size.wrappedValue, cardFrame = card.wrappedValue
+                let isDodged = Self.dodged(pointer, size: capsuleSize, card: cardFrame, from: home)
+                let wasDodged = tabManager.hoveredLinkPointer.map {
+                    Self.dodged($0, size: capsuleSize, card: cardFrame, from: home)
+                } ?? false
+                if isDodged != wasDodged {
                     tabManager.hoveredLinkPointer = pointer
                 }
             }
