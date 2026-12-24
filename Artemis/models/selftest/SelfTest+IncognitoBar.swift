@@ -121,6 +121,67 @@ extension SelfTest {
             record("incognito bar: a new window opens", false)
         }
         manager.deleteSpace(empty)
+
+        // parent profile favourites are suggested and autofilled while typing in incognito, never on an empty bar
+        let favURL = URL(string: "https://fav-incognito.selftest.example/home")!
+        let favTab = BrowserTab(restoring: favURL, pinned: false)
+        favTab.isEssential = true
+        favTab.pinnedURL = favURL
+        favTab.customName = "FavIncognito"
+        manager.currentProfile.essentials.append(favTab)
+        let privateManager = makeIncognito(from: manager)
+        defer {
+            manager.currentProfile.essentials.removeAll { $0.id == favTab.id }
+            favTab.retire()
+            privateManager.windowWillClose()
+        }
+        let privateBar = CommandBarEngine(manager: privateManager)
+        record(
+            "incognito bar: empty bar suggests no favourites",
+            privateBar.items(input: "", scope: nil, textHits: [], suggestions: []).isEmpty)
+        record(
+            "incognito bar: typing a favourite's host prefix autofills it",
+            privateBar.autofill(for: "fav-incognito")?.host == "fav-incognito.selftest.example",
+            privateBar.autofill(for: "fav-incognito")?.host ?? "none")
+        let favRows = privateBar.items(input: "favincognito", scope: nil, textHits: [], suggestions: [])
+        let favHit = favRows.first {
+            if case .favourite(_, let url) = $0.kind { return url == favURL }
+            return false
+        }
+        record(
+            "incognito bar: typing a favourite's name suggests it",
+            favHit != nil && privateManager.switchableTabs.allSatisfy { $0.isPrivate },
+            favRows.map(\.title).joined(separator: ", "))
+        if let favHit {
+            privateBar.run(favHit, input: "favincognito", launch: .normal)
+            await settle { privateManager.selectedTab?.lastAttemptedURL == favURL }
+        }
+        let openedFav = privateManager.selectedTab
+        record(
+            "incognito bar: picking a favourite opens a private tab there, leaving the profile tab untouched",
+            openedFav != nil && openedFav !== favTab && openedFav?.isPrivate == true
+                && openedFav?.lastAttemptedURL == favURL && favTab.pendingURL == favURL,
+            openedFav?.lastAttemptedURL?.absoluteString ?? "nil")
+        let dedupedRows = privateBar.items(input: "favincognito", scope: nil, textHits: [], suggestions: [])
+        let hasFavAfterOpen = dedupedRows.contains {
+            if case .favourite = $0.kind { return true }
+            return false
+        }
+        let hasOpenTabAfterOpen = dedupedRows.contains {
+            if case .tab(let tab) = $0.kind { return tab === openedFav }
+            return false
+        }
+        record(
+            "incognito bar: once opened privately, the open tab replaces the duplicate favourite row",
+            hasOpenTabAfterOpen && !hasFavAfterOpen,
+            dedupedRows.map(\.id).joined(separator: ", "))
+        privateManager.currentSpace.requiresUnlock = true
+        record(
+            "incognito bar: locked incognito hides favourite suggestions and autofill",
+            privateBar.items(input: "favincognito", scope: nil, textHits: [], suggestions: [])
+                .allSatisfy { if case .favourite = $0.kind { return false }; return true }
+                && privateBar.autofill(for: "fav-incognito") == nil)
+
         if let main = mainWindow() { becomeKey(main) }
     }
 
