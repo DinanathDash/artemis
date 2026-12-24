@@ -47,6 +47,7 @@ nonisolated enum SettingID: String, CaseIterable, Sendable {
     case miniPlayerSkip
     case miniPlayerSiteButtons
     case edgeThickness
+    case escExitsFullScreen
     case tabLayout
     case nowPlaying
     case shortcuts
@@ -362,6 +363,10 @@ nonisolated extension SettingID {
             SettingsEntry(
                 pane: .appearance, title: "Edge thickness", section: "Window",
                 keywords: ["border", "padding", "inset", "frame", "margin"])
+        case .escExitsFullScreen:
+            SettingsEntry(
+                pane: .appearance, title: "Exit full screen with Esc", section: "Window",
+                keywords: ["escape", "esc", "full screen", "fullscreen", "desktop space", "website"])
         case .tabLayout:
             SettingsEntry(
                 pane: .sidebar, title: "Tabs", section: "Layout",

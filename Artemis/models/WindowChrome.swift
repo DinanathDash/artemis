@@ -3,12 +3,17 @@
 
 import AppKit
 import SwiftUI
+import WebKit
 
 /// the rim of backdrop between the window's edge and the page card, in points.
 /// the card's padding, corner radius, sidebar gap and peek overlay all derive
 /// from this one setting; at 0 the page fills the window
 enum WindowChrome {
     static let edgeInsetKey = "windowEdgeInset"
+    static let escExitsFullScreenKey = "escExitsFullScreen"
+    static var escExitsFullScreen: Bool {
+        UserDefaults.standard.object(forKey: escExitsFullScreenKey) as? Bool ?? true
+    }
     static let sidebarOnRightKey = "sidebarOnRight"
     static var isSidebarOnRight: Bool { UserDefaults.standard.bool(forKey: sidebarOnRightKey) }
     static let tabsOnTopKey = "tabsOnTop"
@@ -57,6 +62,84 @@ enum WindowChrome {
     /// current value, for code outside a `View` (which uses `@AppStorage`)
     static var edgeInset: Double {
         UserDefaults.standard.object(forKey: edgeInsetKey) as? Double ?? defaultEdgeInset
+    }
+
+    /// Prevents AppKit's `NSWindow.cancelOperation(_:)` and SwiftUI's `AppKitWindow.exitFullScreenMode:`
+    /// from leaving macOS full screen on Esc for browser windows when the user disabled it, while leaving
+    /// websites, overlays, and HTML5 element full screen untouched.
+    private static let installEscapeGuardOnce: Void = {
+        swizzle(
+            NSWindow.self,
+            original: #selector(NSResponder.cancelOperation(_:)),
+            replacement: #selector(NSWindow.artemis_cancelOperation(_:)))
+        if let appKitWindow = NSClassFromString("SwiftUI.AppKitWindow") {
+            swizzle(
+                appKitWindow,
+                original: NSSelectorFromString("exitFullScreenMode:"),
+                replacement: #selector(NSWindow.artemis_exitFullScreenMode(_:)))
+        }
+    }()
+
+    private static func swizzle(_ cls: AnyClass, original originalSel: Selector, replacement replacementSel: Selector) {
+        guard let original = class_getInstanceMethod(cls, originalSel),
+            let sourceReplacement = class_getInstanceMethod(NSWindow.self, replacementSel)
+        else { return }
+        // copy onto `cls` when swizzling a subclass so `NSWindow` / `NSResponder` method tables stay untouched
+        if cls !== NSWindow.self {
+            _ = class_addMethod(
+                cls, replacementSel,
+                method_getImplementation(sourceReplacement), method_getTypeEncoding(sourceReplacement))
+        }
+        guard let replacement = class_getInstanceMethod(cls, replacementSel) else { return }
+        if class_addMethod(
+            cls, originalSel,
+            method_getImplementation(replacement), method_getTypeEncoding(replacement))
+        {
+            class_replaceMethod(
+                cls, replacementSel,
+                method_getImplementation(original), method_getTypeEncoding(original))
+        } else {
+            method_exchangeImplementations(original, replacement)
+        }
+    }
+
+    static func installFullScreenEscapeGuard() {
+        _ = installEscapeGuardOnce
+    }
+}
+
+private extension NSWindow {
+    var shouldSuppressFullScreenEscape: Bool {
+        guard styleMask.contains(.fullScreen),
+            attachedSheet == nil,
+            !WindowChrome.escExitsFullScreen,
+            let manager = BrowserWindows.shared.manager(for: self)
+        else { return false }
+
+        func isWebFullScreen(_ tab: BrowserTab?) -> Bool {
+            guard let state = tab?.madeWebView?.fullscreenState else { return false }
+            return state != .notInFullscreen
+        }
+
+        if isWebFullScreen(manager.displayedContentTab) || isWebFullScreen(manager.peekTab) {
+            return false
+        }
+        if let group = manager.displayedSplitGroup {
+            for tab in manager.currentSpace.tabs where group.contains(tab.id) {
+                if isWebFullScreen(tab) { return false }
+            }
+        }
+        return true
+    }
+
+    @objc func artemis_cancelOperation(_ sender: Any?) {
+        if shouldSuppressFullScreenEscape { return }
+        artemis_cancelOperation(sender)
+    }
+
+    @objc func artemis_exitFullScreenMode(_ sender: Any?) {
+        if shouldSuppressFullScreenEscape { return }
+        artemis_exitFullScreenMode(sender)
     }
 }
 

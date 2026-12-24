@@ -6,6 +6,7 @@ import SwiftUI
 /// how Artemis looks: the window, the icon, and the sidebar's contents
 struct AppearanceSettings: View {
     @AppStorage(WindowChrome.edgeInsetKey) private var edgeInset = WindowChrome.defaultEdgeInset
+    @AppStorage(WindowChrome.escExitsFullScreenKey) private var escExitsFullScreen = true
     @AppStorage(AppIconChoice.storageKey) private var appIconRaw = AppIconChoice.bundled.rawValue
     @AppStorage(HomeEgg.unlockedKey) private var homeUnlocked = false
 
@@ -20,6 +21,11 @@ struct AppearanceSettings: View {
                     value: $edgeInset.undoable("Edge Thickness"),
                     range: WindowChrome.range, step: 1, standard: WindowChrome.defaultEdgeInset, ends: ("None", "Thick"))
                 .settingsAnchor(.edgeThickness)
+                SettingsToggle(
+                    title: "Exit full screen with Esc",
+                    info: "Pressing Esc leaves full-screen mode. Turn this off to keep Esc for websites; use ⌃⌘F or the green button to exit instead.",
+                    isOn: $escExitsFullScreen.undoable("Exit Full Screen with Esc"))
+                .settingsAnchor(.escExitsFullScreen)
             }
 
             VStack(alignment: .leading, spacing: 8) {

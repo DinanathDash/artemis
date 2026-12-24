@@ -82,6 +82,7 @@ struct ArtemisApp: App {
         SpaceHeaderStyle.adoptSwitch()
         FaviconStore.adoptGoogleSwitch()
         WindowChrome.clampStoredEdgeInset()
+        WindowChrome.installFullScreenEscapeGuard()
         // before any window exists, or AppKit's window-tab items stay in the menus
         NSWindow.allowsAutomaticWindowTabbing = false
         let seed = TabManager()
