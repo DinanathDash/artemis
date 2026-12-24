@@ -445,6 +445,8 @@ final class TabManager {
     }
     /// debounces clearing the hovered link so a quick link→link move can't blink
     @ObservationIgnored private var clearHoverTask: Task<Void, Never>?
+    /// deferred warm-page creation for `openNewTabBar`, cancelled if the window closes first
+    @ObservationIgnored private var warmPageWork: DispatchWorkItem?
     var miniPlayer: MiniPlayer { core.miniPlayer }
     /// the pre-Spaces global pinned-tab list, folded into the first space on the
     /// first launch that finds it
@@ -648,10 +650,18 @@ final class TabManager {
     /// the window is going away: let go of anything only it was holding
     func windowWillClose() {
         touchOnScreen()
-        agentTask?.close()
+        endAgent()
         closePeek()
         endContentSwitch()
         revertTheme()
+        warmPageWork?.cancel()
+        warmPageWork = nil
+        clearHoverTask?.cancel()
+        clearHoverTask = nil
+        hoveredLinkURL = nil
+        hoveredLinkPointer = nil
+        hoveredLinkPage = nil
+        hoveredRow = nil
         // the manager outlives its window, and ⌘T in the next one toggles the bar
         addressBarOrigin = nil
         isCommandBarVisible = false
@@ -661,6 +671,9 @@ final class TabManager {
             UndoRoute.shared.refresh()
         }
         settleTask?.cancel()
+        settleTask = nil
+        for task in tidyDebounce.values { task.cancel() }
+        tidyDebounce.removeAll()
     }
 
     /// switch to `tab`'s space, select it and front its window, with no bar over it
@@ -901,9 +914,11 @@ final class TabManager {
             core.windowLocal.remove(tab)
         }
         ExtensionManager.shared.windowDidClose(self)
+        let closedStore = incognitoStore
         space.tabs = []
         privateSpace = nil
         incognitoStore = nil
+        if let closedStore { BrowserTab.forgetWarmPage(in: closedStore) }
         let anyIncognitoLeft = BrowserWindows.shared.allManagers.contains {
             $0 !== self && $0.kind == .incognito
         }
@@ -1119,7 +1134,14 @@ final class TabManager {
         BrowserTab.prewarmWebProcess()
         let store = dataStore(for: currentSpace)
         // the bar shows first; its new tab starts in this page's process
-        DispatchQueue.main.async { BrowserTab.warmPage(in: store) }
+        warmPageWork?.cancel()
+        let work = DispatchWorkItem { [weak self] in
+            guard let self, self.kind != .incognito || self.incognitoStore === store else { return }
+            self.warmPageWork = nil
+            BrowserTab.warmPage(in: store)
+        }
+        warmPageWork = work
+        DispatchQueue.main.async(execute: work)
     }
 
     /// an address being edited belongs to the page it was opened on
@@ -1252,6 +1274,9 @@ final class TabManager {
         moveTab(tab, to: container, at: index)
         return tab
     }
+
+    /// true when ⌘W closes the window instead of a tab: Scout, or a window with no Peek or open tab
+    var closesWindowOnCloseCommand: Bool { kind == .scout || (peekTab == nil && selectedTab == nil) }
 
     /// ⌘W; an open Peek closes first. an open pinned tab goes dormant and keeps its pin, which only ✕ or the
     /// context menu deletes

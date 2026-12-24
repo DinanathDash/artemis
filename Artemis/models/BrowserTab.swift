@@ -1375,9 +1375,20 @@ final class BrowserTab: NSObject, Identifiable {
         warmPage = view
     }
 
+    /// called when a private window closes so its preloaded page cannot pin its non-persistent data store
+    static func forgetWarmPage(in store: WKWebsiteDataStore) {
+        if warmPage?.configuration.websiteDataStore === store {
+            warmPage?.stopLoading()
+            warmPage = nil
+        }
+    }
+
     /// called once no incognito window is left: a preloaded page would keep its store alive
     static func forgetPrivateWarmPage() {
-        if warmPage?.configuration.websiteDataStore.isPersistent == false { warmPage = nil }
+        if warmPage?.configuration.websiteDataStore.isPersistent == false {
+            warmPage?.stopLoading()
+            warmPage = nil
+        }
     }
 
     private static func takeWarmPage(in store: WKWebsiteDataStore) -> WKWebView? {

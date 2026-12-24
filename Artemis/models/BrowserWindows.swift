@@ -74,6 +74,7 @@ final class BrowserWindows {
         if entry.manager.kind == .main, mainManagers.isEmpty { seed = entry.manager }
         if entry.manager.kind == .main {
             if !quitting { browserScope?.claimSharedPicks() }
+            LiveRefresh.shared.reschedule()
             // the saved window spaces name only open windows
             NSApp.invalidateRestorableState()
         }
