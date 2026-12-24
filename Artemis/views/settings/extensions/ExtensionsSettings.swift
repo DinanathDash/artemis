@@ -202,7 +202,7 @@ struct BoostsSection: View {
     @State private var importNote: String?
 
     private func export(_ boost: Boost) {
-        let panel = NSSavePanel()
+        let panel = FilePanel.save()
         panel.allowedContentTypes = [BoostFile.type]
         panel.nameFieldStringValue = boost.title
         guard panel.runModal() == .OK, let url = panel.url, let data = BoostStore.file(of: boost) else { return }
@@ -210,7 +210,7 @@ struct BoostsSection: View {
     }
 
     private func importBoost() {
-        let panel = NSOpenPanel()
+        let panel = FilePanel.open()
         panel.allowedContentTypes = [BoostFile.type]
         guard panel.runModal() == .OK, let url = panel.url else { return }
         let taken = BoostFile.read(url).map { store.importFile($0.data) } == true

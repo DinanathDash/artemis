@@ -257,7 +257,7 @@ extension TabManager {
     func chooseArcEasels() {
         guard Addons.ID.offered.contains(.easels), Addons.shared.arcEaselImport else { return }
         guard Addons.shared.installed.contains(.easels) else { return card = .addon(.easels) }
-        let panel = NSOpenPanel()
+        let panel = FilePanel.open()
         panel.message = "Choose the ZIP that Arc's Export All Easels saved, or a folder from it."
         panel.allowedContentTypes = [.zip, .folder]
         panel.canChooseDirectories = true

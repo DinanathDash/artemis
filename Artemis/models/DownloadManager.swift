@@ -232,10 +232,12 @@ extension DownloadItem: WKDownloadDelegate {
         guard DownloadManager.asksEachTime, !AppStorageLocation.isTestRun else {
             return chosen(uniqueURL(for: folder.appendingPathComponent(name)), false)
         }
-        let panel = NSSavePanel()
+        let panel = FilePanel.save()
         panel.directoryURL = folder
         panel.nameFieldStringValue = name
-        let answered: (NSApplication.ModalResponse) -> Void = { chosen($0 == .OK ? panel.url : nil, true) }
+        let answered: (NSApplication.ModalResponse) -> Void = { [weak panel] in
+            chosen($0 == .OK ? panel?.url : nil, true)
+        }
         // a sheet on the page's window can't open behind it or on another Space
         if let window, window.attachedSheet == nil {
             panel.beginSheetModal(for: window, completionHandler: answered)

@@ -71,7 +71,7 @@ enum BackupIO {
 
     static func export(from manager: TabManager) async {
         guard await mayExport() else { return }
-        let panel = NSSavePanel()
+        let panel = FilePanel.save()
         panel.nameFieldStringValue = "Artemis \(Date().formatted(date: .numeric, time: .omitted)).\(fileExtension)"
         panel.allowedContentTypes = [.json]
         panel.allowsOtherFileTypes = true
@@ -98,7 +98,7 @@ enum BackupIO {
 
     /// read a backup file the user picks; nil if they cancel or it can't be read, which they're told
     static func chooseArchive() -> BackupArchive? {
-        let panel = NSOpenPanel()
+        let panel = FilePanel.open()
         panel.allowsMultipleSelection = false
         panel.canChooseDirectories = false
         panel.allowedContentTypes = [.json, .data]

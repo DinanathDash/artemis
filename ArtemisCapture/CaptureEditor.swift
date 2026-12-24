@@ -782,13 +782,26 @@ final class CaptureEditor: NSObject, NSWindowDelegate {
     func save() {
         panel = nil
         guarded("Save") { [self] in
+            let saveKey = "NSNavPanelExpandedSizeForSaveMode"
+            if let raw = UserDefaults.standard.string(forKey: saveKey) {
+                let frame = NSScreen.main?.visibleFrame ?? NSScreen.screens.first?.visibleFrame
+                let capWidth = min(CGFloat(1200), (frame?.width ?? 1440) * 0.85)
+                let capHeight = min(CGFloat(760), (frame?.height ?? 900) * 0.85)
+                let size = NSSizeFromString(raw)
+                if !size.width.isFinite || !size.height.isFinite || size.width <= 0 || size.height <= 0
+                    || size.width > capWidth || size.height > capHeight
+                {
+                    UserDefaults.standard.set(NSStringFromSize(NSSize(width: 880, height: 448)), forKey: saveKey)
+                }
+            }
             let asking = NSSavePanel()
+            asking.collectionBehavior.insert(.fullScreenDisallowsTiling)
             asking.allowedContentTypes = [export.format.type]
             asking.nameFieldStringValue = exportName
             asking.directoryURL = Capture.host.capture.downloadsFolder
-            asking.beginSheetModal(for: window) { [self] answer in
-                guard answer == .OK, let chosen = asking.url else { return }
-                Task { await save(to: chosen) }
+            asking.beginSheetModal(for: window) { [weak self, weak asking] answer in
+                guard answer == .OK, let self, let chosen = asking?.url else { return }
+                Task { await self.save(to: chosen) }
             }
         }
     }

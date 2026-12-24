@@ -173,7 +173,7 @@ struct AgentSections: View {
 
     /// a folder below the home folder and outside ~/Library, so agents never reach all of it
     private static func chooseFolder() -> URL? {
-        let panel = NSOpenPanel()
+        let panel = FilePanel.open()
         panel.canChooseDirectories = true
         panel.canChooseFiles = false
         panel.canCreateDirectories = true

@@ -179,11 +179,11 @@ struct WebAppPanel: View {
     }
 
     private func pickImage(for app: WebApp) {
-        let panel = NSOpenPanel()
+        let panel = FilePanel.open()
         panel.allowedContentTypes = [.image]
         panel.message = "Choose an icon for \(app.name)"
-        panel.begin { response in
-            guard response == .OK, let url = panel.url else { return }
+        panel.begin { [weak panel] response in
+            guard response == .OK, let url = panel?.url else { return }
             WebApps.shared.setImage(at: url, for: app)
         }
     }

@@ -225,7 +225,7 @@ final class ImportModel {
     /// Safari without Full Disk Access: the zip or HTML file its File menu exports
     func chooseExport() {
         guard let current = browser else { return }
-        let panel = NSOpenPanel()
+        let panel = FilePanel.open()
         panel.message = "Choose the file Safari exported."
         panel.directoryURL = Self.downloads
         panel.allowedContentTypes = [.zip, .html]
@@ -247,7 +247,7 @@ final class ImportModel {
     /// the bookmarks file an export-only browser wrote, read into its profile
     func chooseBookmarksFile() {
         guard let current = browser, !current.profiles.isEmpty else { return }
-        let panel = NSOpenPanel()
+        let panel = FilePanel.open()
         panel.message = "Choose the bookmarks file \(current.name) exported."
         panel.directoryURL = Self.downloads
         panel.allowedContentTypes = [.html]
@@ -268,7 +268,7 @@ final class ImportModel {
 
     /// any browser's exported bookmarks, as one folder pinned in the first space; the sheet closes once they land
     func importBookmarksFile(into manager: TabManager) {
-        let panel = NSOpenPanel()
+        let panel = FilePanel.open()
         panel.message =
             "Choose a bookmarks file. Any browser can export one (Bookmarks ▸ Export), "
             + "or pick Chrome's own “Bookmarks” file, a tab list from OneTab, Session Buddy or Tab Session Manager, "
@@ -321,7 +321,7 @@ final class ImportModel {
     }
 
     func choosePasswordFile() {
-        let panel = NSOpenPanel()
+        let panel = FilePanel.open()
         panel.message = "Choose the passwords file you exported."
         panel.directoryURL = Self.downloads
         panel.allowedContentTypes = [.commaSeparatedText, .json, .zip] + [UTType(filenameExtension: "1pux")].compactMap { $0 }

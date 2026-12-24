@@ -82,6 +82,7 @@ struct ArtemisApp: App {
         SpaceHeaderStyle.adoptSwitch()
         FaviconStore.adoptGoogleSwitch()
         WindowChrome.clampStoredEdgeInset()
+        FilePanel.clampStoredSizes()
         // before any window exists, or AppKit's window-tab items stay in the menus
         NSWindow.allowsAutomaticWindowTabbing = false
         let seed = TabManager()
@@ -712,7 +713,7 @@ struct ArtemisApp: App {
 
     /// ⌘O: each picked file opens in a tab
     private func openLocalFile() {
-        let panel = NSOpenPanel()
+        let panel = FilePanel.open()
         panel.allowsMultipleSelection = true
         panel.canChooseDirectories = false
         panel.message = "Choose a file to open in Artemis."

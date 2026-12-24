@@ -2674,7 +2674,7 @@ extension BrowserTab: WKUIDelegate {
             agentPicker = nil
             return completionHandler(pick(parameters, frame))
         }
-        let panel = NSOpenPanel()
+        let panel = FilePanel.open()
         panel.allowsMultipleSelection = parameters.allowsMultipleSelection
         panel.canChooseDirectories = parameters.allowsDirectories
         panel.canChooseFiles = true
@@ -2696,8 +2696,8 @@ extension BrowserTab: WKUIDelegate {
             self?.isChoosingFile = false
             completionHandler(urls)
         }
-        let finish = { (response: NSApplication.ModalResponse) in
-            answer(response == .OK ? panel.urls : nil)
+        let finish = { [weak panel] (response: NSApplication.ModalResponse) in
+            answer(response == .OK ? panel?.urls : nil)
         }
         if let window = webView.window {
             panel.beginSheetModal(for: window, completionHandler: finish)
