@@ -38,6 +38,7 @@ extension BackupArchive {
         "showSplitDropGuides",
         TabPreviewCard.enabledKey,
         Shortcuts.storageKey,
+        WindowChrome.escExitsFullScreenKey,
     ] + TabPreviewCard.Kind.allCases.map(\.storageKey)
 
     @MainActor

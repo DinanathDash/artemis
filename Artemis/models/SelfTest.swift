@@ -1526,6 +1526,7 @@ enum SelfTest {
         }
         // only when named: a real fullscreen takes over a Space on the screen
         if groups.contains("lightsfullscreen") { await testLightsFullscreen() }
+        if groups.contains("fullscreenescape") { await testFullScreenEscape(manager: manager) }
         if groups.contains("lobbyfullscreen") { await testLobbyFullscreen(manager: manager) }
         // only when named: what youtube.com serves and how fast is not the suite's to hold still
         if groups.contains("miniplayerlive") { await testMiniPlayerLiveShorts(manager: manager) }
