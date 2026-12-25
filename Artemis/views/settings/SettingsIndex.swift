@@ -99,6 +99,7 @@ nonisolated enum SettingID: String, CaseIterable, Sendable {
     case faviconsFromDuckDuckGo
     case updateBlocklists
     case incognitoTouchID
+    case incognitoLockPolicy
     case fingerprintDefence
     case siteBlocking
     case sitePermissions
@@ -571,6 +572,10 @@ nonisolated extension SettingID {
             SettingsEntry(
                 pane: .privacy, title: "Touch ID for incognito windows", section: "Incognito and Your Data",
                 keywords: ["private browsing", "lock incognito", "private window", "biometric"])
+        case .incognitoLockPolicy:
+            SettingsEntry(
+                pane: .privacy, title: "Lock incognito windows", section: "Incognito and Your Data",
+                keywords: ["incognito lock", "private browsing", "sleep", "lock screen", "inactivity", "inactive", "safari", "15 minutes"])
         case .fingerprintDefence:
             SettingsEntry(
                 pane: .privacy, title: "Randomise device readings", section: "Fingerprint Defence",
