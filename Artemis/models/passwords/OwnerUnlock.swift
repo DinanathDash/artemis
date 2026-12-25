@@ -84,7 +84,7 @@ enum OwnerUnlock {
             // a sheet left for another app locks once it is gone
             Task {
                 try? await Task.sleep(for: .seconds(1))
-                if !isPrompting, !NSApp.isActive { SpaceLock.shared.relock() }
+                if !isPrompting, !NSApp.isActive { SpaceLock.shared.relockOnLeaveApp() }
             }
         }
         return await sheet()

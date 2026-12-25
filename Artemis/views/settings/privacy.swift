@@ -9,6 +9,7 @@ struct PrivacySettings: View {
     @State private var forgettingAll = false
     @Environment(TabManager.self) private var tabManager
     @AppStorage(SpaceLock.incognitoRequiresUnlockKey) private var incognitoRequiresUnlock = false
+    @AppStorage(SpaceLock.incognitoLockPolicyKey) private var incognitoLockPolicy = IncognitoLockPolicy.leaveApp
 
     private var blocker = ContentBlocker.shared
     private var permissions: SitePermissionStore { tabManager.currentProfile.sitePermissions }
@@ -61,10 +62,20 @@ struct PrivacySettings: View {
             }
 
             SettingsCard(title: "Incognito and Your Data", info: "Nothing from an incognito window is saved. Each profile clears its own history and cookies.") {
-                SettingsToggle(title: "Touch ID for incognito windows", info: "Incognito windows lock whenever Artemis isn't the active app. Your password works too.", isOn: Binding(
+                SettingsToggle(title: "Touch ID for incognito windows", info: "Requires Touch ID or your password to open incognito windows again once they lock.", isOn: Binding(
                         get: { incognitoRequiresUnlock },
                         set: { on in Task { await SpaceLock.shared.setIncognitoRequiresUnlock(on) } }))
                 .settingsAnchor(.incognitoTouchID)
+                SettingsPopUp(
+                    title: "Lock incognito windows",
+                    info: "When leaving Artemis locks as soon as you switch to another app. After 15 minutes, sleep or lock keeps an incognito window open across app switches until that window has been inactive for 15 minutes or your Mac sleeps or locks its screen.",
+                    selection: Binding(
+                        get: { incognitoLockPolicy },
+                        set: { SpaceLock.shared.setIncognitoLockPolicy($0) }
+                    ).undoable("Lock Incognito Windows"),
+                    options: IncognitoLockPolicy.allCases.map { ($0, $0.title) })
+                .disabled(!incognitoRequiresUnlock)
+                .settingsAnchor(.incognitoLockPolicy)
                 SettingsToggle(title: "Keep adult sites out of history", info: "Adult sites are left out of history and suggestions. The check happens on your Mac, and nothing is blocked.", isOn: Binding(
                         get: { blocker.keepsAdultSitesOutOfHistory },
                         set: { blocker.keepsAdultSitesOutOfHistory = $0 }

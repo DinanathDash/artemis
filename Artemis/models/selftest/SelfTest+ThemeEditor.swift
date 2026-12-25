@@ -566,6 +566,98 @@ extension SelfTest {
                 "silent \(silentOffKey), held \(heldAfterCancel), return \(reopenedOnReturn), resign \(reopenedAfterResignKey), asked \(asked)")
         }
 
+        // incognito lock policy: leaving Artemis vs 15-minute window inactivity or sleep/lock
+        let wasPolicy = defaults.object(forKey: SpaceLock.incognitoLockPolicyKey)
+        let realNow = SpaceLock.shared.now
+        let realIdle = SpaceLock.shared.secondsSinceInput
+        let priorRegularUnlocked = manager.spaces.filter { $0.requiresUnlock && !SpaceLock.shared.isLocked($0) }
+        let regularSpace = Space(name: "SelfTest Regular Lock", icon: "lock.fill", profileID: parent)
+        manager.spaces.append(regularSpace)
+        var fakeNow = Date(timeIntervalSince1970: 1_000_000)
+        var fakeIdle: TimeInterval = 0
+        SpaceLock.shared.now = { fakeNow }
+        SpaceLock.shared.secondsSinceInput = { fakeIdle }
+        defaults.set(true, forKey: SpaceLock.incognitoRequiresUnlockKey)
+        SpaceLock.shared.setIncognitoLockPolicy(.inactiveOrSleep)
+        let incMgrA = makeIncognito(from: manager)
+        let incMgrB = makeIncognito(from: manager)
+        let winA = NSWindow(
+            contentRect: NSRect(x: -10000, y: -10000, width: 400, height: 300),
+            styleMask: [.titled, .closable], backing: .buffered, defer: false)
+        let winB = NSWindow(
+            contentRect: NSRect(x: -10000, y: -10000, width: 400, height: 300),
+            styleMask: [.titled, .closable], backing: .buffered, defer: false)
+        winA.isReleasedWhenClosed = false
+        winB.isReleasedWhenClosed = false
+        BrowserWindows.shared.register(incMgrA, for: winA)
+        BrowserWindows.shared.register(incMgrB, for: winB)
+        defer {
+            SpaceLock.shared.now = realNow
+            SpaceLock.shared.secondsSinceInput = realIdle
+            winA.close()
+            winB.close()
+            manager.deleteSpace(regularSpace)
+            for s in priorRegularUnlocked { SpaceLock.shared.requireUnlock(for: s) }
+            if let raw = wasPolicy as? String, let restored = IncognitoLockPolicy(rawValue: raw) {
+                SpaceLock.shared.setIncognitoLockPolicy(restored)
+            } else {
+                defaults.removeObject(forKey: SpaceLock.incognitoLockPolicyKey)
+                SpaceLock.shared.setIncognitoLockPolicy(.leaveApp)
+                defaults.removeObject(forKey: SpaceLock.incognitoLockPolicyKey)
+            }
+        }
+
+        SpaceLock.shared.requireUnlock(for: regularSpace)
+        NotificationCenter.default.post(name: NSApplication.didResignActiveNotification, object: NSApp)
+        let appSwitchSparedIncognito = SpaceLock.shared.isLocked(regularSpace)
+            && !SpaceLock.shared.isLocked(incMgrA.currentSpace)
+            && !SpaceLock.shared.isLocked(incMgrB.currentSpace)
+
+        fakeNow.addTimeInterval(14 * 60)
+        SpaceLock.shared.sweepIncognitoInactivity(at: fakeNow)
+        let keptBeforeTimeout = !SpaceLock.shared.isLocked(incMgrA.currentSpace)
+            && !SpaceLock.shared.isLocked(incMgrB.currentSpace)
+
+        fakeNow.addTimeInterval(60)
+        SpaceLock.shared.sweepIncognitoInactivity(at: fakeNow)
+        let lockedAtTimeout = SpaceLock.shared.isLocked(incMgrA.currentSpace)
+            && SpaceLock.shared.isLocked(incMgrB.currentSpace)
+
+        answer = true
+        await SpaceLock.shared.unlock(incMgrA.currentSpace)
+        await SpaceLock.shared.unlock(incMgrB.currentSpace)
+        var perWindowWorked = true
+        var activeIdleWorked = true
+        if NSApp.isActive, let mainWin = SelfTest.mainWindow() {
+            becomeKey(winA)
+            fakeIdle = 0
+            fakeNow.addTimeInterval(15 * 60)
+            SpaceLock.shared.sweepIncognitoInactivity(at: fakeNow)
+            perWindowWorked = !SpaceLock.shared.isLocked(incMgrA.currentSpace)
+                && SpaceLock.shared.isLocked(incMgrB.currentSpace)
+
+            fakeIdle = 15 * 60
+            fakeNow.addTimeInterval(15 * 60)
+            SpaceLock.shared.sweepIncognitoInactivity(at: fakeNow)
+            activeIdleWorked = SpaceLock.shared.isLocked(incMgrA.currentSpace)
+            becomeKey(mainWin)
+        }
+
+        await SpaceLock.shared.unlock(incMgrA.currentSpace)
+        NSWorkspace.shared.notificationCenter.post(name: NSWorkspace.willSleepNotification, object: NSWorkspace.shared)
+        let sleepLocked = SpaceLock.shared.isLocked(incMgrA.currentSpace)
+
+        await SpaceLock.shared.unlock(incMgrA.currentSpace)
+        SpaceLock.shared.setIncognitoLockPolicy(.leaveApp)
+        NotificationCenter.default.post(name: NSApplication.didResignActiveNotification, object: NSApp)
+        let leaveAppLocked = SpaceLock.shared.isLocked(incMgrA.currentSpace)
+
+        record(
+            "incognito: lock policy switches between leaving Artemis and 15-minute window inactivity or sleep",
+            appSwitchSparedIncognito && keptBeforeTimeout && lockedAtTimeout && perWindowWorked
+                && activeIdleWorked && sleepLocked && leaveAppLocked,
+            "spared \(appSwitchSparedIncognito), kept14 \(keptBeforeTimeout), locked15 \(lockedAtTimeout), perWindow \(perWindowWorked), activeIdle \(activeIdleWorked), sleep \(sleepLocked), leaveApp \(leaveAppLocked)")
+
         OwnerUnlock.check = check
         defaults.set(wasLocking, forKey: SpaceLock.incognitoRequiresUnlockKey)
 

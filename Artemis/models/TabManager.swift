@@ -878,6 +878,7 @@ final class TabManager {
     func openIncognitoSpace(parent: Profile) {
         let space = Space(
             name: "Incognito", icon: "eyeglasses", appearance: .incognito, profileID: parent.id)
+        SpaceLock.shared.registerIncognito(space)
         if UserDefaults.standard.bool(forKey: SpaceLock.incognitoRequiresUnlockKey) {
             SpaceLock.shared.requireUnlock(for: space)
         }
@@ -907,7 +908,10 @@ final class TabManager {
         let anyIncognitoLeft = BrowserWindows.shared.allManagers.contains {
             $0 !== self && $0.kind == .incognito
         }
-        if kind == .incognito { Diagnostics.privateWindows.withLock { $0 -= 1 } }
+        if kind == .incognito {
+            SpaceLock.shared.unregisterIncognito(space)
+            Diagnostics.privateWindows.withLock { $0 -= 1 }
+        }
         if kind == .incognito, !anyIncognitoLeft {
             for profile in core.profiles {
                 profile.sitePermissions.forgetEphemeral()

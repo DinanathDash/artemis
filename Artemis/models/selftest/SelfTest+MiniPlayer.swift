@@ -64,6 +64,17 @@ extension SelfTest {
         record("mini-player: closing an incognito window closes it", wasOpen && !player.isActive)
 
         // a space asking for Touch ID relocks when Artemis resigns active
+        let wasIncognitoPolicy = UserDefaults.standard.object(forKey: SpaceLock.incognitoLockPolicyKey)
+        SpaceLock.shared.setIncognitoLockPolicy(.leaveApp)
+        defer {
+            if let raw = wasIncognitoPolicy as? String, let restored = IncognitoLockPolicy(rawValue: raw) {
+                SpaceLock.shared.setIncognitoLockPolicy(restored)
+            } else {
+                UserDefaults.standard.removeObject(forKey: SpaceLock.incognitoLockPolicyKey)
+                SpaceLock.shared.setIncognitoLockPolicy(.leaveApp)
+                UserDefaults.standard.removeObject(forKey: SpaceLock.incognitoLockPolicyKey)
+            }
+        }
         let locking = makeIncognito(from: manager)
         let lockingWindow = NSWindow(
             contentRect: NSRect(x: 0, y: 0, width: 400, height: 300),
