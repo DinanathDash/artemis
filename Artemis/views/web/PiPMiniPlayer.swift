@@ -67,6 +67,8 @@ final class MiniPlayer {
     @ObservationIgnored private var pollTimer: Timer?
     /// a faster timer for caption text alone
     @ObservationIgnored private var captionTimer: Timer?
+    /// incremented on every open/close so async JS or timer callbacks from an earlier session are ignored
+    @ObservationIgnored private var sessionID = 0
     /// the page has captions `caption()` could read: a site profile's overlay or a live text track
     @ObservationIgnored private var hasCaptionSource = false
     @ObservationIgnored private var aspectApplied = false
@@ -193,6 +195,7 @@ final class MiniPlayer {
         // a locked space shows none of its pages, and the panel floats over every app
         guard panel == nil, tab.manager?.space(of: tab).map(SpaceLock.shared.isLocked) != true
         else { return }
+        sessionID += 1
         let webView = tab.webView
         self.tab = tab
         self.webView = webView
@@ -331,6 +334,7 @@ final class MiniPlayer {
     }
 
     private func close(returnToBrowser: Bool, pauseVideo: Bool = false) {
+        sessionID += 1
         captionMenuOpen = false
         pollTimer?.invalidate()
         pollTimer = nil
@@ -355,6 +359,7 @@ final class MiniPlayer {
         webView.removeFromSuperview()
         // a short-form step in flight leaves the page hidden
         webView.alphaValue = 1
+        panel.contentView = nil
         panel.close()
         self.panel = nil
         self.webView = nil
@@ -383,6 +388,8 @@ final class MiniPlayer {
         volume = 1
         isScrubbing = false
         isAdjustingVolume = false
+        seekTarget = nil
+        lastTime = 0
         chromeHovering = false
         adActive = false
         isSkippable = false
@@ -414,9 +421,11 @@ final class MiniPlayer {
     }
 
     func toggleMute() {
+        let sid = sessionID
         webView?.evaluateJavaScript("window.__artemisPip && window.__artemisPip.mute()") {
             [weak self] result, _ in
-            self?.muted = (result as? Bool) ?? self?.muted ?? false
+            guard let self, self.sessionID == sid else { return }
+            self.muted = (result as? Bool) ?? self.muted
         }
     }
 
@@ -429,9 +438,10 @@ final class MiniPlayer {
     /// retries while the list is empty: some players fill it only a beat after
     /// their captions module loads
     func refreshCaptionTracks(retries: Int = 6) {
+        let sid = sessionID
         webView?.evaluateJavaScript("window.__artemisPip && window.__artemisPip.ccList()") {
             [weak self] result, _ in
-            guard let self else { return }
+            guard let self, self.sessionID == sid else { return }
             let rows = (result as? [[String: Any]]) ?? []
             let tracks = rows.compactMap { row -> CaptionTrack? in
                 guard let id = row["id"] as? String, let label = row["label"] as? String
@@ -443,7 +453,8 @@ final class MiniPlayer {
                 self.captionCount = tracks.count
             }
             if tracks.isEmpty, retries > 0, self.isActive {
-                DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) {
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) { [weak self] in
+                    guard let self, self.sessionID == sid else { return }
                     self.refreshCaptionTracks(retries: retries - 1)
                 }
             }
@@ -481,6 +492,7 @@ final class MiniPlayer {
         guard let menu = captionMenu else { return }
         menu.parent?.removeChildWindow(menu)
         menu.orderOut(nil)
+        menu.contentView = nil
         captionMenu = nil
         captionMenuHeight = 0
         menuHovering = false
@@ -509,8 +521,9 @@ final class MiniPlayer {
     /// the caption menu closes once the pointer has been off both it and the panel for a beat
     private func pointerMoved() {
         guard captionMenuOpen, !chromeHovering, !menuHovering else { return }
+        let sid = sessionID
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.25) { [weak self] in
-            guard let self, !self.chromeHovering, !self.menuHovering else { return }
+            guard let self, self.sessionID == sid, !self.chromeHovering, !self.menuHovering else { return }
             self.captionMenuOpen = false
         }
     }
@@ -569,10 +582,11 @@ final class MiniPlayer {
             self.eval("window.__artemisPip && window.__artemisPip.remove()")
             self.eval(Self.stepJS(direction))
             self.awaitStep(session, tries: 20) { [weak self] in
-                guard let self else { return }
+                guard let self, self.panel === session else { return }
                 self.aspectApplied = false
                 webView.evaluateJavaScript(Self.applyJS) { [weak self] _, _ in
-                    self?.shapeToVideo { [weak self] in
+                    guard let self, self.panel === session else { return }
+                    self.shapeToVideo { [weak self] in
                         guard let self, self.panel === session else { return }
                         self.slide(from: still, to: webView, direction: direction)
                     }
@@ -661,9 +675,10 @@ final class MiniPlayer {
     private func pollCall() {
         // an orphan: its tab is gone or has replaced its view
         guard let webView, tab?.webView === webView else { return dismiss() }
+        let sid = sessionID
         webView.evaluateJavaScript("window.__artemisCall && window.__artemisCall.state()") {
             [weak self, weak webView] result, _ in
-            guard let self, let webView else { return }
+            guard let self, self.sessionID == sid, let webView else { return }
             let d = result as? [String: Any] ?? [:]
             self.micOn = d["mic"] as? Bool ?? (webView.microphoneCaptureState == .none
                 ? nil : webView.microphoneCaptureState == .active)
@@ -676,9 +691,10 @@ final class MiniPlayer {
     /// the site's own button where it has one, else WebKit's capture mute
     func toggleCall(_ kind: String) {
         guard let webView else { return }
+        let sid = sessionID
         webView.evaluateJavaScript("window.__artemisCall && window.__artemisCall.toggle('\(kind)')") {
             [weak self, weak webView] result, _ in
-            guard let self, let webView else { return }
+            guard let self, self.sessionID == sid, let webView else { return }
             if (result as? Bool) != true {
                 if kind == "mic" {
                     webView.setMicrophoneCaptureState(
@@ -687,7 +703,10 @@ final class MiniPlayer {
                     webView.setCameraCaptureState(webView.cameraCaptureState == .active ? .muted : .active)
                 }
             }
-            DispatchQueue.main.asyncAfter(deadline: .now() + 0.25) { self.pollCall() }
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.25) { [weak self] in
+                guard let self, self.sessionID == sid else { return }
+                self.pollCall()
+            }
         }
     }
 
@@ -721,11 +740,12 @@ final class MiniPlayer {
 
     private func isolateVideo() {
         guard let webView else { return }
+        let sid = sessionID
         webView.evaluateJavaScript(Self.applyJS) { [weak self] result, _ in
-            guard let self else { return }
+            guard let self, self.sessionID == sid else { return }
             if (result as? Bool) != true { self.close(returnToBrowser: false); return }
             self.shapeToVideo { [weak self] in
-                guard let panel = self?.panel else { return }
+                guard let self, self.sessionID == sid, let panel = self.panel else { return }
                 PanelMotion.appear(panel)
             }
             self.startPolling()
@@ -736,15 +756,19 @@ final class MiniPlayer {
 
     /// fits the still-invisible panel to the video's shape in one resize
     private func shapeToVideo(then done: @escaping () -> Void) {
+        let sid = sessionID
         webView?.evaluateJavaScript("window.__artemisPip && window.__artemisPip.state()") {
             [weak self] result, _ in
-            guard let self, let panel = self.panel else { return done() }
+            guard let self, self.sessionID == sid, let panel = self.panel else { return }
             if let d = result as? [String: Any], let (w, h) = Self.videoSize(d) {
                 self.aspectApplied = true
                 panel.contentAspectRatio = NSSize(width: w, height: h)
                 panel.setFrame(panel.reshaped(panel.frame, aspect: w / h), display: true)
             }
-            self.afterPresentation(done)
+            self.afterPresentation { [weak self] in
+                guard let self, self.sessionID == sid else { return }
+                done()
+            }
         }
     }
 
@@ -805,9 +829,11 @@ final class MiniPlayer {
     }
 
     private func pollCaption() {
+        let sid = sessionID
         webView?.evaluateJavaScript("window.__artemisPip && window.__artemisPip.caption()") {
             [weak self] result, _ in
-            self?.captionText = (result as? String) ?? ""
+            guard let self, self.sessionID == sid else { return }
+            self.captionText = (result as? String) ?? ""
         }
     }
 
@@ -815,10 +841,11 @@ final class MiniPlayer {
     /// allowed ones showing now become pills, read each tick so a Settings toggle applies live
     private func pollButtons() {
         guard let webView, let host = siteHost else { return }
+        let sid = sessionID
         let catalogs = tab?.isPrivate == false
         webView.evaluateJavaScript("window.__artemisPip && window.__artemisPip.buttons()") {
             [weak self] result, _ in
-            guard let self, let labels = result as? [String] else { return }
+            guard let self, self.sessionID == sid, let labels = result as? [String] else { return }
             let allowed = catalogs
                 ? PiPSiteButtons.merge(host: host, labels: labels) : PiPSiteButtons.allowed(host: host)
             let shown = labels.filter { allowed.contains($0) }
@@ -829,10 +856,13 @@ final class MiniPlayer {
     private func pollState() {
         // an orphan: its tab is gone or has replaced its view
         guard let webView, let panel, tab?.webView === webView else { return dismiss() }
+        let sid = sessionID
         pollButtons()
         webView.evaluateJavaScript("window.__artemisPip && window.__artemisPip.state()") {
-            [weak self] result, _ in
-            guard let self, let d = result as? [String: Any] else { return }
+            [weak self, weak panel] result, _ in
+            guard let self, self.sessionID == sid, let panel, self.panel === panel,
+                let d = result as? [String: Any]
+            else { return }
             self.isPlaying = (d["playing"] as? Bool) ?? false
             self.duration = Self.seconds(d["duration"])
             self.muted = (d["muted"] as? Bool) ?? false
@@ -914,7 +944,7 @@ private struct MiniPlayerChrome: View {
                     // ads block seeking
                     CenterButton(
                         symbol: Self.skipSymbol(forward: false, seconds: skipSeconds),
-                        label: "Back \(skipSeconds) seconds", size: 20
+                        label: "Back \(skipSeconds) seconds", size: 20, spin: .counterClockwise
                     ) { player.skip(-1) }
                     .opacity(player.adActive ? 0.25 : 1)
                     .disabled(player.adActive)
@@ -924,7 +954,7 @@ private struct MiniPlayerChrome: View {
                     ) { player.playPause() }
                     CenterButton(
                         symbol: Self.skipSymbol(forward: true, seconds: skipSeconds),
-                        label: "Forward \(skipSeconds) seconds", size: 20
+                        label: "Forward \(skipSeconds) seconds", size: 20, spin: .clockwise
                     ) { player.skip(1) }
                     .opacity(player.adActive ? 0.25 : 1)
                     .disabled(player.adActive)
@@ -1395,18 +1425,26 @@ private struct CallButton: View {
 
 /// a transport glyph for the centre cluster, on a glass circle
 private struct CenterButton: View {
+    enum Spin { case clockwise, counterClockwise }
+
     let symbol: String
     /// the spoken name: the panel has no tooltip layer to supply one
     var label: String
     var size: CGFloat
+    var spin: Spin? = nil
     let action: () -> Void
     @State private var hovering = false
+    @State private var spinTrigger = 0
 
     var body: some View {
-        Button(action: action) {
+        Button {
+            if spin != nil, !Motion.reduceMotion { spinTrigger &+= 1 }
+            action()
+        } label: {
             Image(systemName: symbol)
                 .font(.system(size: size, weight: .semibold))
                 .foregroundStyle(.white.opacity(hovering ? 1 : 0.92))
+                .modifier(CenterButtonSpin(spin: spin, trigger: spinTrigger))
                 .shadow(color: .black.opacity(0.35), radius: 1.5, y: 0.5)
                 .frame(width: size + 22, height: size + 22)
                 .glassEffect(.regular, in: .circle)
@@ -1416,6 +1454,22 @@ private struct CenterButton: View {
         }
         .buttonStyle(.plain)
         .onHover { hovering = $0 }
+    }
+}
+
+private struct CenterButtonSpin: ViewModifier {
+    let spin: CenterButton.Spin?
+    let trigger: Int
+
+    func body(content: Content) -> some View {
+        switch spin {
+        case .clockwise:
+            content.symbolEffect(.rotate.clockwise.byLayer, options: .nonRepeating.speed(1.5), value: trigger)
+        case .counterClockwise:
+            content.symbolEffect(.rotate.counterClockwise.byLayer, options: .nonRepeating.speed(1.5), value: trigger)
+        case nil:
+            content
+        }
     }
 }
 

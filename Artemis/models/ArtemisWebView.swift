@@ -160,7 +160,8 @@ final class ArtemisWebView: WKWebView {
         let link = contextMenuLink
         contextMenuLink = nil
         guard let tab = owningTab else { return }
-        trim(menu)
+        let manager = tab.manager
+        trim(menu, tab: tab, manager: manager)
 
         if let index = menu.items.firstIndex(where: { $0.identifier?.rawValue == "WKMenuItemIdentifierOpenLinkInNewWindow" }),
             let url = link ?? tab.manager?.hoveredLinkURL,
@@ -177,14 +178,14 @@ final class ArtemisWebView: WKWebView {
             menu.addItem(item("Translate Selection…", #selector(translateSelection)))
         }
 
-        if let manager = tab.manager, manager.selectedTab === tab, manager.kind != .scout, BoostInjection.isAvailable,
+        if let manager, manager.selectedTab === tab, manager.kind != .scout, BoostInjection.isAvailable,
             BoostStore.site(of: tab.url) != nil, !SpaceLock.shared.isLocked(manager.currentSpace)
         {
             menu.addItem(.separator())
             menu.addItem(item("Hide Elements…", #selector(hideElements)))
         }
 
-        if let space = tab.manager?.space(of: tab), let group = space.splitGroup(containing: tab.id) {
+        if let space = manager?.space(of: tab), let group = space.splitGroup(containing: tab.id) {
             menu.addItem(.separator())
             let others = group.tabIDs.filter { $0 != tab.id }
             if group.isLinked {
@@ -203,7 +204,7 @@ final class ArtemisWebView: WKWebView {
             menu.addItem(item("Close Pane", #selector(closePane)))
         }
 
-        let extensionItems = (tab.manager.map(ExtensionManager.shared.enabledExtensions(in:)) ?? [])
+        let extensionItems = (manager.map(ExtensionManager.shared.enabledExtensions(in:)) ?? [])
             .filter { $0.context.isLoaded }
             .flatMap { $0.context.menuItems(for: tab) }
         if !extensionItems.isEmpty {
@@ -218,23 +219,32 @@ final class ArtemisWebView: WKWebView {
         if let last = menu.items.last, last.isSeparatorItem { menu.removeItem(last) }
     }
 
+    private static let droppedMenuItemIDs = Set(
+        ["OpenLink", "CopySubject", "RevealImage", "Translate", "SpellingMenu", "SubstitutionsMenu", "SpeechMenu",
+         "ShowHideMediaControls", "ToggleVideoViewer"].map { "WKMenuItemIdentifier" + $0 })
+
     /// WebKit's niche items go, its "New Window" items open tabs here, and its search and PiP use Artemis's own
-    private func trim(_ menu: NSMenu) {
-        let dropped = Set(
-            ["OpenLink", "CopySubject", "RevealImage", "Translate", "SpellingMenu", "SubstitutionsMenu", "SpeechMenu",
-             "ShowHideMediaControls", "ToggleVideoViewer"].map { "WKMenuItemIdentifier" + $0 })
+    private func trim(_ menu: NSMenu, tab: BrowserTab, manager: TabManager?) {
         for item in menu.items {
             guard let id = item.identifier?.rawValue else {
                 if item.hasSubmenu { menu.removeItem(item) }
                 continue
             }
-            if dropped.contains(id) { menu.removeItem(item) }
+            if Self.droppedMenuItemIDs.contains(id) {
+                menu.removeItem(item)
+                continue
+            }
             item.title = item.title.replacingOccurrences(of: "in New Window", with: "in New Tab")
             if id == "WKMenuItemIdentifierSearchWeb" {
                 item.title = "Search with \(SearchEngine.current.label)"
                 (item.target, item.action) = (self, #selector(searchSelection))
             } else if id == "WKMenuItemIdentifierTogglePictureInPicture" {
                 (item.target, item.action) = (self, #selector(pictureInPicture))
+                // WebKit disables this item while `_allowsPictureInPictureMediaPlayback` is off, and
+                // its context menu has `autoenablesItems == false`
+                let locked = manager?.space(of: tab).map(SpaceLock.shared.isLocked) == true
+                item.isEnabled = manager != nil && !locked
+                if tab.isMiniPlayerActive { item.title = "Exit Picture in Picture" }
             }
         }
     }
@@ -263,8 +273,11 @@ final class ArtemisWebView: WKWebView {
     }
 
     @objc private func pictureInPicture() {
-        guard let tab = owningTab else { return }
-        tab.manager?.miniPlayer.toggle(tab)
+        guard let tab = owningTab, let player = tab.manager?.miniPlayer else { return }
+        if player.isActive, player.tab !== tab, let active = player.tab {
+            player.exitIfActive(for: active)
+        }
+        player.toggle(tab)
     }
 
     @objc private func linkPane(_ sender: NSMenuItem) {
