@@ -30,6 +30,8 @@ final class ArtemisWebView: WKWebView {
     /// the link a force click is pressing on, claimed from WebKit's own
     /// force-click gesture so WebKit also drops the click that ends it
     private var forcedLink: URL?
+    /// the link under the context menu currently opening, read from WebKit's element info
+    var contextMenuLink: URL?
 
     /// WebKit SPI: a force click is starting over `hitTestResult`. a link claims
     /// it (opening Peek, not Quick Look); anything else gets the system's (nil)
@@ -151,10 +153,21 @@ final class ArtemisWebView: WKWebView {
         return NSApp.sendAction(#selector(NSTextView.pasteAsPlainText(_:)), to: self, from: nil)
     }
 
+    private static let incognitoLinkSchemes: Set<String> = ["http", "https", "file", "about"]
+
     override func willOpenMenu(_ menu: NSMenu, with event: NSEvent) {
         super.willOpenMenu(menu, with: event)
+        let link = contextMenuLink
+        contextMenuLink = nil
         guard let tab = owningTab else { return }
         trim(menu)
+
+        if let index = menu.items.firstIndex(where: { $0.identifier?.rawValue == "WKMenuItemIdentifierOpenLinkInNewWindow" }),
+            let url = link ?? tab.manager?.hoveredLinkURL,
+            let scheme = url.scheme?.lowercased(), Self.incognitoLinkSchemes.contains(scheme)
+        {
+            menu.insertItem(item("Open Link in New Incognito Window", #selector(openLinkInIncognito(_:)), url), at: index + 1)
+        }
 
         // WebKit only offers Copy when there is a selection, so its presence is
         // the signal — the selection itself can only be read asynchronously, and
@@ -231,6 +244,11 @@ final class ArtemisWebView: WKWebView {
         item.target = self
         item.representedObject = represented
         return item
+    }
+
+    @objc private func openLinkInIncognito(_ sender: NSMenuItem) {
+        guard let tab = owningTab, let url = sender.representedObject as? URL, tab.mayOpen(url) else { return }
+        IncognitoWindow.open(url: url, parent: tab.profileID ?? tab.manager?.currentProfile.id)
     }
 
     @objc private func searchSelection() {

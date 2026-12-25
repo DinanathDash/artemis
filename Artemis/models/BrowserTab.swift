@@ -893,6 +893,7 @@ final class BrowserTab: NSObject, Identifiable {
         Self.retiredPages.setObject(self, forKey: webView)
         webView.navigationDelegate = RetiredPage.shared
         webView.uiDelegate = nil
+        (webView as? ArtemisWebView)?.contextMenuLink = nil
         webView.stopLoading()
         webView.pauseAllMediaPlayback(completionHandler: nil)
         webView.setAllMediaPlaybackSuspended(true, completionHandler: nil)
@@ -2611,6 +2612,20 @@ extension BrowserTab: WKNavigationDelegate {
 // MARK: - WKUIDelegate
 
 extension BrowserTab: WKUIDelegate {
+    /// WebKit's context menu callback exposes the hit-tested link URL synchronously before `willOpenMenu`
+    @objc(_webView:getContextMenuFromProposedMenu:forElement:userInfo:completionHandler:)
+    func webView(
+        _ webView: WKWebView,
+        getContextMenuFromProposedMenu menu: NSMenu,
+        forElement element: NSObject,
+        userInfo: Any?,
+        completionHandler: @escaping (NSMenu?) -> Void
+    ) {
+        let hit = element.spiValue(forKey: "hitTestResult") as? NSObject
+        (webView as? ArtemisWebView)?.contextMenuLink = hit?.spiValue(forKey: "absoluteLinkURL") as? URL
+        completionHandler(menu)
+    }
+
     /// WebKit's own Download Image and Download Linked File items hand their download here
     @objc(_webView:contextMenuDidCreateDownload:)
     func webView(_ webView: WKWebView, contextMenuDidCreateDownload download: WKDownload) {
