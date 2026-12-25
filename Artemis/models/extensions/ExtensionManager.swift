@@ -155,7 +155,7 @@ final class ExtensionManager: NSObject, WKWebExtensionControllerDelegate {
     /// the profile of the space the user is in; an incognito window's parent while it has focus
     var currentProfile: UUID {
         let windows = BrowserWindows.shared
-        let scope = windows.current?.kind == .incognito ? windows.current : windows.browserScope
+        let scope = windows.current.flatMap { $0.kind == .scout ? nil : $0 } ?? windows.browserScope
         return (scope ?? tabManager)?.currentSpace.profileID ?? Profile.defaultID
     }
 

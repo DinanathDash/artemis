@@ -28,8 +28,10 @@ struct TabBar: View {
             StripHost(drop: drop)
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
                 .padding(.leading, 6)
-            BarIconButton(symbol: "pencil", help: "Edit Space…") { isEditingSpace = true }
-                .popover(isPresented: $isEditingSpace) { SpaceEditor(space: space) }
+            if tabManager.isSharedBrowser {
+                BarIconButton(symbol: "pencil", help: "Edit Space…") { isEditingSpace = true }
+                    .popover(isPresented: $isEditingSpace) { SpaceEditor(space: space) }
+            }
             ProfileButton()
                 .scaleEffect(BarFavourite.side / SidebarMetrics.glassSide)
                 .frame(width: BarFavourite.side)

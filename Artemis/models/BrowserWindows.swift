@@ -15,7 +15,7 @@ final class BrowserWindows {
     /// the manager of the window that last had focus — what ⌘R, ⌘F and the rest
     /// act on
     private(set) var current: TabManager? {
-        didSet { if current?.kind == .main { lastBrowser = current } }
+        didSet { if current?.isSharedBrowser == true { lastBrowser = current } }
     }
 
     @ObservationIgnored private weak var lastBrowser: TabManager?
@@ -68,11 +68,12 @@ final class BrowserWindows {
 
     private func unregister(_ window: NSWindow) {
         guard let entry = registry.removeValue(forKey: ObjectIdentifier(window)) else { return }
+        let wasShared = entry.manager.isSharedBrowser
         UndoRoute.shared.unwatch(window)
         entry.manager.windowWillClose()
         if current === entry.manager { current = openBrowser ?? registry.values.first?.manager }
-        if entry.manager.kind == .main, mainManagers.isEmpty { seed = entry.manager }
-        if entry.manager.kind == .main {
+        if wasShared, sharedMainManagers.isEmpty { seed = entry.manager }
+        if wasShared {
             if !quitting { browserScope?.claimSharedPicks() }
             // the saved window spaces name only open windows
             NSApp.invalidateRestorableState()
@@ -101,8 +102,13 @@ final class BrowserWindows {
         registry.values.map(\.manager).filter { $0.kind == .main }
     }
 
-    /// a browser window is open, or one has taken the seed and not yet registered
-    var hasMainWindow: Bool { seed == nil || !mainManagers.isEmpty }
+    /// every full browser window sharing `BrowserCore.spaces`
+    var sharedMainManagers: [TabManager] {
+        mainManagers.filter(\.isSharedBrowser)
+    }
+
+    /// a shared-spaces browser window is open, or one has taken the seed and not yet registered
+    var hasMainWindow: Bool { seed == nil || !sharedMainManagers.isEmpty }
 
     /// set as didFinishLaunching ends, by which time windows the launch restores or opens by default exist
     @ObservationIgnored var launchFinished = false
@@ -118,20 +124,22 @@ final class BrowserWindows {
     /// the space each browser window shows, by window identifier, for the app state AppKit saves
     var spacesByWindow: [String: String] {
         Dictionary(
-            mainManagers.compactMap { manager in window(of: manager)?.identifier.map { ($0.rawValue, manager.selectedSpaceID.uuidString) } },
+            sharedMainManagers.compactMap { manager in
+                window(of: manager)?.identifier.map { ($0.rawValue, manager.selectedSpaceID.uuidString) }
+            },
             uniquingKeysWith: { first, _ in first })
     }
 
     /// `saved` shown in each window it names: now for windows already registered, else as each registers
     func restoreSpaces(_ saved: [String: Space.ID]) {
         restoredSpaces = saved
-        for manager in mainManagers { if let window = window(of: manager) { showRestoredSpace(manager, in: window) } }
+        for manager in sharedMainManagers { if let window = window(of: manager) { showRestoredSpace(manager, in: window) } }
     }
 
     private func showRestoredSpace(_ manager: TabManager, in window: NSWindow) {
         let wakes = manager.wakesOnRegister
         manager.wakesOnRegister = false
-        if let key = window.identifier?.rawValue, let id = restoredSpaces.removeValue(forKey: key),
+        if manager.isSharedBrowser, let key = window.identifier?.rawValue, let id = restoredSpaces.removeValue(forKey: key),
             id != manager.selectedSpaceID, manager.spaces.contains(where: { $0.id == id }) {
             // the saved pick stays as it was; the page wakes behind the rule lists, as the launch page does
             manager.selectedSpaceID = id
@@ -164,21 +172,20 @@ final class BrowserWindows {
     /// every open window's manager, Scout windows included
     var allManagers: [TabManager] { registry.values.map(\.manager) }
 
-    /// the window a command only the full browser can answer belongs to — a new
-    /// tab, the Library, the spaces. The focused window when it is one, else the
-    /// browser window focused last
+    /// the window a command only the shared browser can answer belongs to — spaces,
+    /// intents, and fallback when Scout or incognito has focus
     var browserScope: TabManager? {
-        if let current, current.kind == .main { return current }
+        if let current, current.isSharedBrowser { return current }
         return openBrowser
     }
 
-    /// the browser window focused last while it is open, else any
+    /// the shared-spaces browser window focused last while it is open, else any
     private var openBrowser: TabManager? {
-        let browsers = mainManagers
+        let browsers = sharedMainManagers
         return browsers.first { $0 === lastBrowser } ?? browsers.first
     }
 
-    /// `browserScope`, or the seed while no browser window is open
+    /// `browserScope`, or the seed while no shared browser window is open
     var browserOrSeed: TabManager? { browserScope ?? seed }
 }
 
@@ -202,7 +209,8 @@ struct WindowBinder: NSViewRepresentable {
             super.viewDidMoveToWindow()
             guard let window, let manager else { return }
             // never inside SwiftUI's own update, which observes `BrowserWindows`
-            DispatchQueue.main.async {
+            DispatchQueue.main.async { [weak self, weak window] in
+                guard let self, let window, self.window === window else { return }
                 if BrowserWindows.shared.manager(for: window) !== manager {
                     BrowserWindows.shared.register(manager, for: window)
                 }

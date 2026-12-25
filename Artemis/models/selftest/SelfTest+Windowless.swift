@@ -177,6 +177,85 @@ extension SelfTest {
                 "windowless: Open URL into a locked space with no window open fails without opening one",
                 refused && stray.isEmpty, "refused \(refused) windows \(stray.count) showing \(shows) [\(lingering())]")
 
+            // ⌘N while a shared browser window is open creates a blank local-space window,
+            // never duplicating Window 1's tabs or sharing its ⌘W closes
+            await closeAll()
+            press("n")
+            await settle(.seconds(15)) { !BrowserWindows.shared.sharedMainManagers.isEmpty }
+            if let main = BrowserWindows.shared.sharedMainManagers.first,
+                let mainWindow = BrowserWindows.shared.window(of: main)
+            {
+                let tabA = main.newTab(url: URL(string: "about:blank")!, select: true)
+                let tabB = main.newTab(url: URL(string: "about:blank")!, select: false)
+                main.isCommandBarVisible = false
+                let beforeIDs = main.currentSpace.tabs.map(\.id)
+                let beforeClosed = main.closedTabs.count
+                becomeKey(mainWindow)
+                press("n")
+                await settle(.seconds(15)) {
+                    BrowserWindows.shared.mainManagers.contains { $0 !== main && $0.hasLocalSpace }
+                }
+                let blank = BrowserWindows.shared.mainManagers.first { $0 !== main && $0.hasLocalSpace }
+                let blankWindow = blank.flatMap { BrowserWindows.shared.window(of: $0) }
+                let openedOK = blank != nil
+                    && blank?.kind == .main
+                    && blank?.isSharedBrowser == false
+                    && blank?.currentSpace.tabs.isEmpty == true
+                    && blank?.isCommandBarVisible == true
+                    && blank?.currentSpace.profileID == main.currentSpace.profileID
+                    && blank.map { $0.dataStore(for: $0.currentSpace).isPersistent } == true
+                    && BrowserWindows.shared.sharedMainManagers.count == 1
+                    && main.currentSpace.tabs.map(\.id) == beforeIDs
+                record(
+                    "windowless: ⌘N over an open browser window opens an empty persistent local-space window",
+                    openedOK,
+                    "blank=\(blank != nil) local=\(blank?.hasLocalSpace ?? false) tabs=\(blank?.currentSpace.tabs.count ?? -1) "
+                        + "bar=\(blank?.isCommandBarVisible ?? false) shared=\(BrowserWindows.shared.sharedMainManagers.count)")
+
+                if let blank, let blankWindow {
+                    let localTab = blank.newTab(url: URL(string: "https://blank-close.selftest.example/")!, select: true)
+                    blank.isCommandBarVisible = false
+                    becomeKey(blankWindow)
+                    await settle { blankWindow.isKeyWindow }
+                    if blankWindow.isKeyWindow { press("w") } else { blank.closeSelectedTab() }
+                    await settle { blank.currentSpace.tabs.isEmpty }
+                    let isolatedClose = blank.currentSpace.tabs.isEmpty
+                        && blankWindow.isVisible
+                        && main.currentSpace.tabs.map(\.id) == beforeIDs
+                        && main.closedTabs.count == beforeClosed
+                    let reopened = blank.reopenLastClosedTab()
+                    let isolatedReopen = reopened != nil
+                        && reopened !== localTab
+                        && blank.currentSpace.tabs.contains { $0 === reopened }
+                        && !main.currentSpace.tabs.contains { $0 === reopened }
+                        && main.currentSpace.tabs.map(\.id) == beforeIDs
+                        && main.closedTabs.count == beforeClosed
+                    record(
+                        "windowless: ⌘W and ⇧⌘T in the new window affect only that window, never Window 1",
+                        isolatedClose && isolatedReopen,
+                        "closeOK=\(isolatedClose) reopenOK=\(isolatedReopen) mainTabs=\(main.currentSpace.tabs.count)")
+
+                    main.close(tabB)
+                    main.close(tabA)
+                    mainWindow.close()
+                    await settle { BrowserWindows.shared.sharedMainManagers.isEmpty && BrowserWindows.shared.seed === main }
+                    let reopenWhileBlank = AppDelegate.shared?.applicationShouldHandleReopen(NSApp, hasVisibleWindows: true)
+                    blankWindow.close()
+                    await settle { BrowserWindows.shared.allManagers.isEmpty }
+                    record(
+                        "windowless: closing Window 1 keeps it as seed while BlankWindow is open, and closing BlankWindow does not overwrite seed",
+                        reopenWhileBlank == true && BrowserWindows.shared.seed === main,
+                        "reopen=\(String(describing: reopenWhileBlank)) seedSame=\(BrowserWindows.shared.seed === main)")
+                } else {
+                    main.close(tabB)
+                    main.close(tabA)
+                    record("windowless: ⌘W and ⇧⌘T in the new window affect only that window, never Window 1", false, "no blank window")
+                    record("windowless: closing Window 1 keeps it as seed while BlankWindow is open, and closing BlankWindow does not overwrite seed", false, "no blank window")
+                }
+            } else {
+                record("windowless: ⌘N over an open browser window opens an empty persistent local-space window", false, "no main window")
+            }
+
             // last in the group: menus drawn while the seed is out keep that manager until a real window opens
             await closeAll()
             let parked = BrowserWindows.shared.seed != nil

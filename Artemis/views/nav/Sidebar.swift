@@ -678,7 +678,7 @@ struct Sidebar: View, Equatable {
         // a hairline under the header, fading in once tabs scroll beneath it; a line header is one already
         .overlay(alignment: .top) {
             SectionRule()
-                .opacity(scrolledSpaces.contains(space.id) && !(headerStyle == .line && tabManager.kind == .main) ? 1 : 0)
+                .opacity(scrolledSpaces.contains(space.id) && !(headerStyle == .line && tabManager.isSharedBrowser) ? 1 : 0)
         }
         .environment(\.isLivePanel, live)
     }
@@ -709,14 +709,18 @@ struct Sidebar: View, Equatable {
                     Label("New Easel", systemImage: "rectangle.3.group").labelStyle(.titleAndIcon)
                 }
             }
-            Divider()
-            MenuEntriesView(entries: Self.headerMenuEntries(tabManager.currentSpace, in: tabManager))
+            let headerEntries = Self.headerMenuEntries(tabManager.currentSpace, in: tabManager)
+            if !headerEntries.isEmpty {
+                Divider()
+                MenuEntriesView(entries: headerEntries)
+            }
         }
     }
 
     /// the space header's own actions, on the sidebar's menu in every header style
     static func headerMenuEntries(_ space: Space, in tabManager: TabManager) -> [MenuEntry] {
-        var entries: [MenuEntry] = [.button("Edit Space…", "pencil") { tabManager.editSpacePending = space.id }]
+        var entries: [MenuEntry] = tabManager.isSharedBrowser
+            ? [.button("Edit Space…", "pencil") { tabManager.editSpacePending = space.id }] : []
         if !space.pinnedTabs.isEmpty {
             entries.append(
                 .button(space.pinnedCollapsed ? "Show Pinned Tabs" : "Hide Pinned Tabs", space.pinnedCollapsed ? "pin" : "pin.slash") {
@@ -1802,8 +1806,8 @@ struct Sidebar: View, Equatable {
     private func handleSwipeChanged(_ translation: CGFloat) {
         // library sits left of the first space but isn't in the pager strip;
         // leave the (hidden) pager parked so it doesn't switch spaces behind it.
-        // the open/close decision lands on release. an incognito window has one space
-        guard tabManager.kind == .main, !tabManager.isLibraryOpen else { return }
+        // the open/close decision lands on release. a local-space window has one space
+        guard tabManager.isSharedBrowser, !tabManager.isLibraryOpen else { return }
         let travel = (panelWidth + Self.spaceGutter) * Self.swipeResistance
         guard travel > 0 else { return }
 
@@ -1996,7 +2000,7 @@ struct Sidebar: View, Equatable {
                 }
 
                 // spaces fill the middle, between the library and the profile
-                SpaceSwitcher()
+                if tabManager.isSharedBrowser { SpaceSwitcher() } else { Spacer(minLength: 0) }
 
                 ProfileButton()
             }
@@ -2034,7 +2038,7 @@ private struct SpaceHeader: View {
             let _ = Bench.tick("SpaceHeader")
         #endif
         Group {
-            switch tabManager.kind == .main ? style : .name {
+            switch tabManager.isSharedBrowser ? style : .name {
             case .name: header
             case .line: line
             // a zero-height strip stays as the editor's anchor and the favourites drop landmark
@@ -2052,9 +2056,9 @@ private struct SpaceHeader: View {
     }
 
     @ViewBuilder private var header: some View {
-        // a drag passing over the header must not trigger hover UI, and an
-        // incognito window's space is not one you edit
-        let hoverActive = isHovering && !drag.isDragging && tabManager.kind == .main
+        // a drag passing over the header must not trigger hover UI, and a
+        // non-shared space (incognito / blank window) is not one you edit
+        let hoverActive = isHovering && !drag.isDragging && tabManager.isSharedBrowser
         let active = hoverActive || isEditing || isRenaming
         HStack(spacing: 8) {
             // hovering swaps the space icon for a chevron that folds the pinned
@@ -2144,7 +2148,7 @@ private struct SpaceHeader: View {
         .accessibilityValue(space.pinnedCollapsed ? "pinned tabs hidden" : "")
         .accessibilityAddTraits(.isHeader)
         .accessibilityActions {
-            if tabManager.kind == .main {
+            if tabManager.isSharedBrowser {
                 Button(space.pinnedCollapsed ? "Show Pinned Tabs" : "Hide Pinned Tabs") {
                     withAnimation(Motion.pop) { tabManager.setPinnedCollapsed(space, !space.pinnedCollapsed) }
                 }
@@ -2154,7 +2158,7 @@ private struct SpaceHeader: View {
         }
         .onHover { isHovering = $0 }
         // tap the row (not the edit button) to rename inline
-        .onTapGesture { if !isRenaming, tabManager.kind == .main { beginRename(space) } }
+        .onTapGesture { if !isRenaming, tabManager.isSharedBrowser { beginRename(space) } }
         .background(RowAnchor(box: row))
         // while renaming, any mouse-down outside the row commits (like Return),
         // since macOS won't resign the field's focus on a plain background click
@@ -3049,7 +3053,7 @@ struct TabMenu {
             ) { tabManager.setMutedForSelection(!allMuted) },
             .button("Put \(count) Tabs to Sleep", "moon.zzz") { tabManager.hibernateSelection() },
         ]
-        if tabManager.kind == .main, tabManager.spaces.count > 1 {
+        if tabManager.isSharedBrowser, tabManager.spaces.count > 1 {
             entries.append(MenuEntry(
                 title: "Move \(count) Tabs to Space", systemImage: "arrow.right.square",
                 kind: .submenu(
@@ -3085,7 +3089,7 @@ struct TabMenu {
             .button("Copy Link", "link") { tab.copyLink() },
             .button("Duplicate Tab", "plus.square.on.square") { tabManager.duplicateTab(tab) },
         ]
-        if !isIncognito, tabManager.spaces.count > 1 {
+        if tabManager.isSharedBrowser, tabManager.spaces.count > 1 {
             entries.append(MenuEntry(
                 title: "Move to Space", systemImage: "arrow.right.square",
                 kind: .submenu(otherSpaces { tabManager.moveTab(tab, toSpace: $0) }, spokenPrefix: "Move to")))

@@ -60,9 +60,11 @@ private struct ProfilePanel: View {
                 PopoverActionRow(title: "New Profile…", icon: "plus.circle") { isCreating = true }
             }
             Divider().padding(.vertical, 3)
-            PopoverActionRow(title: "New Space…", icon: "plus") {
-                close()
-                tabManager.isSpaceCreatorVisible = true
+            if !tabManager.hasLocalSpace {
+                PopoverActionRow(title: "New Space…", icon: "plus") {
+                    close()
+                    tabManager.isSpaceCreatorVisible = true
+                }
             }
             PopoverActionRow(title: "New Incognito Window", icon: "eyeglasses") {
                 close()
