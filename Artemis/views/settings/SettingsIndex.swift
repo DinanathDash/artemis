@@ -135,6 +135,7 @@ nonisolated enum SettingID: String, CaseIterable, Sendable {
     case webApps
     case peekCorner
     case scoutFrame
+    case linkHoverCorner
     case bangs
     case customSearchEngines
     case instantAnswers
@@ -714,6 +715,10 @@ nonisolated extension SettingID {
             SettingsEntry(
                 pane: .links, title: "Frame", section: "Scout",
                 keywords: ["little arc", "scout colour", "popup window", "mini browser"])
+        case .linkHoverCorner:
+            SettingsEntry(
+                pane: .links, title: "Address corner", section: "Link Preview",
+                keywords: ["link hover", "hover url", "status bar", "bottom left", "bottom right", "popup", "pop-up"])
         case .bangs:
             SettingsEntry(
                 pane: .search, title: "Bangs", section: "Shortcuts",

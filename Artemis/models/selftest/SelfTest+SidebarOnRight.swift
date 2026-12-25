@@ -32,6 +32,13 @@ extension SelfTest {
         else { return record("sidebar on right: the window and its sidebar are up", false) }
         let wasCollapsed = manager.isSidebarCollapsed
         let saved = UserDefaults.standard.object(forKey: WindowChrome.sidebarOnRightKey)
+        defer {
+            if let saved {
+                UserDefaults.standard.set(saved, forKey: WindowChrome.sidebarOnRightKey)
+            } else {
+                UserDefaults.standard.removeObject(forKey: WindowChrome.sidebarOnRightKey)
+            }
+        }
         let width = content.bounds.width
         func lights() -> CGRect { sidebarLights(window).first.map { $0.convert($0.bounds, to: nil) } ?? .null }
         func layout() -> String { "sidebar \(host.frame) card \(card.frame) close \(lights()) in \(width)" }
@@ -342,26 +349,36 @@ extension SelfTest {
                     && card.frame.minX + 40 < host.frame.maxX,
                 "sidebar \(inSidebar.map { "\(type(of: $0))" } ?? "nil"), page \(overPage.map { "\(type(of: $0))" } ?? "nil"), host to \(host.frame.maxX), card from \(card.frame.minX)")
         }
-        manager.close(dragPage)
         UserDefaults.standard.set(pickedWidth, forKey: "sidebarWidth")
 
         // the link bubble and the load bar belong to the page, which is never mirrored
         func bubble() -> CGRect? {
+            func ax(_ e: NSObject, _ key: String) -> Any? { e.responds(to: Selector(key)) ? e.value(forKey: key) : nil }
             func find(_ e: NSObject, _ depth: Int) -> CGRect? {
-                guard depth < 60 else { return nil }
+                guard depth < 60, !(e is WKWebView) else { return nil }
                 // static text carries its string as the value
-                if let text = e.value(forKey: "accessibilityValue") as? String, text.contains("selftest-bubble"),
-                    let screen = (e.value(forKey: "accessibilityFrame") as? NSValue)?.rectValue, screen.width > 0
+                if let text = ax(e, "accessibilityValue") as? String, text.contains("selftest-bubble"),
+                    let screen = (ax(e, "accessibilityFrame") as? NSValue)?.rectValue, screen.width > 0
                 {
                     return screen.offsetBy(dx: -window.frame.minX, dy: -window.frame.minY)
                 }
-                for case let child as NSObject in e.value(forKey: "accessibilityChildren") as? [Any] ?? [] {
+                for case let child as NSObject in ax(e, "accessibilityChildren") as? [Any] ?? [] {
                     if let found = find(child, depth + 1) { return found }
                 }
                 return nil
             }
             return find(card, 0)
         }
+        let savedHoverCorner = UserDefaults.standard.object(forKey: LinkHoverCorner.storageKey)
+        defer {
+            if let savedHoverCorner {
+                UserDefaults.standard.set(savedHoverCorner, forKey: LinkHoverCorner.storageKey)
+            } else {
+                UserDefaults.standard.removeObject(forKey: LinkHoverCorner.storageKey)
+            }
+        }
+        UserDefaults.standard.set(LinkHoverCorner.bottomLeft.rawValue, forKey: LinkHoverCorner.storageKey)
+
         var rests: [CGFloat] = []
         for onRight in [false, true] {
             let side = onRight ? "right" : "left"
@@ -432,14 +449,42 @@ extension SelfTest {
             await move(middle)
             record(
                 "link bubble: with no link hovered, pointer moves write nothing",
-                manager.hoveredLinkPointer == idle && manager.hoveredLinkURL == nil)
+                manager.hoveredLinkPointer == idle && manager.hoveredLinkURL == nil,
+                "idle=\(String(describing: idle)) now=\(String(describing: manager.hoveredLinkPointer)) url=\(String(describing: manager.hoveredLinkURL))")
         } else {
             manager.hoveredLinkURL = nil
             record("link bubble: it shows for a hovered link", false)
         }
+
+        UserDefaults.standard.set(LinkHoverCorner.bottomRight.rawValue, forKey: LinkHoverCorner.storageKey)
+        await settle(.seconds(2)) { bubble() == nil }
+        manager.hoveredLinkPointer = middle
+        manager.hoveredLinkURL = URL(string: "https://selftest-bubble.example/")
+        await settle(.seconds(2)) { bubble().map { $0.minX > pane.midX } == true }
+        if let rightRect = bubble() {
+            let right = CGPoint(x: rightRect.midX, y: rightRect.midY)
+            record(
+                "link bubble (bottom-right): it rests in the page's bottom-right corner",
+                rightRect.minX > pane.midX && pane.maxX - rightRect.maxX < 40, "bubble \(rightRect) page \(pane)")
+            await move(right)
+            let dodgedLeft = bubble()
+            record(
+                "link bubble (bottom-right): moving under it sends it to the bottom-left corner",
+                dodgedLeft.map { $0.midX < pane.midX } == true, "bubble \(String(describing: dodgedLeft))")
+            await move(middle)
+            let returnedRight = bubble()
+            record(
+                "link bubble (bottom-right): it returns right once the pointer leaves the right corner",
+                returnedRight.map { $0.midX > pane.midX } == true, "bubble \(String(describing: returnedRight))")
+        } else {
+            record("link bubble (bottom-right): it shows in the bottom-right corner", false)
+        }
+        manager.hoveredLinkURL = nil
+        await settle(.seconds(2)) { bubble() == nil }
+
         let box = CGRect(x: 100, y: 0, width: 900, height: 600), capsule = CGSize(width: 200, height: 24)
-        func dodged(_ x: CGFloat, _ y: CGFloat, in card: CGRect = box) -> Bool {
-            LinkHoverCapsule.dodged(CGPoint(x: x, y: y), size: capsule, card: card)
+        func dodged(_ x: CGFloat, _ y: CGFloat, in card: CGRect = box, from corner: LinkHoverCorner = .bottomLeft) -> Bool {
+            LinkHoverCapsule.dodged(CGPoint(x: x, y: y), size: capsule, card: card, from: corner)
         }
         record(
             "link bubble: it leaves the left corner once the pointer is within its margin there, and not before",
@@ -451,8 +496,19 @@ extension SelfTest {
             "link bubble: on a card too narrow to dodge in, it stays left",
             !dodged(250, 590, in: CGRect(x: 100, y: 0, width: 300, height: 600)))
         record(
+            "link bubble (bottom-right): it leaves the right corner once the pointer is within its margin there, and not before",
+            dodged(770, 545, from: .bottomRight) && dodged(950, 590, from: .bottomRight)
+                && !dodged(760, 545, from: .bottomRight) && !dodged(770, 535, from: .bottomRight))
+        record(
+            "link bubble (bottom-right): it stays right wherever else the pointer is, the left corner included",
+            !dodged(150, 590, from: .bottomRight) && !dodged(330, 545, from: .bottomRight) && !dodged(500, 300, from: .bottomRight))
+        record(
+            "link bubble (bottom-right): on a card too narrow to dodge in, it stays right",
+            !dodged(250, 590, in: CGRect(x: 100, y: 0, width: 300, height: 600), from: .bottomRight))
+        record(
             "link bubble: the same place on the page, sidebar left or right",
             rests.count == 2 && rests[0] >= 0 && abs(rests[0] - rests[1]) <= 1, "from the card's left edge: \(rests)")
+        manager.close(dragPage)
 
         let stallConfiguration = WKWebViewConfiguration()
         stallConfiguration.setURLSchemeHandler(StallScheme(), forURLScheme: "artemis-stall")

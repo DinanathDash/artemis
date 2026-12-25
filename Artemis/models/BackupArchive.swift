@@ -21,6 +21,7 @@ extension BackupArchive {
         PinnedSeparationDestination.storageKey,
         TabManager.pinnedLinksPeekKey,
         PeekControlsCorner.storageKey,
+        LinkHoverCorner.storageKey,
         MiniPlayer.cornerRadiusKey,
         MiniPlayer.skipSecondsKey,
         ContentBlocker.enabledKey,
