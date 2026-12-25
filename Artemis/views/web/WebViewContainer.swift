@@ -42,10 +42,16 @@ final class WebHostView: NSView {
     @available(*, unavailable)
     required init?(coder: NSCoder) { fatalError("not used from a nib") }
 
+    deinit {
+        settleTask?.cancel()
+        NotificationCenter.default.removeObserver(self)
+    }
+
     /// puts the web view in this slot unless the mini-player has it. a web view
     /// lives in one window: the focused one takes it, others show its last frame
     func host(_ webView: WKWebView, borrowed: Bool) {
         guard !borrowed else {
+            tab?.clearPointerLock()
             if webView.superview === self { webView.removeFromSuperview() }
             // the mini-player hands the page back to the slot that last held it, else to this
             if tab?.webHost == nil { tab?.webHost = self }
@@ -94,8 +100,22 @@ final class WebHostView: NSView {
     /// the other window took the live view: stand its last frame in its place
     override func willRemoveSubview(_ subview: NSView) {
         super.willRemoveSubview(subview)
-        if subview is WKWebView, !Self.isInspector(subview) { showStill() }
+        if subview is WKWebView, !Self.isInspector(subview) {
+            tab?.clearPointerLock()
+            showStill()
+        }
         needsLayout = true
+    }
+
+    /// WebKit re-dispatches key presses the page neither handled nor prevented back up the responder
+    /// chain; drop non-Command presses here so AppKit's `NSWindow.noResponder(for:)` does not beep.
+    override func keyDown(with event: NSEvent) {
+        if !event.modifierFlags.contains(.command),
+            let page, (window?.firstResponder as? NSView)?.isDescendant(of: page) == true
+        {
+            return
+        }
+        super.keyDown(with: event)
     }
 
     /// WebKit docks its inspector, a web view too, beside the page it inspects
@@ -125,9 +145,9 @@ final class WebHostView: NSView {
 
     /// lets go of the still when this window goes back with the page on screen nowhere else
     @objc private func windowDidResignKey(_ note: Notification) {
-        guard note.object as? NSWindow === window, let tab, tab.webView.superview === self,
-            !isShownInSeveralWindows(tab)
-        else { return }
+        guard note.object as? NSWindow === window, let tab, tab.webView.superview === self else { return }
+        tab.clearPointerLock()
+        guard !isShownInSeveralWindows(tab) else { return }
         tab.stillFrame = nil
     }
 
@@ -150,22 +170,26 @@ final class WebHostView: NSView {
         super.layout()
         let stage = stage
         if dockSlot.frame != stage { dockSlot.frame = stage }
-        still.frame = pageFrame(size: stage.size)
+        let target = pageFrame(size: stage.size)
+        if still.frame != target { still.frame = target }
         guard let webView = page else { return }
         guard PerfFlags.settlesPageResize else { return setPageFrame(webView, size: stage.size) }
 
+        let targetChanged = webView.frame != target
         if !isHiddenOrHasHiddenAncestor {
             let page = webView.frame.size
             let covers =
                 isResizing && page.width >= stage.width.rounded(.down) && page.height >= stage.height.rounded(.down)
             setPageFrame(webView, size: covers ? page : stage.size)
         }
+        guard isResizing || targetChanged else { return }
 
         isResizing = true
         settleTask?.cancel()
         settleTask = Task { @MainActor [weak self] in
             try? await Task.sleep(for: .milliseconds(120))
             guard !Task.isCancelled, let self else { return }
+            settleTask = nil
             isResizing = false
             if let webView = page { setPageFrame(webView, size: stage.size) }
         }
@@ -276,6 +300,15 @@ final class WebHostView: NSView {
     }
 
     /// a slot can't claim the page until it has a window to compare against
+    override func viewWillMove(toWindow newWindow: NSWindow?) {
+        super.viewWillMove(toWindow: newWindow)
+        if newWindow == nil {
+            settleTask?.cancel()
+            settleTask = nil
+            isResizing = false
+        }
+    }
+
     override func viewDidMoveToWindow() {
         super.viewDidMoveToWindow()
         if window != nil, let tab { host(tab.webView, borrowed: tab.isMiniPlayerActive) }

@@ -118,7 +118,9 @@ final class ArtemisWebView: WKWebView {
 
     /// SwiftUI hands a press the sidebar's host left unhandled on to the page under it
     private func isOverSidebar(_ event: NSEvent) -> Bool {
-        guard let frame = window?.contentView?.superview, let hit = frame.hitTest(event.locationInWindow) else { return false }
+        guard owningTab?.isPointerLocked != true,
+            let frame = window?.contentView?.superview, let hit = frame.hitTest(event.locationInWindow)
+        else { return false }
         return sequence(first: hit, next: \.superview).contains { $0 is PassthroughHostingView<AnyView> }
     }
 

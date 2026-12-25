@@ -391,7 +391,9 @@ final class Shortcuts {
 
     /// a command-bar action given a key runs in the key browser window, when the bar would offer it there
     func runBarAction(_ event: NSEvent) -> Bool {
-        guard !custom.isEmpty, NSApp.modalWindow == nil, let combo = KeyCombo(event),
+        guard !custom.isEmpty, NSApp.modalWindow == nil,
+            custom.contains(where: { ShortcutCommand(rawValue: $0.key)?.group == .commandBar && !$0.value.isEmpty }),
+            let combo = KeyCombo(event),
             let command = custom.keys.compactMap(ShortcutCommand.init).first(where: {
                 $0.group == .commandBar && $0.isAvailable && self.combo($0) == combo
             }),

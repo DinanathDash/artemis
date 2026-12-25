@@ -564,10 +564,11 @@ struct MainView: View {
     private func edgeHovered(_ hovering: Bool, offWindow: Bool) {
         let window = BrowserWindows.shared.window(of: tabManager)
         edgeHoverTask?.cancel()
-        guard hovering else { return }
+        edgeHoverTask = nil
+        guard hovering, !tabManager.hasPointerLock else { return }
         edgeHoverTask = Task {
             try? await Task.sleep(for: .milliseconds(Int(sidebarRevealDelay)))
-            guard !Task.isCancelled else { return }
+            guard !Task.isCancelled, !tabManager.hasPointerLock else { return }
             isSidebarOverlayVisible = true
             guard offWindow else { return }
             // the overlay's own hover never began, so its leaving is watched here until it does
@@ -576,6 +577,7 @@ struct MainView: View {
                 repeat {
                     try? await Task.sleep(for: .milliseconds(150))
                 } while !Task.isCancelled
+                    && !tabManager.hasPointerLock
                     && (EdgeOverhang.contains(window) || pointerInsideRig)
                 guard !Task.isCancelled, !overlayHeld, !isMenuOpen, !tabManager.isSidebarPopoverOpen else { return }
                 isSidebarOverlayVisible = false
@@ -1299,6 +1301,7 @@ final class CommandBarHost: NSHostingView<CommandBarRoot> {
 
     private func route(_ event: NSEvent) -> NSEvent? {
         guard !replaying, event.window === window, !event.modifierFlags.contains(.command) else { return event }
+        guard isOpen || shown || !heldKeys.isEmpty else { return event }
         // through only to a field that has had the keyboard since before this key, or to wherever the
         // keyboard went once the field let it go, or never took it in the bar's first second
         let ready = shown && fieldHasKeyboard && hadKeyboard

@@ -1455,6 +1455,7 @@ enum SelfTest {
             ("performancebudgets", { await testPerformanceBudgets(manager: manager) }),
             ("tabswitcher", { await testTabSwitcher(manager: manager) }),
             ("deletekey", { await testDeleteKey(manager: manager) }),
+            ("pointerlock", { await testPointerLock(manager: manager) }),
             ("chromedisguiseheaders", { await testChromeDisguiseHeaders(manager: manager) }),
             ("engines", { await testIntelligencePlugin("engines") }),
             ("iconaddons", { await testIconAddons() }),

@@ -95,8 +95,9 @@ struct LinkHoverCapsule: View {
         Self.refresh($click, NSEvent.modifierFlags)
         moveMonitor = NSEvent.addLocalMonitorForEvents(matching: .mouseMoved) {
             [weak tabManager, click = $click, size = $size, card = $card, corner = $cornerRaw] event in
+            guard let tabManager, !tabManager.hasPointerLock else { return event }
             Self.refresh(click, event.modifierFlags)
-            if let tabManager, let window = BrowserWindows.shared.window(of: tabManager),
+            if let window = BrowserWindows.shared.window(of: tabManager),
                 event.window == nil || event.window === window
             {
                 let at = event.window == nil ? window.convertPoint(fromScreen: event.locationInWindow) : event.locationInWindow
@@ -169,7 +170,9 @@ struct LinkHoverCapsule: View {
     private func startFlagsMonitor() {
         stopFlagsMonitor()
         Self.refresh($click, NSEvent.modifierFlags)
-        flagsMonitor = NSEvent.addLocalMonitorForEvents(matching: .flagsChanged) { [click = $click] event in
+        flagsMonitor = NSEvent.addLocalMonitorForEvents(matching: .flagsChanged) {
+            [weak tabManager, click = $click] event in
+            guard let tabManager, !tabManager.hasPointerLock, tabManager.hoveredLinkURL != nil else { return event }
             Self.refresh(click, event.modifierFlags)
             return event
         }

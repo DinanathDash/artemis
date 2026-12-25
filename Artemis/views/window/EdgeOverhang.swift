@@ -115,6 +115,7 @@ struct EdgeOverhang: NSViewRepresentable {
             monitors = []
             inside = false
             rest?.cancel()
+            rest = nil
             guard window != nil else { return }
             // off the window, the move belongs to whatever is under it: only a global monitor sees it
             monitors = [
@@ -128,6 +129,14 @@ struct EdgeOverhang: NSViewRepresentable {
 
         private func moved() {
             rest?.cancel()
+            rest = nil
+            if let window, BrowserWindows.shared.manager(for: window)?.hasPointerLock == true {
+                if inside {
+                    inside = false
+                    onHover?(false, false)
+                }
+                return
+            }
             let p = NSEvent.mouseLocation
             var depth: CGFloat?
             // past the edge only the key window listens; on it, any window of the active app.

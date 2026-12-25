@@ -19,8 +19,9 @@ enum UserGesture {
                 guard event.type != .keyDown || !event.isARepeat else { return }
                 let window = event.window
                 at = Date()
+                let pointerLocked = window.flatMap(BrowserWindows.shared.manager(for:))?.hasPointerLock == true
                 target =
-                    event.type == .keyDown
+                    event.type == .keyDown || pointerLocked
                     ? window?.firstResponder as? NSView
                     // the frame view takes window coordinates, as AppKit's own hit test does
                     : window?.contentView?.superview?.hitTest(event.locationInWindow)

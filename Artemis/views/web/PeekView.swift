@@ -140,7 +140,7 @@ struct PeekView: View {
         stopEscMonitor()
         escMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak tabManager, weak tab] event in
             guard event.keyCode == 53,  // Esc
-                let tabManager, let tab,
+                let tabManager, let tab, !tab.isPointerLocked,
                 let window = event.window, BrowserWindows.shared.manager(for: window) === tabManager,
                 tab.pendingDialog == nil,
                 (window.firstResponder as? NSTextInputClient)?.hasMarkedText() != true

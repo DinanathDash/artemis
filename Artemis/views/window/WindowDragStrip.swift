@@ -28,9 +28,9 @@ struct WindowDragStrip: NSViewRepresentable {
         manager?.isDraggingWindow = true
         perform(window, event)
         guard let manager else { return }
-        Task {
+        Task { [weak manager] in
             while pressedButtons() & 1 != 0 { try? await Task.sleep(for: .milliseconds(50)) }
-            manager.isDraggingWindow = false
+            manager?.isDraggingWindow = false
         }
     }
 
@@ -101,7 +101,8 @@ struct PageDragBand: NSViewRepresentable {
             case .leftMouseDown:
                 held = nil
                 dragged = false
-                guard !event.modifierFlags.contains(.control), isOnPage(event.locationInWindow, in: window)
+                guard BrowserWindows.shared.manager(for: window)?.hasPointerLock != true,
+                    !event.modifierFlags.contains(.control), isOnPage(event.locationInWindow, in: window)
                 else { return event }
                 held = event
                 return nil

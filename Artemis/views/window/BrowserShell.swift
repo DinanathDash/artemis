@@ -145,6 +145,9 @@ final class ShellView<Sidebar: View, Content: View, Panel: View>: NSView {
                     (window.firstResponder as? NSView)?.isDescendant(of: sidebarHost) == true
                 else { return }
                 window.makeFirstResponder(nil)
+                if let manager = BrowserWindows.shared.manager(for: window), !manager.isCommandBarVisible {
+                    (manager.peekTab ?? manager.displayedContentTab)?.webHost?.focusHostedWebView()
+                }
             }
         }
         sidebarX.set(placement.sidebarX, spring: spring, at: now)
