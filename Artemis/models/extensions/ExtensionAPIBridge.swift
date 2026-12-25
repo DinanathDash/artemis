@@ -726,10 +726,21 @@ final class ExtensionAPIBridge {
             #if ARTEMIS_LAB
                 if ExtensionLab.isRequested { return ["error": "Download canceled."] }
             #endif
-            let panel = NSSavePanel()
+            let panel = FilePanel.save()
             panel.canCreateDirectories = true
             panel.nameFieldStringValue = name ?? "download"
-            guard panel.runModal() == .OK, let url = panel.url else {
+            let profile = Self.profile(of: context)
+            let tabs = [ExtensionManager.shared.currentTab].compactMap { $0 }
+                + BrowserWindows.shared.allManagers.flatMap(\.allTabs)
+            let window = tabs.first(where: { $0.profileID == profile })?.webView.window
+            let response = await withCheckedContinuation { continuation in
+                if let window, window.attachedSheet == nil {
+                    panel.beginSheetModal(for: window) { continuation.resume(returning: $0) }
+                } else {
+                    panel.begin { continuation.resume(returning: $0) }
+                }
+            }
+            guard response == .OK, let url = panel.url else {
                 return ["error": "Download canceled."]
             }
             destination = url

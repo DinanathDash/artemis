@@ -157,7 +157,7 @@ nonisolated enum Reports {
 
     /// what a report would carry, as a file the user saves; nothing is sent
     @MainActor static func exportLogs(from manager: TabManager) {
-        let panel = NSSavePanel()
+        let panel = FilePanel.save()
         panel.nameFieldStringValue = "Artemis Logs \(Date().formatted(date: .numeric, time: .omitted)).json"
         panel.allowedContentTypes = [.json]
         panel.message = "Recent errors and crash reports, with your Mac model and versions. Never your pages or browsing."

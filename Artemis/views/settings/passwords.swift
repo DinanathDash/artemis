@@ -221,7 +221,7 @@ struct PasswordsSettings: View {
     }
 
     private func importCSV() {
-        let panel = NSOpenPanel()
+        let panel = FilePanel.open()
         panel.allowedContentTypes = [.commaSeparatedText, .plainText]
         panel.message = "Choose a password export (.csv)."
         // a picked file in iCloud-synced Documents can be refused (EPERM); Downloads is reliably readable
@@ -1087,7 +1087,7 @@ extension PasswordStore {
             let downloads = FileManager.default.urls(for: .downloadsDirectory, in: .userDomainMask).first?
                 .resolvingSymlinksInPath()
         else { return "Downloads isn't reachable." }
-        let panel = NSSavePanel()
+        let panel = FilePanel.save()
         panel.title = "Export Passwords"
         panel.message = "This file holds \(count) passwords as plain text. Import it, then delete it."
         panel.directoryURL = downloads

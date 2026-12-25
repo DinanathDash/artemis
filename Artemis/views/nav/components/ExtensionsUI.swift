@@ -435,7 +435,7 @@ private struct AddSourceRow: View {
 /// the open panel for sideloading: an unpacked folder, a .zip, .xpi or .crx, or a Safari extension's app
 enum ExtensionPicker {
     @MainActor static func run() -> URL? {
-        let panel = NSOpenPanel()
+        let panel = FilePanel.open()
         panel.canChooseFiles = true
         panel.canChooseDirectories = true
         panel.allowsMultipleSelection = false

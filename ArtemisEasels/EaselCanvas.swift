@@ -808,12 +808,12 @@ final class EaselCanvas: NSView, NSTextViewDelegate {
     }
 
     @objc func choosePictures() {
-        let panel = NSOpenPanel()
+        let panel = Self.preparedPanel(for: "NSNavPanelExpandedSizeForOpenMode") { NSOpenPanel() }
         panel.allowedContentTypes = [.image]
         panel.allowsMultipleSelection = true
         guard let window else { return }
-        panel.beginSheetModal(for: window) { [weak self] answer in
-            if answer == .OK, let self { addPictures(from: panel.urls, at: landing) }
+        panel.beginSheetModal(for: window) { [weak self, weak panel] answer in
+            if answer == .OK, let self, let urls = panel?.urls { addPictures(from: urls, at: landing) }
         }
     }
 

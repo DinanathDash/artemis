@@ -133,13 +133,35 @@ extension EaselCanvas {
         pasteboard.setData(png, forType: .png)
     }
 
+    @MainActor static func preparedPanel<Panel: NSSavePanel>(for key: String, _ make: () -> Panel) -> Panel {
+        if let raw = UserDefaults.standard.string(forKey: key) {
+            let frame = NSScreen.main?.visibleFrame ?? NSScreen.screens.first?.visibleFrame
+            let capWidth = min(CGFloat(1200), (frame?.width ?? 1440) * 0.85)
+            let capHeight = min(CGFloat(760), (frame?.height ?? 900) * 0.85)
+            let size = NSSizeFromString(raw)
+            if !size.width.isFinite || !size.height.isFinite || size.width <= 0 || size.height <= 0
+                || size.width > capWidth || size.height > capHeight
+            {
+                UserDefaults.standard.set(NSStringFromSize(NSSize(width: 880, height: 448)), forKey: key)
+            }
+        }
+        let panel = make()
+        panel.collectionBehavior.insert(.fullScreenDisallowsTiling)
+        return panel
+    }
+
     func save(as type: UTType) {
-        guard let window, let data = type == .pdf ? pdf() : png() else { return }
-        let panel = NSSavePanel()
+        guard let window, Self.area(of: exported) != nil else { return }
+        let panel = Self.preparedPanel(for: "NSNavPanelExpandedSizeForSaveMode") { NSSavePanel() }
         panel.allowedContentTypes = [type]
         panel.nameFieldStringValue = easel.file.name
-        panel.beginSheetModal(for: window) { answer in
-            if answer == .OK, let url = panel.url { try? data.write(to: url, options: .atomic) }
+        panel.beginSheetModal(for: window) { [weak self, weak panel] answer in
+            guard answer == .OK, let self, let url = panel?.url,
+                let data = type == .pdf ? self.pdf() : self.png()
+            else { return }
+            Task.detached(priority: .userInitiated) {
+                try? data.write(to: url, options: .atomic)
+            }
         }
     }
 

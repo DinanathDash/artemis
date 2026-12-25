@@ -36,7 +36,7 @@ struct GeneralSettings: View {
     @AppStorage(AppIconChoice.storageKey) private var iconRaw = AppIconChoice.bundled.rawValue
 
     private func chooseDownloadsFolder() {
-        let panel = NSOpenPanel()
+        let panel = FilePanel.open()
         panel.canChooseDirectories = true
         panel.canChooseFiles = false
         panel.canCreateDirectories = true

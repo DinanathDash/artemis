@@ -52,6 +52,118 @@ extension SelfTest {
             WKOpenPanelParameters.instancesRespond(to: Selector(("_acceptedMIMETypes")))
                 && WKOpenPanelParameters.instancesRespond(to: Selector(("_acceptedFileExtensions"))))
 
+        // file panels must reject screen-wide persisted sizes while keeping normal user resizes
+        let suiteName = "dev.findles.Artemis.selftest.filepanel"
+        if let scratch = UserDefaults(suiteName: suiteName) {
+            scratch.removePersistentDomain(forName: suiteName)
+            defer { scratch.removePersistentDomain(forName: suiteName) }
+
+            let fallback = NSStringFromSize(FilePanel.defaultExpandedSize)
+            let screen = NSRect(x: 0, y: 0, width: 1440, height: 900)
+            scratch.set("{1470, 448}", forKey: FilePanel.openSizeKey)
+            scratch.set("{1470, 900}", forKey: FilePanel.saveSizeKey)
+            FilePanel.clampStoredSizes(in: scratch, screenFrame: screen)
+            record(
+                "panels: oversized stored sizes reset to the normal default",
+                scratch.string(forKey: FilePanel.openSizeKey) == fallback
+                    && scratch.string(forKey: FilePanel.saveSizeKey) == fallback)
+
+            scratch.set("{0, 0}", forKey: FilePanel.openSizeKey)
+            scratch.set("invalid", forKey: FilePanel.saveSizeKey)
+            FilePanel.clampStoredSizes(in: scratch, screenFrame: screen)
+            record(
+                "panels: corrupt stored sizes reset to the normal default",
+                scratch.string(forKey: FilePanel.openSizeKey) == fallback
+                    && scratch.string(forKey: FilePanel.saveSizeKey) == fallback)
+
+            scratch.set("{960, 520}", forKey: FilePanel.openSizeKey)
+            FilePanel.clampStoredSizes(in: scratch, screenFrame: screen)
+            record(
+                "panels: normal manual panel resizes are preserved",
+                scratch.string(forKey: FilePanel.openSizeKey) == "{960, 520}")
+
+            scratch.set("{1200, 448}", forKey: FilePanel.openSizeKey)
+            FilePanel.clampStoredSizes(in: scratch, screenFrame: NSRect(x: 0, y: 0, width: 1280, height: 760))
+            record(
+                "panels: full-width sizes on narrower displays are clamped",
+                scratch.string(forKey: FilePanel.openSizeKey) == fallback)
+        }
+
+        // exercise live NSOpenPanel / NSSavePanel with poisoned UserDefaults.standard
+        let defaults = UserDefaults.standard
+        let savedOpenSize = defaults.object(forKey: FilePanel.openSizeKey)
+        let savedSaveSize = defaults.object(forKey: FilePanel.saveSizeKey)
+        let savedExpandedState = defaults.object(forKey: "NSNavPanelExpandedStateForSaveMode")
+        defer {
+            if let savedOpenSize { defaults.set(savedOpenSize, forKey: FilePanel.openSizeKey) } else { defaults.removeObject(forKey: FilePanel.openSizeKey) }
+            if let savedSaveSize { defaults.set(savedSaveSize, forKey: FilePanel.saveSizeKey) } else { defaults.removeObject(forKey: FilePanel.saveSizeKey) }
+            if let savedExpandedState { defaults.set(savedExpandedState, forKey: "NSNavPanelExpandedStateForSaveMode") } else { defaults.removeObject(forKey: "NSNavPanelExpandedStateForSaveMode") }
+        }
+        func probeModal(_ panel: NSSavePanel) -> NSRect {
+            var measured = NSRect.zero
+            let timer = Timer(timeInterval: 0.2, repeats: false) { [weak panel] _ in
+                guard let panel else { return }
+                measured = panel.frame
+                panel.cancel(nil)
+            }
+            defer { timer.invalidate() }
+            RunLoop.main.add(timer, forMode: .common)
+            _ = panel.runModal()
+            return measured
+        }
+
+        defaults.set("{1470, 448}", forKey: FilePanel.openSizeKey)
+        let openPanel = FilePanel.open()
+        let openFrame = probeModal(openPanel)
+        record(
+            "panels: NSOpenPanel opens at normal size despite poisoned defaults",
+            openFrame.size == FilePanel.defaultExpandedSize
+                && openPanel.collectionBehavior.contains(.fullScreenDisallowsTiling),
+            "frame=\(openFrame) coll=\(openPanel.collectionBehavior.rawValue)")
+
+        if let window = BrowserWindows.shared.window(of: manager), window.attachedSheet == nil {
+            defaults.set("{1470, 448}", forKey: FilePanel.openSizeKey)
+            let sheetPanel = FilePanel.open()
+            var sheetFrame = NSRect.zero
+            await withCheckedContinuation { continuation in
+                var resumed = false
+                let timer = Timer(timeInterval: 0.25, repeats: false) { [weak sheetPanel] _ in
+                    guard let sheetPanel else { return }
+                    sheetFrame = sheetPanel.frame
+                    sheetPanel.cancel(nil)
+                }
+                RunLoop.main.add(timer, forMode: .common)
+                sheetPanel.beginSheetModal(for: window) { _ in
+                    timer.invalidate()
+                    guard !resumed else { return }
+                    resumed = true
+                    continuation.resume()
+                }
+            }
+            record(
+                "panels: sheet NSOpenPanel opens at normal size despite poisoned defaults",
+                sheetFrame.size == FilePanel.defaultExpandedSize,
+                "frame=\(sheetFrame)")
+        }
+
+        defaults.set(true, forKey: "NSNavPanelExpandedStateForSaveMode")
+        defaults.set("{1470, 448}", forKey: FilePanel.saveSizeKey)
+        let expandedSave = FilePanel.save()
+        let expandedSaveFrame = probeModal(expandedSave)
+        record(
+            "panels: expanded NSSavePanel opens at normal size despite poisoned defaults",
+            expandedSaveFrame.size == FilePanel.defaultExpandedSize
+                && expandedSave.collectionBehavior.contains(.fullScreenDisallowsTiling),
+            "frame=\(expandedSaveFrame)")
+
+        defaults.set(false, forKey: "NSNavPanelExpandedStateForSaveMode")
+        let collapsedSave = FilePanel.save()
+        let collapsedSaveFrame = probeModal(collapsedSave)
+        record(
+            "panels: collapsed NSSavePanel keeps compact proportions",
+            !collapsedSave.isExpanded && collapsedSaveFrame.width > 0 && collapsedSaveFrame.width < 500,
+            "expanded=\(collapsedSave.isExpanded) frame=\(collapsedSaveFrame)")
+
         let base = URL(string: "https://dialogs.selftest.example/")
         func load(_ script: String) async {
             tab.webView.loadHTMLString(

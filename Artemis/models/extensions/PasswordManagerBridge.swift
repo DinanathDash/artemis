@@ -20,7 +20,7 @@ enum PasswordManagerBridge {
         #if ARTEMIS_LAB
             if ExtensionLab.isRequested { return nil }
         #endif
-        let panel = NSSavePanel()
+        let panel = FilePanel.save()
         panel.canCreateDirectories = true
         panel.nameFieldStringValue = fileName
         return panel.runModal() == .OK ? panel.url : nil

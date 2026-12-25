@@ -116,7 +116,7 @@ struct ApplePasswordsImportSheet: View {
     }
 
     private func choose() {
-        let panel = NSOpenPanel()
+        let panel = FilePanel.open()
         panel.allowedContentTypes =
             [.commaSeparatedText, .json, .zip, .plainText] + [UTType(filenameExtension: "1pux")].compactMap { $0 }
         // a picked file in iCloud-synced Documents can be refused (EPERM); Downloads is reliably readable
