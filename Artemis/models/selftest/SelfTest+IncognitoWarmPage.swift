@@ -19,6 +19,14 @@ extension SelfTest {
         record(
             "incognito: a closed window's store leaves with the preloaded page", warmed && !held,
             "warmed \(warmed), held after close \(held)")
+
+        let second = makeIncognito(from: manager)
+        second.openNewTabBar()
+        second.windowWillClose()
+        try? await Task.sleep(for: .milliseconds(50))
+        let orphaned = BrowserTab.warmPage?.configuration.websiteDataStore.isPersistent == false
+        record(
+            "incognito: closing a blank window before warm-page creation leaves no private warm page", !orphaned)
     }
 }
 #endif

@@ -505,23 +505,38 @@ extension SelfTest {
         manager.close(blank)
         manager.close(page)
 
-        let selected = manager.currentSpace.selectedTabID
-        manager.currentSpace.selectedTabID = nil
+        let selected = manager.selectedTabID
+        manager.selectedTabID = nil
         becomeKey(main)
-        await settle { item("Close Tab") != nil }
+        await settle { item("Close Window")?.keyEquivalentModifierMask == .command }
         record(
-            "menus: with no tab selected ⌘W still reads Close Tab, and ⇧⌘W is Close Window",
-            item("Close Tab")?.keyEquivalentModifierMask == .command
-                && item("Close Window")?.keyEquivalentModifierMask == [.command, .shift],
-            seen("Close Tab", "Close Window"))
-        if main.isKeyWindow {
-            press("w")
-            try? await Task.sleep(for: .milliseconds(300))
-            record("menus: ⌘W with no tab selected leaves the window up", main.isVisible)
+            "menus: with no tab selected ⌘W reads Close Window, and Close Tab is hidden",
+            item("Close Window")?.keyEquivalentModifierMask == .command && item("Close Tab") == nil,
+            seen("Close Window", "Close Tab"))
+        manager.selectedTabID = selected
+
+        let emptySpace = Space(
+            name: "Empty", icon: "circle", appearance: manager.currentSpace.appearance,
+            profileID: manager.currentProfile.id)
+        manager.spaces.append(emptySpace)
+        defer { manager.spaces.removeAll { $0.id == emptySpace.id } }
+        if let blankManager = await Scripting.openWindow(incognito: false, on: emptySpace.id),
+            let blankWindow = BrowserWindows.shared.window(of: blankManager)
+        {
+            becomeKey(blankWindow)
+            await settle { item("Close Window")?.keyEquivalentModifierMask == .command }
+            if blankWindow.isKeyWindow {
+                press("w")
+                await settle { !blankWindow.isVisible }
+                record("menus: ⌘W with no tab selected closes the window", !blankWindow.isVisible)
+            } else {
+                note("menus: pressing ⌘W on a blank window skipped (the window isn't key)")
+            }
+            if blankWindow.isVisible { blankWindow.close() }
         } else {
-            note("menus: pressing ⌘W with no tab selected skipped (the window isn't key)")
+            record("menus: a blank browser window opens for ⌘W test", false)
         }
-        manager.currentSpace.selectedTabID = selected
+        becomeKey(main)
 
         let matchStyle = item("Paste and Match Style")
         record(
@@ -615,6 +630,14 @@ extension SelfTest {
                     + new.map { "\(type(of: $0)) visible=\($0.isVisible) registered=\(BrowserWindows.shared.manager(for: $0) != nil)" }
                     .joined(separator: ", "))
         }
+        becomeKey(window)
+        await settle {
+            item("New Space…")?.isEnabled == false && item("Close Window")?.keyEquivalentModifierMask == .command
+        }
+        record(
+            "menus: in a blank incognito window ⌘W reads Close Window",
+            item("Close Window")?.keyEquivalentModifierMask == .command && item("Close Tab") == nil,
+            seen("Close Window", "Close Tab"))
         let tab = incognito.newTab(url: URL(string: "about:blank"), select: true)
         incognito.isCommandBarVisible = false
         let mainPinned = manager.selectedTab?.isPinned
@@ -641,6 +664,30 @@ extension SelfTest {
             note("menus: ⌘W in an incognito window skipped (the window isn't key: \(focus))")
         }
         window.close()
+
+        // a blank incognito window closes outright on ⌘W
+        IncognitoWindow.open()
+        var blankIncognito: NSWindow?
+        await settle {
+            blankIncognito = NSApp.windows.first {
+                $0 !== window && $0.isVisible && BrowserWindows.shared.manager(for: $0)?.kind == .incognito
+            }
+            return blankIncognito != nil
+        }
+        if let blankIncognito {
+            becomeKey(blankIncognito)
+            await settle { item("Close Window")?.keyEquivalentModifierMask == .command }
+            if blankIncognito.isKeyWindow {
+                press("w")
+                await settle { !blankIncognito.isVisible }
+                record("menus: ⌘W in a blank incognito window closes it", !blankIncognito.isVisible)
+            } else {
+                note("menus: ⌘W in a blank incognito window skipped (the window isn't key)")
+            }
+            if blankIncognito.isVisible { blankIncognito.close() }
+        } else {
+            record("menus: a blank incognito window opens for ⌘W test", false)
+        }
 
         // a link launch that shows only Scout leaves no browser window to lend its opener
         let lent = IncognitoWindow.openWindow

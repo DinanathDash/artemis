@@ -156,13 +156,14 @@ struct ArtemisApp: App {
                 }
                 .keyboardShortcut(shortcuts[.incognito])
 
-                Button(strip == nil ? "Close Window" : "Close Tab") {
+                let closesWindow = tabManager.closesWindowOnCloseCommand
+                Button(closesWindow ? "Close Window" : "Close Tab") {
                     handleCloseShortcut()
                 }
                 .keyboardShortcut(shortcuts[.close])
 
-                // hidden in Scout, where ⌘W itself says "Close Window"
-                if strip != nil {
+                // hidden when ⌘W itself says "Close Window"
+                if !closesWindow {
                     Button("Close Window") {
                         NSApp.keyWindow?.performClose(nil)
                     }
@@ -756,11 +757,12 @@ struct ArtemisApp: App {
         return true
     }
 
-    /// ⌘W closes a browser window's tab and never the window itself, which ⇧⌘W closes; Scout and
-    /// every other window close
+    /// ⌘W closes the focused tab (or Peek), or the window itself when none is open, Scout,
+    /// or not one of our browser windows; ⇧⌘W closes the window while a tab is open
     private func handleCloseShortcut() {
         guard let window = NSApp.keyWindow else { return }
-        guard let manager = BrowserWindows.shared.manager(for: window), manager.kind != .scout
+        guard let manager = BrowserWindows.shared.manager(for: window),
+            !manager.closesWindowOnCloseCommand
         else { return window.performClose(nil) }
         manager.closeSelectedTab()
     }
