@@ -913,7 +913,7 @@ struct CommandBar: View {
                     .frame(width: size, height: size)
             }
         case .scope(let mode): symbol(mode.symbol, size: size - 4)
-        case .closed, .history, .pageText, .recall, .openURL:
+        case .closed, .history, .pageText, .recall, .openURL, .favourite:
             favicon(for: item.url?.host(), size: size)
         }
     }
@@ -1023,6 +1023,7 @@ struct CommandBar: View {
         switch item.kind {
         case .tab: "Open tab"
         case .closed: "Recently closed"
+        case .favourite: "Favourite"
         case .history, .pageText: "History"
         case .recall: "From your history"
         case .space: "Space"
@@ -1053,7 +1054,7 @@ struct CommandBar: View {
         case .scope: return "Narrow"
         case .bang, .suggestion: return "Search"
         case .search, .recent: return "Search \((searchEngine ?? .current).label)"
-        case .history, .pageText, .recall, .openURL: return "Open"
+        case .history, .pageText, .recall, .openURL, .favourite: return "Open"
         }
     }
 }

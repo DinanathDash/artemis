@@ -77,6 +77,8 @@ struct CommandItem: Identifiable {
         case answer(Answer)
         /// an earlier search, offered by the empty bar
         case recent(String)
+        /// a parent-profile favourite offered read-only in incognito
+        case favourite(title: String, url: URL)
     }
 
     let id: String
@@ -97,6 +99,7 @@ struct CommandItem: Identifiable {
         case .pageText(let hit): hit.url
         case .recall(let hit): hit.url
         case .openURL(let url): url
+        case .favourite(_, let url): url
         default: nil
         }
     }
@@ -121,7 +124,7 @@ struct CommandItem: Identifiable {
     fileprivate var section: Int {
         switch kind {
         case .tab: 0
-        case .closed: 1
+        case .closed, .favourite: 1
         case .history, .pageText: 2
         case .space: 3
         case .action: 4
@@ -136,7 +139,7 @@ struct CommandItem: Identifiable {
         switch kind {
         case .action(let action): "action:" + action.id
         case .space(let space): "space:" + space.id.uuidString
-        case .suggestion, .search, .scope, .bang, .answer, .recent: nil
+        case .suggestion, .search, .scope, .bang, .answer, .recent, .favourite: nil
         default: url?.absoluteString
         }
     }
@@ -154,6 +157,14 @@ struct CommandBarEngine {
     /// an incognito window reaches only its own tabs: no spaces, no undo stack
     private var spaces: [Space] { manager.kind == .main ? manager.spaces : [] }
     private var closedTabs: [ClosedTab] { manager.kind == .main ? manager.reopenable : [] }
+    /// parent-profile favourites, exposed read-only in unlocked incognito while typing
+    private var essentialTabs: [BrowserTab] {
+        manager.kind == .incognito && !SpaceLock.shared.isLocked(manager.currentSpace)
+            ? manager.currentProfile.essentials : []
+    }
+    private func favouriteURL(of tab: BrowserTab) -> URL? {
+        tab.pinnedURL ?? tab.url ?? tab.lastAttemptedURL ?? tab.pendingURL
+    }
     /// what the bar learned, for the profile on screen; nothing in incognito
     private var habits: InputHistory? { manager.kind == .incognito ? nil : manager.currentProfile.inputHistory }
     /// what the bar learns into: nothing from a space that locks either
@@ -162,6 +173,7 @@ struct CommandBarEngine {
     /// base weights per source, added to match quality
     private enum Weight {
         static let tab = 250
+        static let favourite = 240
         static let space = 170
         static let closed = 130
         static let history = 100
@@ -285,19 +297,21 @@ struct CommandBarEngine {
         return items.filter { seen.insert($0.id).inserted }
     }
 
+    /// canonical URL key for deduplication, allowing for host casing and trailing slash
+    private func targetKey(_ url: URL) -> String {
+        var text = url.absoluteString
+        if var components = URLComponents(url: url, resolvingAgainstBaseURL: false) {
+            components.scheme = components.scheme?.lowercased()
+            components.host = components.host?.lowercased()
+            text = components.string ?? text
+        }
+        return text.hasSuffix("/") ? String(text.dropLast()) : text
+    }
+
     /// the same page, allowing for the trailing slash a host-only url grows
     private func sameTarget(_ lhs: URL?, _ rhs: URL?) -> Bool {
         guard let lhs, let rhs else { return false }
-        func key(_ url: URL) -> String {
-            var text = url.absoluteString
-            if var components = URLComponents(url: url, resolvingAgainstBaseURL: false) {
-                components.scheme = components.scheme?.lowercased()
-                components.host = components.host?.lowercased()
-                text = components.string ?? text
-            }
-            return text.hasSuffix("/") ? String(text.dropLast()) : text
-        }
-        return key(lhs) == key(rhs)
+        return targetKey(lhs) == targetKey(rhs)
     }
 
     /// the bar with nothing typed lists the last searches until a scope is picked, then
@@ -349,6 +363,7 @@ struct CommandBarEngine {
         var out: [CommandItem] = []
 
         var openURLs: Set<String> = []
+        var openTabURLs: [URL] = []
         if scope == nil || scope == .tabs {
             var scored: [CommandItem] = []
             for tab in manager.switchableTabs {
@@ -365,7 +380,8 @@ struct CommandBarEngine {
             scored.sort { $0.score > $1.score }
             // every matching tab, not just the listed ones, so a cut tab never
             // returns as a history row
-            openURLs = Set(scored.compactMap { $0.url?.absoluteString })
+            openTabURLs = scored.compactMap(\.url)
+            openURLs = Set(openTabURLs.map(\.absoluteString))
             out += scored.prefix(8)
         }
 
@@ -401,6 +417,26 @@ struct CommandBarEngine {
             out += scored.prefix(3)
         }
 
+        var favouriteTargetKeys: Set<String> = []
+        if scope == nil, !essentialTabs.isEmpty {
+            let openTargetKeys = Set(openTabURLs.map(targetKey))
+            for tab in essentialTabs {
+                guard let url = favouriteURL(of: tab) else { continue }
+                let key = targetKey(url)
+                guard !openTargetKeys.contains(key), !favouriteTargetKeys.contains(key) else { continue }
+                let favTitle = tab.badgedTitle
+                let title = CommandMatcher.match(needle, favTitle.lowercased())
+                let address = CommandMatcher.match(needle, url.absoluteString.lowercased())
+                let best = max(title?.score ?? -1, address?.score ?? -1)
+                guard best >= 0 else { continue }
+                favouriteTargetKeys.insert(key)
+                out.append(
+                    favouriteItem(
+                        favTitle, url: url, score: best + Weight.favourite,
+                        ranges: (title?.score ?? -1) >= best ? (title?.ranges ?? []) : []))
+            }
+        }
+
         if scope == nil || scope == .history {
             let covered = openURLs.union(closedURLs)
             let depth = scope == .history ? 30 : 12
@@ -408,6 +444,7 @@ struct CommandBarEngine {
             var seen: Set<String> = []
             for match in manager.history.rankedMatches(needle, mask: mask, limit: depth, now: now, hiding: locked)
             where !covered.contains(match.entry.url.absoluteString)
+                && (favouriteTargetKeys.isEmpty || !favouriteTargetKeys.contains(targetKey(match.entry.url)))
                 && !ContentBlocker.shared.isAdult(match.entry.url)
                 && seen.insert(match.entry.title + Self.address(match.entry.url)).inserted {
                 let boost = boosts[match.entry.url.absoluteString] ?? 0
@@ -500,6 +537,12 @@ struct CommandBarEngine {
             guard host.hasPrefix(typed) else { continue }
             offer(host, port: (tab.url ?? tab.lastAttemptedURL ?? tab.pendingURL)?.port, 6)
         }
+        for tab in essentialTabs {
+            guard let url = favouriteURL(of: tab), var host = url.host()?.lowercased() else { continue }
+            if host.hasPrefix("www.") { host = String(host.dropFirst(4)) }
+            guard host.hasPrefix(typed) else { continue }
+            offer(host, port: url.port, 6)
+        }
 
         guard !known, let winner = best, winner.frecency >= 2, winner.frecency >= 1.5 * runnerUp
         else { return nil }
@@ -543,6 +586,8 @@ struct CommandBarEngine {
         case .history(let entry):
             if manager.kind != .incognito { manager.history.markTyped(entry.url) }
             open(entry.url, launch)
+        case .favourite(_, let url):
+            open(url, launch)
         case .pageText(let hit):
             open(hit.url, launch)
         case .recall(let hit):
@@ -622,6 +667,17 @@ struct CommandBarEngine {
         CommandItem(
             id: "recall-" + hit.id, kind: .recall(hit), title: hit.title,
             hint: hit.why.isEmpty ? Self.address(hit.url) : hit.why, ranges: [], score: 0)
+    }
+
+    private func favouriteItem(
+        _ title: String, url: URL, score: Int, ranges: [Range<Int>]
+    ) -> CommandItem {
+        let address = Self.address(url)
+        let titled = !title.isEmpty && !address.hasPrefix(title.lowercased())
+        return CommandItem(
+            id: "favourite-\(url.absoluteString)", kind: .favourite(title: title, url: url),
+            title: titled ? title : address, hint: titled ? address : "",
+            ranges: titled ? ranges : [], score: score)
     }
 
     private func historyItem(
