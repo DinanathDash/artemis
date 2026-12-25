@@ -472,6 +472,7 @@ extension SelfTest {
         guard let tabs = manager.tabManager else { return record("dnrprofiles: a main window", false) }
         let home = tabs.currentSpace
         let made = ["A", "B"].map { tabs.createProfile(name: "SelfTest DNR \($0)", icon: "person") }
+        for profile in made { _ = WebExtensionRuntime.controller(for: profile.id) }
         let spaces = [home] + made.map {
             tabs.createSpace(name: $0.name, icon: "circle", appearance: home.appearance, profileID: $0.id)
         }

@@ -202,6 +202,7 @@ final class ExtensionManager: NSObject, WKWebExtensionControllerDelegate {
     @ObservationIgnored private var lastBackgroundProcess: [String: (pid: pid_t, start: UInt64)] = [:]
     /// "id profile" keys whose next load waits for a relaunch to see the old background process end
     @ObservationIgnored private var relaunching: Set<String> = []
+    @ObservationIgnored private var relaunchTasks: [String: Task<Void, Never>] = [:]
     /// ids whose update is between unloading the old package and installing the new one
     @ObservationIgnored private var updating: Set<String> = []
 
@@ -477,17 +478,48 @@ final class ExtensionManager: NSObject, WKWebExtensionControllerDelegate {
             case let key = "\(ext.id) \(profile)",
             let old = lastBackgroundProcess.removeValue(forKey: key), processStart(old.pid) == old.start
         else { return }
+        beginRelaunch(ext, in: profile, waitingFor: old)
+    }
+
+    @MainActor
+    private func beginRelaunch(_ ext: InstalledExtension, in profile: UUID, waitingFor old: (pid: pid_t, start: UInt64)) {
+        let key = "\(ext.id) \(profile)"
+        relaunchTasks.removeValue(forKey: key)?.cancel()
         unload(ext, in: profile)
         lastBackgroundProcess[key] = nil  // once: a second failure is left to stand
         relaunching.insert(key)
-        Task {
-            for _ in 0..<200 where processStart(old.pid) == old.start { try? await Task.sleep(for: .milliseconds(100)) }
+        let id = ext.id
+        relaunchTasks[key] = Task {
+            for _ in 0..<200 where !Task.isCancelled && processStart(old.pid) == old.start {
+                try? await Task.sleep(for: .milliseconds(100))
+            }
+            guard !Task.isCancelled else { return }
+            relaunchTasks.removeValue(forKey: key)
             relaunching.remove(key)
-            guard let current = installed.first(where: { $0.id == ext.id }), current.profiles.contains(profile)
+            guard let current = installed.first(where: { $0.id == id }), current.profiles.contains(profile)
             else { return }
             load(current, in: profile)
         }
     }
+
+    @MainActor
+    private func cancelRelaunch(_ id: String, in profile: UUID? = nil) {
+        let keys = profile.map { ["\(id) \($0)"] } ?? relaunchTasks.keys.filter { $0.hasPrefix("\(id) ") }
+        for key in keys {
+            relaunchTasks.removeValue(forKey: key)?.cancel()
+            relaunching.remove(key)
+        }
+    }
+
+    #if ARTEMIS_LAB
+        @MainActor
+        @discardableResult
+        func strandForTesting(_ ext: InstalledExtension, in profile: UUID, process pid: pid_t) -> Bool {
+            guard let start = processStart(pid) else { return false }
+            beginRelaunch(ext, in: profile, waitingFor: (pid, start))
+            return true
+        }
+    #endif
 
     /// when process `pid` started, nil once it has ended; a reused pid starts later
     private func processStart(_ pid: pid_t) -> UInt64? {
@@ -589,6 +621,7 @@ final class ExtensionManager: NSObject, WKWebExtensionControllerDelegate {
             load(ext, in: profile)
         } else {
             ext.profiles.remove(profile)
+            cancelRelaunch(ext.id, in: profile)
             unloadWhenWritten(ext, in: profile)
         }
         persist()
@@ -601,7 +634,10 @@ final class ExtensionManager: NSObject, WKWebExtensionControllerDelegate {
         guard ext.profiles != profiles else { return }
         let off = ext.profiles.subtracting(profiles)
         ext.profiles = profiles
-        for profile in off { unloadWhenWritten(ext, in: profile) }
+        for profile in off {
+            cancelRelaunch(ext.id, in: profile)
+            unloadWhenWritten(ext, in: profile)
+        }
         for profile in profiles { load(ext, in: profile) }
         persist()
     }
@@ -614,6 +650,7 @@ final class ExtensionManager: NSObject, WKWebExtensionControllerDelegate {
 
     @MainActor
     func remove(_ ext: InstalledExtension) {
+        cancelRelaunch(ext.id)
         for profile in ext.contexts.keys { unload(ext, in: profile) }
         installed.removeAll { $0.id == ext.id }
         forget(ext.id)
@@ -1459,6 +1496,7 @@ final class ExtensionManager: NSObject, WKWebExtensionControllerDelegate {
         ext.extraPermissions = []
         ext.extraSites = []
         ext.refusesMoreSites = false
+        for profile in ext.contexts.keys { grantRequestedAccess(for: ext, in: profile) }
         persist()
     }
 

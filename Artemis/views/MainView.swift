@@ -1154,7 +1154,8 @@ final class CommandBarHost: NSHostingView<CommandBarRoot> {
         generation += 1
         if shown {
             isHidden = false
-            layoutSubtreeIfNeeded()
+            needsLayout = true
+            if HostingLayoutGuard.depth == 0 { layoutSubtreeIfNeeded() }
         }
         guard animated, let layer else { return finish(generation) }
         let now = CACurrentMediaTime()
@@ -1252,11 +1253,18 @@ final class CommandBarHost: NSHostingView<CommandBarRoot> {
         ) { [weak self] in self?.barRect = $0 }
     }
 
+    override func layout() {
+        HostingLayoutGuard.depth += 1
+        defer { HostingLayoutGuard.depth -= 1 }
+        super.layout()
+    }
+
     override func viewDidMoveToWindow() {
         super.viewDidMoveToWindow()
         guard shown, window != nil, rootView.bar == nil else { return }
         render(rootView.environment)
-        layoutSubtreeIfNeeded()
+        needsLayout = true
+        if HostingLayoutGuard.depth == 0 { layoutSubtreeIfNeeded() }
     }
 
     override func hitTest(_ point: NSPoint) -> NSView? {

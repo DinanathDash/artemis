@@ -189,21 +189,33 @@ enum ExtensionStores {
     // MARK: - Download
 
     private static func downloadToTemp(_ url: URL, ext: String) async throws -> URL {
-        do {
-            let (location, response) = try await URLSession.shared.download(from: url)
-            let dest = FileManager.default.temporaryDirectory
-                .appendingPathComponent("artemis-ext-\(UUID().uuidString).\(ext)")
-            try FileManager.default.moveItem(at: location, to: dest)
-            if let http = response as? HTTPURLResponse, !(200...299).contains(http.statusCode) {
-                try? FileManager.default.removeItem(at: dest)
-                throw StoreError.downloadFailed("server returned \(http.statusCode)")
+        let isLoopback = ["127.0.0.1", "localhost", "::1"].contains(url.host()?.lowercased() ?? "")
+        let maxAttempts = isLoopback ? 1 : 2
+        for attempt in 1...maxAttempts {
+            do {
+                var request = URLRequest(url: url)
+                request.timeoutInterval = isLoopback ? 30 : 120
+                let (location, response) = try await URLSession.shared.download(for: request)
+                let dest = FileManager.default.temporaryDirectory
+                    .appendingPathComponent("artemis-ext-\(UUID().uuidString).\(ext)")
+                try FileManager.default.moveItem(at: location, to: dest)
+                if let http = response as? HTTPURLResponse, !(200...299).contains(http.statusCode) {
+                    try? FileManager.default.removeItem(at: dest)
+                    throw StoreError.downloadFailed("server returned \(http.statusCode)")
+                }
+                return dest
+            } catch let err as StoreError {
+                throw err
+            } catch let err as URLError where attempt < maxAttempts && [
+                URLError.timedOut, .networkConnectionLost, .notConnectedToInternet, .cannotConnectToHost,
+            ].contains(err.code) {
+                try await Task.sleep(for: .seconds(1))
+                continue
+            } catch {
+                throw StoreError.downloadFailed(error.localizedDescription)
             }
-            return dest
-        } catch let err as StoreError {
-            throw err
-        } catch {
-            throw StoreError.downloadFailed(error.localizedDescription)
         }
+        throw StoreError.downloadFailed("download failed")
     }
 }
 

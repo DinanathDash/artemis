@@ -1544,30 +1544,30 @@ extension SelfTest {
             """)
         record("compat: a regexFilter WebKit cannot compile is spelt out, with one rule per branch of a choice",
             rules.evaluateScript("added").toString() == ##"""
-                5 ^https?://[^\#\?]+/[^\#\?]+\.user\.js[^/]*$
-                1000000081 ^https?://[^\#\?]+/[^\#\?]+\.tamper\.js[^/]*$
-                1000000082 ^ftp://[^\#\?]+/[^\#\?]+\.user\.js[^/]*$
-                1000000083 ^ftp://[^\#\?]+/[^\#\?]+\.tamper\.js[^/]*$
-                6 ^([^?#]+?\.user(\.bg)?\.js)
-                1000000097 ^([^?#]+?\.user(\.sub)?\.js)
-                7 ^a(b|c)+[|]$
-                8 a|b
-                1500000144 x
-                10 x
-                11 ^[^ \t\n\r\f/?#]+/[0-9]+[^A-Za-z0-9_]$
-                12 ^(a(x)|b)c$
+                1500000080 ^https?://[^\#\?]+/[^\#\?]+\.user\.js[^/]*$
+                1500000081 ^https?://[^\#\?]+/[^\#\?]+\.tamper\.js[^/]*$
+                1500000082 ^ftp://[^\#\?]+/[^\#\?]+\.user\.js[^/]*$
+                1500000083 ^ftp://[^\#\?]+/[^\#\?]+\.tamper\.js[^/]*$
+                1500000096 ^([^?#]+?\.user(\.bg)?\.js)
+                1500000097 ^([^?#]+?\.user(\.sub)?\.js)
+                1500000112 ^a(b|c)+[|]$
+                1500000128 a|b
+                1000000144 x
+                1500000160 x
+                1500000176 ^[^ \t\n\r\f/?#]+/[0-9]+[^A-Za-z0-9_]$
+                1500000192 ^(a(x)|b)c$
                 """##,
             rules.evaluateScript("added").toString())
         record("compat: a rule is listed once under its own id, and removing it removes every rule held for it",
             rules.evaluateScript("seen + ' | ' + held.map((r) => r.id).join(',')").toString()
-                == "5,6,7,8,9,10,11,12 | 6,1000000097,7,8,1500000144,10,11,12",
+                == "5,6,7,8,9,10,11,12 | 1500000096,1500000097,1500000112,1500000128,1000000144,1500000160,1500000176,1500000192",
             rules.evaluateScript("seen + ' | ' + held.map((r) => r.id).join(',')").toString())
         let methods = """
             held.filter((r) => r.condition.regexFilter === "x").map((r) => r.id + ":" + r.condition.requestMethods
                 + "/" + (r.condition.excludedRequestMethods || "none")).join(",")
             """
-        record("compat: a rule that excludes request domains is held above every other id, its methods named as excluded too",
-            rules.evaluateScript(methods).toString() == "1500000144:get/get,10:get/none", rules.evaluateScript(methods).toString())
+        record("compat: a rule that excludes request domains is held below every other id, its methods named as excluded too",
+            rules.evaluateScript(methods).toString() == "1000000144:get/get,1500000160:get/none", rules.evaluateScript(methods).toString())
         let session = JSContext()!
         session.evaluateScript("""
             globalThis.held = [{ id: 7 }, { id: 2000000001, artemisSessionId: 1 }, { id: 2000000002, artemisSessionId: 5 }];

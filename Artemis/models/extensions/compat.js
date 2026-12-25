@@ -892,31 +892,68 @@
       hasDocument: (cb) => settle(cb, call("contexts.list")
         .then((reply) => !!(reply && reply.offscreen))),
     };
-  }
-  if (typeof api.runtime.getContexts !== "function") {
-    const types = ["TAB", "POPUP", "BACKGROUND", "OFFSCREEN_DOCUMENT", "SIDE_PANEL",
-      "DEVELOPER_TOOLS"];
-    if (!api.runtime.ContextType) {
-      api.runtime.ContextType = Object.fromEntries(types.map((type) => [type, type]));
+  } else if (api.offscreen && typeof api.offscreen.createDocument === "function") {
+    const create = api.offscreen.createDocument.bind(api.offscreen);
+    const close = typeof api.offscreen.closeDocument === "function"
+      ? api.offscreen.closeDocument.bind(api.offscreen) : null;
+    api.offscreen.createDocument = (parameters, cb) => settle(cb, Promise.resolve(create(parameters))
+      .then((reply) => {
+        const url = extensionURL(String((parameters && parameters.url) || ""));
+        return call("offscreen.track", { url }).catch(() => {}).then(() => reply);
+      }));
+    if (close) {
+      api.offscreen.closeDocument = (cb) => settle(cb, Promise.resolve(close())
+        .then((reply) => call("offscreen.track", {}).catch(() => {}).then(() => reply)));
     }
-    api.runtime.getContexts = (filter, cb) => settle(cb, call("contexts.list").then((reply) => {
-      const found = [{ contextType: "BACKGROUND" }];
+  }
+  const types = ["TAB", "POPUP", "BACKGROUND", "OFFSCREEN_DOCUMENT", "SIDE_PANEL",
+    "DEVELOPER_TOOLS"];
+  if (!api.runtime.ContextType) {
+    api.runtime.ContextType = Object.fromEntries(types.map((type) => [type, type]));
+  }
+  const nativeGetContexts = typeof api.runtime.getContexts === "function"
+    ? api.runtime.getContexts.bind(api.runtime) : null;
+  api.runtime.getContexts = (filter, cb) => {
+    if (typeof filter === "function") { cb = filter; filter = undefined; }
+    const wanted = filter || {};
+    const bridged = call("contexts.list").then((reply) => {
+      const found = [];
       if (reply && reply.offscreen) {
         found.push({ contextType: "OFFSCREEN_DOCUMENT", documentUrl: reply.offscreen });
       }
       if (reply && reply.sidePanel) {
         found.push({ contextType: "SIDE_PANEL", documentUrl: reply.sidePanel });
       }
-      const wanted = filter || {};
-      return found
-        .map((context, index) => Object.assign({ contextId: "artemis-" + index,
-          frameId: -1, incognito: false, tabId: -1, windowId: -1 }, context))
+      return found.map((context, index) => Object.assign({ contextId: "artemis-" + index,
+        frameId: -1, incognito: false, tabId: -1, windowId: -1 }, context));
+    }).catch(() => []);
+    const native = nativeGetContexts
+      ? Promise.resolve().then(() => nativeGetContexts({})).catch(() => [])
+      : Promise.resolve([{ contextType: "BACKGROUND", contextId: "artemis-bg",
+          frameId: -1, incognito: false, tabId: -1, windowId: -1 }]);
+    return settle(cb, Promise.all([native, bridged]).then(([own, extra]) => {
+      const merged = (Array.isArray(own) ? own : []).slice();
+      for (const context of extra) {
+        if (!merged.some((item) => item && item.contextType === context.contextType
+            && item.documentUrl === context.documentUrl)) {
+          merged.push(context);
+        }
+      }
+      return merged
         .filter((context) => !wanted.contextTypes
           || wanted.contextTypes.includes(context.contextType))
         .filter((context) => !wanted.documentUrls
-          || wanted.documentUrls.includes(context.documentUrl));
+          || wanted.documentUrls.includes(context.documentUrl))
+        .filter((context) => wanted.contextIds == null
+          || wanted.contextIds.includes(context.contextId))
+        .filter((context) => wanted.tabIds == null
+          || wanted.tabIds.includes(context.tabId))
+        .filter((context) => wanted.windowIds == null
+          || wanted.windowIds.includes(context.windowId))
+        .filter((context) => wanted.incognito == null
+          || context.incognito === wanted.incognito);
     }));
-  }
+  };
 
   // === tabCapture ==========================================================
   // WebKit can't capture a tab: the stream is silent, and the gain and filter nodes
@@ -1664,11 +1701,11 @@
         const filter = condition.regexFilter;
         const spelt = typeof filter === "string" && /[|]|\\[dwsDWS]/.test(filter) ? spelledOut(filter) : null;
         const parts = spelt && (spelt.length === 1 || splittable(rule.id)) ? spelt : null;
-        // on the domains it excludes WebKit stops at such a rule, and rules of one priority run
-        // in id order: held wholly above every other id, it stops no rule but its like
-        const base = excludes && splittable(rule.id) ? lastBase : splitBase;
+        // on the domains it excludes WebKit stops at such a rule (ignore-previous-rules cancels
+        // rules before it in ascending id order): held wholly below every other id, it stops no rule but its like
+        const base = excludes || !splittable(rule.id) ? splitBase : lastBase;
         return (parts || [filter]).map((part, n) => Object.assign({}, rule, {
-          id: n || base === lastBase ? base + rule.id * splitMost + n : rule.id,
+          id: splittable(rule.id) ? base + rule.id * splitMost + n : rule.id,
           condition: parts ? Object.assign({}, condition, { regexFilter: part }) : condition,
         }));
       });
@@ -1678,8 +1715,8 @@
       return Object.assign({}, options, options.addRules && { addRules }, options.removeRuleIds && { removeRuleIds });
     };
     const unsplit = (rules) => rules.flatMap((rule) => rule.id < splitBase ? [rule]
-      : rule.id < lastBase || rule.id % splitMost ? []
-        : [Object.assign({}, rule, { id: (rule.id - lastBase) / splitMost })]);
+      : rule.id % splitMost ? []
+        : [Object.assign({}, rule, { id: (rule.id - (rule.id < lastBase ? splitBase : lastBase)) / splitMost })]);
     // session rules are held as dynamic rules that carry their own id under sessionKey, numbered
     // in id order from sessionBase. only ids set since the context loaded read as present; the rest
     // stay in force, so a set that repeats them compiles nothing, until the purge drops them

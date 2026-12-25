@@ -91,6 +91,7 @@ extension SelfTest {
         }
         var closed = false
         let hosting = NSHostingView(rootView: ExtensionPopupContainer(action: action) { closed = true })
+        hosting.safeAreaRegions = []
         let window = NSWindow(
             contentRect: CGRect(x: 0, y: 0, width: 10, height: 10), styleMask: .borderless, backing: .buffered, defer: false)
         window.isReleasedWhenClosed = false
@@ -98,6 +99,7 @@ extension SelfTest {
         window.orderBack(nil)
         defer {
             action.closePopup()
+            window.contentView = nil
             window.orderOut(nil)
         }
         let fits = { (size: CGSize) in
@@ -127,6 +129,7 @@ extension SelfTest {
 
         action.closePopup()
         let again = NSHostingView(rootView: ExtensionPopupContainer(action: action) {})
+        again.safeAreaRegions = []
         window.contentView = again
         for _ in 0..<60 where action.loadedPopupWebView?.window == nil { try? await Task.sleep(for: .milliseconds(100)) }
         let target = ext.context.baseURL.appendingPathComponent("frame.html").absoluteString + "#steered"

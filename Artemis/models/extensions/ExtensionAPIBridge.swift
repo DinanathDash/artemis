@@ -13,6 +13,7 @@ final class ExtensionAPIBridge {
     static let shared = ExtensionAPIBridge()
 
     private var offscreenDocuments: [String: OffscreenDocument] = [:]
+    private var trackedOffscreenURLs: [String: URL] = [:]
     private var sidePanels: [String: NSPanel] = [:]
     private var sidePanelObservers: [String: any NSObjectProtocol] = [:]
     private var pushPorts: [String: [WKWebExtension.MessagePort]] = [:]
@@ -79,7 +80,16 @@ final class ExtensionAPIBridge {
             return ["ok": true]
 
         case "offscreen.close":
-            return ["ok": offscreenDocuments.removeValue(forKey: id) != nil]
+            let removed = offscreenDocuments.removeValue(forKey: id) != nil
+            return ["ok": removed]
+
+        case "offscreen.track":
+            if let url = (message["url"] as? String).flatMap(URL.init(string:)), Self.isResource(url, of: context) {
+                trackedOffscreenURLs[id] = url
+            } else {
+                trackedOffscreenURLs[id] = nil
+            }
+            return ["ok": true]
 
         case "popup.close":
             guard let token = message["token"] as? String,
@@ -157,7 +167,7 @@ final class ExtensionAPIBridge {
 
         case "contexts.list":
             var found: [String: Any] = [:]
-            found["offscreen"] = offscreenDocuments[id]?.url.absoluteString
+            found["offscreen"] = (offscreenDocuments[id]?.url ?? trackedOffscreenURLs[id])?.absoluteString
             found["sidePanel"] = (sidePanels[id]?.contentView as? WKWebView)?.url?.absoluteString
             return found
 
@@ -599,6 +609,7 @@ final class ExtensionAPIBridge {
     func tearDown(_ context: WKWebExtensionContext) {
         let id = Self.key(of: context)
         offscreenDocuments[id] = nil
+        trackedOffscreenURLs[id] = nil
         sidePanels[id]?.close()
         pushPorts[id] = nil
         liveSessionRules[id] = nil

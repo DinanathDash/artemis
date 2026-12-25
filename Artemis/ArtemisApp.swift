@@ -858,7 +858,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             }
             let fKey = event.charactersIgnoringModifiers?.unicodeScalars.first.map { (0xF704...0xF726).contains($0.value) } == true
             guard fKey || !event.modifierFlags.isDisjoint(with: [.command, .control]),
-                Self.isTabSwitchKey(event), let menu = NSApp.mainMenu
+                let menu = NSApp.mainMenu
             else { return event }
             guard let (holder, index) = Self.tabSwitchItem(in: Self.refresh(menu, for: event), for: event) else { return event }
             holder.performActionForItem(at: index)

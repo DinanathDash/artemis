@@ -22,12 +22,18 @@ extension SelfTest {
         await navigate(tab, to: URL(string: "https://rowhover.selftest.example/")!)
         tab.customName = "Row hover"
         manager.moveTab(tab, to: .section(.today), at: 0)
+        let enhanced = Selector(("accessibilitySetEnhancedUserInterfaceAttribute:"))
+        if NSApp.responds(to: enhanced) { NSApp.perform(enhanced, with: NSNumber(value: true)) }
         defer {
+            if NSApp.responds(to: enhanced) { NSApp.perform(enhanced, with: NSNumber(value: false)) }
             manager.selectedTabID = selected
             if manager.tabs.contains(where: { $0 === tab }) { manager.close(tab) }
             manager.isSidebarCollapsed = wasCollapsed
         }
+        NSApp.activate(ignoringOtherApps: true)
+        window.orderFrontRegardless()
         becomeKey(window)
+        await settle(.seconds(5)) { NSApp.isActive && window.isKeyWindow && window.isOnActiveSpace }
 
         func ax(_ node: NSObject?, _ key: String) -> Any? {
             node?.responds(to: Selector(key)) == true ? node?.value(forKey: key) : nil

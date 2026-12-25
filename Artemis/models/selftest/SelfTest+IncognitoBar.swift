@@ -276,7 +276,7 @@ extension SelfTest {
             })
 
         let beforeManagers = Set(BrowserWindows.shared.allManagers.map(ObjectIdentifier.init))
-        let beforeTabs = manager.allTabs.count
+        let beforeTabs = manager.spaces.flatMap(\.tabs).count
         if let incognitoIndex { proposed.performActionForItem(at: incognitoIndex) }
         await settle(.seconds(3)) {
             BrowserWindows.shared.allManagers.contains {
@@ -296,7 +296,7 @@ extension SelfTest {
                 && opened?.selectedTab?.isPrivate == true
                 && opened?.selectedTab?.lastAttemptedURL == target
                 && opened?.isCommandBarVisible == false
-                && manager.allTabs.count == beforeTabs,
+                && manager.spaces.flatMap(\.tabs).count == beforeTabs,
             "tabs \(opened?.currentSpace.tabs.count ?? -1) url \(String(describing: opened?.selectedTab?.lastAttemptedURL))")
         if let opened { BrowserWindows.shared.window(of: opened)?.close() }
 

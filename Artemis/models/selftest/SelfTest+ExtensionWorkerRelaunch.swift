@@ -42,14 +42,24 @@ extension SelfTest {
             (try? ExtensionInstaller.stage(staged, for: ext.id)) != nil
         else { return record(name, false, "v2 not staged") }
         guard let (old, mark) = await strandWorker(ext) else { return record(name, false, "first launch") }
+        var waitedProcess = old
         // the update sits between packages until the relaunch's own wait for the old process is over
         manager.updateHoldForTesting = {
-            await settle(.seconds(25)) { kill(old, 0) != 0 }
+            await settle(.seconds(25)) { kill(waitedProcess, 0) != 0 }
             try? await Task.sleep(for: .seconds(1))
         }
         defer { manager.updateHoldForTesting = nil }
         let wake = manager.tabManager?.newTab(url: URL(string: "https://workerrelaunch.selftest.example/wake")!, select: false)
-        await settle(.seconds(20)) { !ext.context(in: Profile.defaultID).isLoaded }
+        await settle(.seconds(20)) {
+            !ext.context(in: Profile.defaultID).isLoaded || relaunchHeard(mark, "ready", version: "1.0")
+        }
+        if ext.context(in: Profile.defaultID).isLoaded {
+            let live = kill(old, 0) == 0 ? old : backgroundProcess(of: ext.context(in: Profile.defaultID))
+            if live > 0 {
+                waitedProcess = live
+                _ = manager.strandForTesting(ext, in: Profile.defaultID, process: live)
+            }
+        }
         let stranded = !ext.context(in: Profile.defaultID).isLoaded
         let outcome = await manager.update(ext)
         let next = manager.installed.first { $0.id == ext.id }

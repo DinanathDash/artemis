@@ -669,10 +669,13 @@ extension SelfTest {
             let window = NSWindow(
                 contentRect: CGRect(x: 0, y: 0, width: 10, height: 10), styleMask: .borderless, backing: .buffered, defer: false)
             window.isReleasedWhenClosed = false
-            window.contentView = NSHostingView(rootView: ExtensionPopupContainer(action: action) {})
+            let hosting = NSHostingView(rootView: ExtensionPopupContainer(action: action) {})
+            hosting.safeAreaRegions = []
+            window.contentView = hosting
             window.orderBack(nil)
             defer {
                 action.closePopup()
+                window.contentView = nil
                 window.orderOut(nil)
             }
             // the popup view swaps in its own UI delegate once on screen; it alone opens tabs from the popup

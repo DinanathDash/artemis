@@ -123,12 +123,16 @@ nonisolated enum SpanAnswer {
         func long(_ date: Date) -> String {
             date.formatted(Date.FormatStyle(locale: Answer.locale, timeZone: calendar.timeZone).weekday(.wide).day().month(.wide).year())
         }
+        func isWeekend(_ date: Date) -> Bool {
+            let weekday = calendar.component(.weekday, from: date)
+            return weekday == 1 || weekday == 7
+        }
         if let amount {
             guard 1...10000 ~= amount, ["from", "after", "before"].contains(relation), let start = day(rest, future: nil) else { return nil }
             var (at, left) = (start, amount)
             while left > 0, let next = calendar.date(byAdding: .day, value: relation == "before" ? -1 : 1, to: at) {
                 at = next
-                if !calendar.isDateInWeekend(at) { left -= 1 }
+                if !isWeekend(at) { left -= 1 }
             }
             return row(long(at), "\(amount) working day\(amount == 1 ? "" : "s") \(relation) \(long(start))")
         }
@@ -143,7 +147,7 @@ nonisolated enum SpanAnswer {
             ends = (from, today)
         }
         guard let ends, let span = calendar.dateComponents([.day], from: ends.0, to: ends.1).day, span <= 40000 else { return nil }
-        let count = (1...max(span, 1)).filter { span > 0 && !calendar.isDateInWeekend(calendar.date(byAdding: .day, value: $0, to: ends.0) ?? ends.0) }.count
+        let count = span > 0 ? (1...span).count { !isWeekend(calendar.date(byAdding: .day, value: $0, to: ends.0) ?? ends.0) } : 0
         return row(
             "\(Answer.number(Double(count))) working day\(count == 1 ? "" : "s")",
             relation == "between" ? "\(long(ends.0)) to \(long(ends.1))" : long(ends.0 == today ? ends.1 : ends.0))

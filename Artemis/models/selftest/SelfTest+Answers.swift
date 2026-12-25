@@ -135,7 +135,8 @@ extension SelfTest {
             "answers: how many of one unit are in another answers and leads; a year is 365 days with the leap year beside it",
             british(unitsHeld)
                 == "60 seconds | 31,536,000 seconds | 525,600 minutes | 366 days | 52 weeks 1 day | 29 days | 366 days | 5,280 ft | 16 cups | 24 hours | 86,400 seconds"
-                && answer("seconds in a year")?.parts.first?.value == "31,622,400 seconds" && unitsHeld.allSatisfy { answer($0)?.leads == true },
+                && Answer.$locale.withValue(Locale(identifier: "en_GB")) { answer("seconds in a year")?.parts.first?.value } == "31,622,400 seconds"
+                && unitsHeld.allSatisfy { answer($0)?.leads == true },
             british(unitsHeld))
         let uncounted = [
             "days in a month", "weeks in a month", "a day in the life", "days in the sun", "seconds in minute", "pounds per day", "christmas",
@@ -149,7 +150,11 @@ extension SelfTest {
             "answers: every phrasing the count grammar makes is answered, in each of five regions",
             AnswerCorpus.counted.count >= 2000 && ungrammatical.isEmpty,
             "\(AnswerCorpus.counted.count) phrasings, \(ungrammatical.count) silent: \(ungrammatical.prefix(6).joined(separator: " | "))")
-        func parts(_ input: String) -> String { british([input]) + " / " + (answer(input)?.parts ?? []).map(\.value).joined(separator: ", ") }
+        func parts(_ input: String) -> String {
+            Answer.$locale.withValue(Locale(identifier: "en_GB")) {
+                british([input]) + " / " + (answer(input)?.parts ?? []).map(\.value).joined(separator: ", ")
+            }
+        }
         let skyward = [
             "when is the spring equinox", "when is the summer solstice", "when is the first day of autumn", "when was the winter solstice",
             "days until summer", "when is the next full moon", "when is the next new moon", "days since the last full moon", "next solstice",
@@ -227,10 +232,10 @@ extension SelfTest {
         let untheorised = ["is 1 prime", "average 3", "sum 41", "average 3 bedroom house price", "mean girls", "median income", "factors of production", "gcd"]
         record(
             "answers: primes, factors, common divisors and multiples, choices, and the mean, median and sum of a list",
-            titles(theories) == "Yes | No | 2^3 × 3^2 × 5 | 1, 2, 4, 7, 14, 28 | 1, 2, 3, 4, 5, 6, 8, 9, 10, 12, 15, 18, 20, 24, 30, 36, 40, 45, 60, 72, 90, 120, 180, 360 | 6 | 12 | 60 | 2,598,960 | 5.6667 | 5.5 | 108"
+            british(theories) == "Yes | No | 2^3 × 3^2 × 5 | 1, 2, 4, 7, 14, 28 | 1, 2, 3, 4, 5, 6, 8, 9, 10, 12, 15, 18, 20, 24, 30, 36, 40, 45, 60, 72, 90, 120, 180, 360 | 6 | 12 | 60 | 2,598,960 | 5.6667 | 5.5 | 108"
                 && answer("is 91 a prime number?")?.parts.first?.value == "7 × 13" && untheorised.allSatisfy { answer($0) == nil }
                 && theories.allSatisfy { answer($0)?.leads == true },
-            titles(theories) + " | " + titles(untheorised))
+            british(theories) + " | " + titles(untheorised))
         let reworked = [
             "uppercase \"hello world\"", "Title Case \"the old man\"", "reverse \"Hello\"", "base64 \"Hello\"", "base64 decode SGVsbG8=",
             "url encode \"a b&c\"", "url decode a%20b%26c", "md5 \"hello\"", "length of \"hello world\"", "word count \"the quick brown fox\"",
@@ -547,11 +552,13 @@ extension SelfTest {
         let times = ["11x2", "11 x 2", "11×2", "45X8", "1.5x2", "0x10", "2x"]
         record("answers: x between numbers multiplies, and 0x stays hex", titles(times) == "22 | 22 | 22 | 360 | 3 | 16 | nil", titles(times))
         let sizes = ["1920x1080", "1920 x 1080", "1920×1080", "6x4", "3x4"]
+        let sizeLabels = Answer.$locale.withValue(Locale(identifier: "en_GB")) {
+            sizes.map { answer($0).map { "\($0.title) \($0.caption)" } ?? "nil" }
+        }
         record(
             "answers: a width by a height gives its product, and its ratio when that reduces",
-            sizes.map { answer($0).map { "\($0.title) \($0.caption)" } ?? "nil" }
-                == ["2,073,600 Ratio 16:9", "2,073,600 Ratio 16:9", "2,073,600 Ratio 16:9", "24 Ratio 3:2", "12 "],
-            sizes.map { answer($0).map { "\($0.title) \($0.caption)" } ?? "nil" }.joined(separator: " | "))
+            sizeLabels == ["2,073,600 Ratio 16:9", "2,073,600 Ratio 16:9", "2,073,600 Ratio 16:9", "24 Ratio 3:2", "12 "],
+            sizeLabels.joined(separator: " | "))
         let pairs = ["£33 €", "£33 euros", "33 gbp eur", "33 pounds dollars", "33 pounds swiss francs", "gbp eur", "try php", "5 pound note", "20 us dollars"]
         let pairsAsked = pairs.map { text in CurrencyAnswer.query(in: text, home: "gbp").map { "\(Answer.number($0.amount)) \($0.from)>\($0.to)" } ?? "nil" }
         record(

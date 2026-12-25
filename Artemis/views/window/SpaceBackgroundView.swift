@@ -85,7 +85,7 @@ struct SpaceBackdrop: View, Animatable {
         let floorSpace = spaces.indices.contains(floor) ? spaces[floor] : nil
         let nextSpace = spaces.indices.contains(floor + 1) ? spaces[floor + 1] : nil
         let floorGlass = floorSpace?.appearance.fill == .glass
-        let nextGlass = nextSpace?.appearance.fill == .glass
+        let nextGlass = frac > 0 && nextSpace?.appearance.fill == .glass
         // only the floor and the incoming layer are ever visible at once, so a
         // glass surface is needed exactly when one of those two is glass
         let glassInvolved = floorGlass || nextGlass

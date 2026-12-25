@@ -646,6 +646,7 @@ extension SelfTest {
         await SpaceLock.shared.unlock(incMgrA.currentSpace)
         NSWorkspace.shared.notificationCenter.post(name: NSWorkspace.willSleepNotification, object: NSWorkspace.shared)
         let sleepLocked = SpaceLock.shared.isLocked(incMgrA.currentSpace)
+        NSWorkspace.shared.notificationCenter.post(name: NSWorkspace.didWakeNotification, object: NSWorkspace.shared)
 
         await SpaceLock.shared.unlock(incMgrA.currentSpace)
         SpaceLock.shared.setIncognitoLockPolicy(.leaveApp)

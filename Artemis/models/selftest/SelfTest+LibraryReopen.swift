@@ -330,6 +330,8 @@ extension SelfTest {
         WindowChrome.offersTop = true
         defaults.set(true, forKey: WindowChrome.tabsOnTopKey)
         defaults.set(false, forKey: SpaceLock.incognitoRequiresUnlockKey)
+        let enhanced = Selector(("accessibilitySetEnhancedUserInterfaceAttribute:"))
+        if NSApp.responds(to: enhanced) { NSApp.perform(enhanced, with: NSNumber(value: true)) }
         IncognitoWindow.open()
         var privateWindow: NSWindow?
         await settle(.seconds(5)) {
@@ -344,6 +346,7 @@ extension SelfTest {
         }
         await settle(.seconds(3)) { privateWindow.map { labels($0).contains("Back") } ?? false }
         let seen = privateWindow.map { labels($0) } ?? []
+        if NSApp.responds(to: enhanced) { NSApp.perform(enhanced, with: NSNumber(value: false)) }
         privateWindow?.close()
         WindowChrome.offersTop = offered
         defaults.set(topKey, forKey: WindowChrome.tabsOnTopKey)

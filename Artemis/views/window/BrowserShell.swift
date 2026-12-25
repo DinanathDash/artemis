@@ -68,7 +68,7 @@ struct BrowserShell<Sidebar: View, Content: View, Panel: View>: NSViewRepresenta
         view.sidebarHost.rootView = sidebar
         // a nested host left to update itself waits for the next frame, and an animation it starts there snaps
         view.sidebarHost.needsLayout = true
-        view.sidebarHost.layoutSubtreeIfNeeded()
+        if HostingLayoutGuard.depth == 0 { view.sidebarHost.layoutSubtreeIfNeeded() }
         view.contentHost.rootView = content
         view.panelHost.rootView = panel
         let last = context.coordinator.cause
@@ -301,6 +301,16 @@ final class PassthroughHostingView<Content: View>: NSHostingView<Content> {
         super.otherMouseUp(with: event)
         if event.buttonNumber == 2 { onMiddleClick?() }
     }
+
+    override func layout() {
+        HostingLayoutGuard.depth += 1
+        defer { HostingLayoutGuard.depth -= 1 }
+        super.layout()
+    }
+}
+
+@MainActor enum HostingLayoutGuard {
+    static var depth = 0
 }
 
 /// One value moving toward its target on a spring, sampled by time. A retarget

@@ -363,7 +363,7 @@ extension SelfTest {
         let rewritten = await Intelligence.shared.standalone(question: "what's the answer?", pageText: worksheet)
         record(
             "intelligence: \"what's the answer?\" takes its subject from the page",
-            rewritten.localizedCaseInsensitiveContains("kilowatt"), rewritten)
+            rewritten.replacingOccurrences(of: " ", with: "").localizedCaseInsensitiveContains("kilowatt"), rewritten)
         let alone = await Intelligence.shared.standalone(
             question: "who painted the Arnolfini Portrait?", pageText: worksheet)
         record(

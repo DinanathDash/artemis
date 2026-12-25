@@ -88,19 +88,25 @@ extension SelfTest {
         let defaults = UserDefaults.standard
         let savedFolder = defaults.object(forKey: DownloadManager.folderKey)
         let savedSide = defaults.object(forKey: WindowChrome.sidebarOnRightKey)
+        let savedMode = defaults.object(forKey: LibraryMode.storageKey)
         let wasCollapsed = manager.isSidebarCollapsed
         defaults.set(folder.path, forKey: DownloadManager.folderKey)
         defaults.set(false, forKey: WindowChrome.sidebarOnRightKey)
+        defaults.set(LibraryMode.history.rawValue, forKey: LibraryMode.storageKey)
         manager.isLibraryOpen = false
         manager.isSidebarCollapsed = false
+        let enhanced = Selector(("accessibilitySetEnhancedUserInterfaceAttribute:"))
+        if NSApp.responds(to: enhanced) { NSApp.perform(enhanced, with: NSNumber(value: true)) }
         NSApp.activate()
         becomeKey(window)
         let page = CGPoint(x: window.frame.midX + 120, y: window.frame.midY)
         await rest(at: page)
         try? await Task.sleep(for: .milliseconds(900))
         defer {
+            if NSApp.responds(to: enhanced) { NSApp.perform(enhanced, with: NSNumber(value: false)) }
             if let savedFolder { defaults.set(savedFolder, forKey: DownloadManager.folderKey) } else { defaults.removeObject(forKey: DownloadManager.folderKey) }
             if let savedSide { defaults.set(savedSide, forKey: WindowChrome.sidebarOnRightKey) } else { defaults.removeObject(forKey: WindowChrome.sidebarOnRightKey) }
+            if let savedMode { defaults.set(savedMode, forKey: LibraryMode.storageKey) } else { defaults.removeObject(forKey: LibraryMode.storageKey) }
             manager.isLibraryOpen = false
             manager.isSidebarCollapsed = wasCollapsed
             try? FileManager.default.removeItem(at: folder)

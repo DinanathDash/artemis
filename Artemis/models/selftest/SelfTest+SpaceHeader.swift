@@ -46,7 +46,10 @@ extension SelfTest {
         _ = make("pinned", pinned: true)
         _ = make("today", pinned: false)
         manager.toggleEssential(favourite)
+        let enhanced = Selector(("accessibilitySetEnhancedUserInterfaceAttribute:"))
+        if NSApp.responds(to: enhanced) { NSApp.perform(enhanced, with: NSNumber(value: true)) }
         defer {
+            if NSApp.responds(to: enhanced) { NSApp.perform(enhanced, with: NSNumber(value: false)) }
             if let savedSetting { defaults.set(savedSetting, forKey: SpaceHeaderStyle.storageKey) } else {
                 defaults.removeObject(forKey: SpaceHeaderStyle.storageKey)
             }
@@ -273,7 +276,12 @@ extension SelfTest {
                 eventNumber: 0, clickCount: 0, pressure: 0
             ).map(window.sendEvent)
         }
-        if let window { becomeKey(window) }
+        if let window {
+            NSApp.activate(ignoringOtherApps: true)
+            window.orderFrontRegardless()
+            becomeKey(window)
+            await settle(.seconds(5)) { NSApp.isActive && window.isKeyWindow && window.isOnActiveSpace }
+        }
         let strip = line[scratch.name] ?? .zero
         let away = CGPoint(x: strip.midX, y: (line["SH today"]?.minY ?? strip.minY) - 60)
         pointer(away)

@@ -11,6 +11,7 @@ extension SelfTest {
     static func testRuleWriters() async {
         let manager = ExtensionManager.shared
         for _ in 0..<100 where !manager.hasRehydrated { try? await Task.sleep(for: .milliseconds(100)) }
+        _ = WebExtensionRuntime.controller(for: Profile.defaultID)
         guard let tabs = manager.tabManager else { return record("dnrwriters: a main window", false) }
         let root = FileManager.default.temporaryDirectory
             .appendingPathComponent("selftest-dnrwriters-\(UUID().uuidString)", isDirectory: true)

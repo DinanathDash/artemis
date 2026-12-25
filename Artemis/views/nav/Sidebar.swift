@@ -3419,8 +3419,16 @@ private struct PagerSlideRepresentable: NSViewRepresentable {
     }
 }
 
+private final class PagerHostingView: NSHostingView<AnyView> {
+    override func layout() {
+        HostingLayoutGuard.depth += 1
+        defer { HostingLayoutGuard.depth -= 1 }
+        super.layout()
+    }
+}
+
 private final class PagerHostView: NSView {
-    let hosting = NSHostingView(rootView: AnyView(EmptyView()))
+    let hosting = PagerHostingView(rootView: AnyView(EmptyView()))
     private var count = 1
     private var mirrored = false
     private var page = 0
@@ -3456,7 +3464,9 @@ private final class PagerHostView: NSView {
 
     /// a page change renders on the next frame, so the slide it starts commits without waiting on the strip
     func show(_ root: AnyView, page: Int) {
-        if pendingRoot != nil || rootPage.map({ $0 != page }) == true {
+        // defer re-entrant rootView swaps while an enclosing NSHostingView is laying out (breaks PopoverBridge display-cycle loop)
+        if pendingRoot != nil || rootPage.map({ $0 != page }) == true
+            || (HostingLayoutGuard.depth > 0 && rootPage != nil && window != nil) {
             pendingRoot = root
             rootPage = page
             if nextFrame == nil {
@@ -3471,7 +3481,7 @@ private final class PagerHostView: NSView {
         hosting.rootView = root
         // a nested host left to update itself waits for the window's next event
         hosting.needsLayout = true
-        hosting.layoutSubtreeIfNeeded()
+        if HostingLayoutGuard.depth == 0 { hosting.layoutSubtreeIfNeeded() }
     }
 
     @objc private func showPending() {
