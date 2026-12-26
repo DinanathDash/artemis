@@ -64,20 +64,24 @@ enum WindowChrome {
         UserDefaults.standard.object(forKey: edgeInsetKey) as? Double ?? defaultEdgeInset
     }
 
-    /// Prevents AppKit's `NSWindow.cancelOperation(_:)` and SwiftUI's `AppKitWindow.exitFullScreenMode:`
-    /// from leaving macOS full screen on Esc for browser windows when the user disabled it, while leaving
-    /// websites, overlays, and HTML5 element full screen untouched.
-    private static let installEscapeGuardOnce: Void = {
+    @MainActor fileprivate static var fullScreenToggleDepths: [ObjectIdentifier: Int] = [:]
+
+    /// Prevents AppKit/SwiftUI from leaving macOS full screen on Esc for browser windows when the user
+    /// disabled it, while keeping `toggleFullScreen:` (`🌐 F` / `⌃⌘F`, View menu, green button), websites,
+    /// overlays, and HTML5 element full screen working normally.
+    @MainActor private static let installEscapeGuardOnce: Void = {
         swizzle(
             NSWindow.self,
             original: #selector(NSResponder.cancelOperation(_:)),
             replacement: #selector(NSWindow.artemis_cancelOperation(_:)))
-        if let appKitWindow = NSClassFromString("SwiftUI.AppKitWindow") {
-            swizzle(
-                appKitWindow,
-                original: NSSelectorFromString("exitFullScreenMode:"),
-                replacement: #selector(NSWindow.artemis_exitFullScreenMode(_:)))
-        }
+        swizzle(
+            NSWindow.self,
+            original: #selector(NSWindow.toggleFullScreen(_:)),
+            replacement: #selector(NSWindow.artemis_toggleFullScreen(_:)))
+        swizzle(
+            NSClassFromString("SwiftUI.AppKitWindow") ?? NSWindow.self,
+            original: NSSelectorFromString("exitFullScreenMode:"),
+            replacement: #selector(NSWindow.artemis_exitFullScreenMode(_:)))
     }()
 
     private static func swizzle(_ cls: AnyClass, original originalSel: Selector, replacement replacementSel: Selector) {
@@ -103,11 +107,12 @@ enum WindowChrome {
         }
     }
 
-    static func installFullScreenEscapeGuard() {
+    @MainActor static func installFullScreenEscapeGuard() {
         _ = installEscapeGuardOnce
     }
 }
 
+@MainActor
 private extension NSWindow {
     var shouldSuppressFullScreenEscape: Bool {
         guard styleMask.contains(.fullScreen),
@@ -137,8 +142,32 @@ private extension NSWindow {
         artemis_cancelOperation(sender)
     }
 
+    @objc func artemis_toggleFullScreen(_ sender: Any?) {
+        guard styleMask.contains(.fullScreen),
+            !WindowChrome.escExitsFullScreen,
+            BrowserWindows.shared.manager(for: self) != nil
+        else {
+            artemis_toggleFullScreen(sender)
+            return
+        }
+        let key = ObjectIdentifier(self)
+        WindowChrome.fullScreenToggleDepths[key, default: 0] += 1
+        defer {
+            if let depth = WindowChrome.fullScreenToggleDepths[key], depth > 1 {
+                WindowChrome.fullScreenToggleDepths[key] = depth - 1
+            } else {
+                WindowChrome.fullScreenToggleDepths.removeValue(forKey: key)
+            }
+        }
+        artemis_toggleFullScreen(sender)
+    }
+
     @objc func artemis_exitFullScreenMode(_ sender: Any?) {
-        if shouldSuppressFullScreenEscape { return }
+        if WindowChrome.fullScreenToggleDepths[ObjectIdentifier(self)] == nil,
+            shouldSuppressFullScreenEscape
+        {
+            return
+        }
         artemis_exitFullScreenMode(sender)
     }
 }
