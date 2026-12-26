@@ -87,7 +87,7 @@ extension SelfTest {
             }
             tab.webView.stopLoading()
             manager.close(tab)
-            manager.selectedTabID = previousTab
+            if let previousTab { manager.selectedTabID = previousTab }
         }
         func sendEsc() {
             for type in [NSEvent.EventType.keyDown, .keyUp] {
@@ -99,6 +99,17 @@ extension SelfTest {
                 NSApp.sendEvent(esc)
             }
         }
+        func enterFullScreenIfNeeded() async {
+            guard !Task.isCancelled, !window.styleMask.contains(.fullScreen) else { return }
+            var entered = false
+            let enterObs = NotificationCenter.default.addObserver(
+                forName: NSWindow.didEnterFullScreenNotification, object: window, queue: .main
+            ) { _ in MainActor.assumeIsolated { entered = true } }
+            defer { NotificationCenter.default.removeObserver(enterObs) }
+            becomeKey(window)
+            window.toggleFullScreen(nil)
+            await settle(.seconds(6)) { Task.isCancelled || (entered && window.styleMask.contains(.fullScreen)) }
+        }
         func exitFullScreenIfNeeded() async {
             guard window.styleMask.contains(.fullScreen) else { return }
             var exited = false
@@ -107,19 +118,11 @@ extension SelfTest {
             ) { _ in MainActor.assumeIsolated { exited = true } }
             defer { NotificationCenter.default.removeObserver(obs) }
             window.toggleFullScreen(nil)
-            await settle(.seconds(6)) { exited && !window.styleMask.contains(.fullScreen) }
+            await settle(.seconds(6)) { Task.isCancelled || (exited && !window.styleMask.contains(.fullScreen)) }
         }
 
-        if !window.styleMask.contains(.fullScreen) {
-            var entered = false
-            let enterObs = NotificationCenter.default.addObserver(
-                forName: NSWindow.didEnterFullScreenNotification, object: window, queue: .main
-            ) { _ in MainActor.assumeIsolated { entered = true } }
-            becomeKey(window)
-            window.toggleFullScreen(nil)
-            await settle(.seconds(6)) { entered && window.styleMask.contains(.fullScreen) }
-            NotificationCenter.default.removeObserver(enterObs)
-        }
+        await enterFullScreenIfNeeded()
+        guard !Task.isCancelled else { return }
         guard window.styleMask.contains(.fullScreen) else {
             record("fullscreen escape: window entered full screen", false)
             await exitFullScreenIfNeeded()
@@ -129,14 +132,24 @@ extension SelfTest {
         defaults.set(false, forKey: WindowChrome.escExitsFullScreenKey)
         window.makeFirstResponder(tab.webView)
         await settle(.seconds(2)) {
+            if Task.isCancelled { return true }
             guard window.firstResponder === tab.webView else { return false }
             return (try? await tab.webView.evaluateJavaScript("document.hasFocus()")) as? Bool == true
         }
+        guard !Task.isCancelled else {
+            await exitFullScreenIfNeeded()
+            return
+        }
         sendEsc()
         await settle(.seconds(2)) {
-            ((try? await tab.webView.evaluateJavaScript("window.__up")) as? Int ?? 0) >= 1
+            if Task.isCancelled { return true }
+            return ((try? await tab.webView.evaluateJavaScript("window.__up")) as? Int ?? 0) >= 1
         }
         try? await Task.sleep(for: .milliseconds(500))
+        guard !Task.isCancelled else {
+            await exitFullScreenIfNeeded()
+            return
+        }
         let down = (try? await tab.webView.evaluateJavaScript("window.__down")) as? Int ?? 0
         let up = (try? await tab.webView.evaluateJavaScript("window.__up")) as? Int ?? 0
         record(
@@ -145,29 +158,117 @@ extension SelfTest {
             "fullScreen \(window.styleMask.contains(.fullScreen)) down \(down) up \(up)")
 
         window.makeFirstResponder(nil)
-        await settle(.milliseconds(500)) { window.firstResponder === window }
+        await settle(.milliseconds(500)) { Task.isCancelled || window.firstResponder === window }
         var leaving = false
-        let willExitObs = NotificationCenter.default.addObserver(
-            forName: NSWindow.willExitFullScreenNotification, object: window, queue: .main
-        ) { _ in MainActor.assumeIsolated { leaving = true } }
-        sendEsc()
-        try? await Task.sleep(for: .milliseconds(500))
-        NotificationCenter.default.removeObserver(willExitObs)
+        do {
+            let willExitObs = NotificationCenter.default.addObserver(
+                forName: NSWindow.willExitFullScreenNotification, object: window, queue: .main
+            ) { _ in MainActor.assumeIsolated { leaving = true } }
+            defer { NotificationCenter.default.removeObserver(willExitObs) }
+            sendEsc()
+            try? await Task.sleep(for: .milliseconds(500))
+        }
+        guard !Task.isCancelled else {
+            await exitFullScreenIfNeeded()
+            return
+        }
         record(
             "fullscreen escape: off keeps window full screen when no view has focus",
             !leaving && window.styleMask.contains(.fullScreen),
             "leaving \(leaving) fullScreen \(window.styleMask.contains(.fullScreen))")
 
+        // full-screen menu shortcut (🌐 F, or ⌃⌘F when Globe shortcuts are disabled) still exits full screen when Esc-to-exit is off
+        await enterFullScreenIfNeeded()
+        NSApp.activate(ignoringOtherApps: true)
+        becomeKey(window)
+        await settle(.seconds(1)) { Task.isCancelled || (NSApp.isActive && window.isKeyWindow) }
+        guard !Task.isCancelled else {
+            await exitFullScreenIfNeeded()
+            return
+        }
+        var exitedByShortcut = false
+        do {
+            var willExitByShortcut = false
+            let shortcutWillExitObs = NotificationCenter.default.addObserver(
+                forName: NSWindow.willExitFullScreenNotification, object: window, queue: .main
+            ) { _ in MainActor.assumeIsolated { willExitByShortcut = true } }
+            let shortcutExitObs = NotificationCenter.default.addObserver(
+                forName: NSWindow.didExitFullScreenNotification, object: window, queue: .main
+            ) { _ in MainActor.assumeIsolated { exitedByShortcut = true } }
+            defer {
+                NotificationCenter.default.removeObserver(shortcutWillExitObs)
+                NotificationCenter.default.removeObserver(shortcutExitObs)
+            }
+            func sendFullScreenShortcut(_ flags: CGEventFlags) {
+                for keyDown in [true, false] {
+                    guard let typed = CGEvent(keyboardEventSource: nil, virtualKey: 3, keyDown: keyDown) else { continue }
+                    typed.flags = flags
+                    guard let event = NSEvent(cgEvent: typed) else { continue }
+                    if keyDown { NSApp.mainMenu.map { _ = AppDelegate.refresh($0, for: event) } }
+                    NSApp.sendEvent(event)
+                }
+            }
+            sendFullScreenShortcut(.maskSecondaryFn)
+            await settle(.milliseconds(500)) {
+                Task.isCancelled || willExitByShortcut || exitedByShortcut || !window.styleMask.contains(.fullScreen)
+            }
+            if !Task.isCancelled && !willExitByShortcut && !exitedByShortcut && window.styleMask.contains(.fullScreen) {
+                sendFullScreenShortcut([.maskControl, .maskCommand])
+            }
+            await settle(.seconds(6)) {
+                Task.isCancelled || (exitedByShortcut && !window.styleMask.contains(.fullScreen))
+            }
+        }
+        guard !Task.isCancelled else {
+            await exitFullScreenIfNeeded()
+            return
+        }
+        record(
+            "fullscreen escape: off still allows full-screen shortcut to exit",
+            exitedByShortcut && !window.styleMask.contains(.fullScreen),
+            "exited \(exitedByShortcut) fullScreen \(window.styleMask.contains(.fullScreen))")
+
+        // green traffic light still exits full screen when Esc-to-exit is off
+        await enterFullScreenIfNeeded()
+        var exitedByGreen = false
+        do {
+            let greenExitObs = NotificationCenter.default.addObserver(
+                forName: NSWindow.didExitFullScreenNotification, object: window, queue: .main
+            ) { _ in MainActor.assumeIsolated { exitedByGreen = true } }
+            defer { NotificationCenter.default.removeObserver(greenExitObs) }
+            sidebarLights(window).last?.performClick(nil)
+            await settle(.seconds(6)) {
+                Task.isCancelled || (exitedByGreen && !window.styleMask.contains(.fullScreen))
+            }
+        }
+        guard !Task.isCancelled else {
+            await exitFullScreenIfNeeded()
+            return
+        }
+        record(
+            "fullscreen escape: off still allows green button to exit full screen",
+            exitedByGreen && !window.styleMask.contains(.fullScreen),
+            "exited \(exitedByGreen) fullScreen \(window.styleMask.contains(.fullScreen))")
+
+        await enterFullScreenIfNeeded()
         defaults.set(true, forKey: WindowChrome.escExitsFullScreenKey)
         window.makeFirstResponder(tab.webView)
-        await settle(.seconds(2)) { window.firstResponder === tab.webView }
+        await settle(.seconds(2)) { Task.isCancelled || window.firstResponder === tab.webView }
+        guard !Task.isCancelled else {
+            await exitFullScreenIfNeeded()
+            return
+        }
         var exited = false
-        let exitObs = NotificationCenter.default.addObserver(
-            forName: NSWindow.didExitFullScreenNotification, object: window, queue: .main
-        ) { _ in MainActor.assumeIsolated { exited = true } }
-        sendEsc()
-        await settle(.seconds(6)) { exited && !window.styleMask.contains(.fullScreen) }
-        NotificationCenter.default.removeObserver(exitObs)
+        do {
+            let exitObs = NotificationCenter.default.addObserver(
+                forName: NSWindow.didExitFullScreenNotification, object: window, queue: .main
+            ) { _ in MainActor.assumeIsolated { exited = true } }
+            defer { NotificationCenter.default.removeObserver(exitObs) }
+            sendEsc()
+            await settle(.seconds(6)) {
+                Task.isCancelled || (exited && !window.styleMask.contains(.fullScreen))
+            }
+        }
         record(
             "fullscreen escape: on exits window full screen on Esc",
             exited && !window.styleMask.contains(.fullScreen),
