@@ -18,7 +18,7 @@ enum DragCursor {
         window?.disableCursorRects()
         monitor = NSEvent.addLocalMonitorForEvents(matching: [.leftMouseDragged, .mouseMoved, .leftMouseUp, .cursorUpdate]) { event in
             switch event.type {
-            case .leftMouseUp: DispatchQueue.main.async(execute: release)
+            case .leftMouseUp: DispatchQueue.main.async { release() }
             case .cursorUpdate:
                 claim()
                 return nil

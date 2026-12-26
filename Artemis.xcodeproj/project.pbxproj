@@ -168,6 +168,7 @@
 		D0C700270000000000000001 /* Exceptions for "Artemis" folder in "Artemis" target */ = {
 			isa = PBXFileSystemSynchronizedBuildFileExceptionSet;
 			membershipExceptions = (
+				Info.plist,
 				models/Intelligence.swift,
 				models/extensions/RuleListConverter.swift,
 			);

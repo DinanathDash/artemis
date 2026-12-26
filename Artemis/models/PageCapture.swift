@@ -23,9 +23,9 @@ struct PageGeometry {
 extension BrowserTab {
     static let captureWorld = WKContentWorld.world(name: "artemis-capture")
     /// the most pixels one capture holds; a longer page is drawn at a lower scale
-    static let capturePixelCap: CGFloat = 60_000_000
+    nonisolated static let capturePixelCap: CGFloat = 60_000_000
     /// the tallest piece of a page asked for as one PDF, in points: a PDF page ends at 14,400
-    static let captureStrip: CGFloat = 14_000
+    nonisolated static let captureStrip: CGFloat = 14_000
 
     func pageGeometry() async -> PageGeometry? {
         let read = try? await webView.evaluateJavaScript(

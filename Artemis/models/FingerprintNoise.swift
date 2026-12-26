@@ -22,7 +22,7 @@ enum FingerprintNoise {
     /// on, pages get system and web fonts but not the ones the user installed, and a process pool's
     /// first page skips WebKit's main-thread scan of every installed font
     static func hideInstalledFonts(from prefs: WKPreferences, _ hide: Bool = isEnabled) {
-        guard prefs.responds(to: Selector(("_setShouldAllowUserInstalledFonts:"))) else { return }
+        guard prefs.responds(to: #selector(WKPreferencesFontsSPI._setShouldAllowUserInstalledFonts(_:))) else { return }
         unsafeBitCast(prefs, to: WKPreferencesFontsSPI.self)._setShouldAllowUserInstalledFonts(!hide)
     }
 

@@ -661,7 +661,7 @@ private struct BrowserFan: View {
 
     var body: some View {
         var seen = Set<String>()
-        let icons = Array(browsers.map(\.bundleID).filter { seen.insert($0).inserted }.compactMap(Self.icon).prefix(4))
+        let icons = Array(browsers.map(\.bundleID).filter { seen.insert($0).inserted }.compactMap { Self.icon($0) }.prefix(4))
         ZStack {
             if icons.isEmpty {
                 Image(systemName: "tray.and.arrow.down")

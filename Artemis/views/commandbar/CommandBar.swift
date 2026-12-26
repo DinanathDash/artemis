@@ -880,13 +880,13 @@ struct CommandBar: View {
         var cursor = 0
         for range in item.ranges where range.upperBound <= characters.count {
             if range.lowerBound > cursor {
-                out = out + Text(String(characters[cursor..<range.lowerBound]))
+                out = Text("\(out)\(Text(String(characters[cursor..<range.lowerBound])))")
             }
-            out = out + Text(String(characters[range])).fontWeight(.semibold)
+            out = Text("\(out)\(Text(String(characters[range])).fontWeight(.semibold))")
             cursor = range.upperBound
         }
         if cursor < characters.count {
-            out = out + Text(String(characters[cursor...]))
+            out = Text("\(out)\(Text(String(characters[cursor...])))")
         }
         return out
     }

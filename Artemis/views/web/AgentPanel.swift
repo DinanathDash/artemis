@@ -295,7 +295,7 @@ private struct AgentConversation: View {
         let running = task.launched
         let alias = running?.model ?? model, chosenEffort = running?.effort ?? effort
         let id = task.model ?? UserDefaults.standard.string(forKey: AgentModel.seenKey + alias.rawValue)
-        let name = id.map(AgentModel.name) ?? alias.label
+        let name = id.map { AgentModel.name($0) } ?? alias.label
         let short = name.split(separator: " ", maxSplits: 1)
         let full = "Claude Code · \(name) · \(chosenEffort.label)"
         return Button { isChoosingEngine.toggle() } label: {

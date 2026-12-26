@@ -187,7 +187,7 @@ enum ShortcutCommand: String, CaseIterable, Identifiable {
 
     var title: String { spec.title }
     var group: Group { spec.group }
-    var standard: KeyCombo? { spec.standard.flatMap(KeyCombo.init) }
+    var standard: KeyCombo? { spec.standard.flatMap { KeyCombo($0) } }
 
     /// the second key the same menu command answers to, shown in its row
     var alternate: ShortcutCommand? {
@@ -288,7 +288,7 @@ final class Shortcuts {
 
     static var fixed: [Fixed] {
         func row(_ title: String, _ group: ShortcutCommand.Group, _ keys: String...) -> Fixed {
-            Fixed(title: title, group: group, keys: keys.compactMap(KeyCombo.init))
+            Fixed(title: title, group: group, keys: keys.compactMap { KeyCombo($0) })
         }
         func digits(_ title: String, _ group: ShortcutCommand.Group, _ prefix: String, _ count: Int) -> Fixed {
             Fixed(title: title, group: group, keys: (1...count).compactMap { KeyCombo("\(prefix)\($0)") })

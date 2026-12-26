@@ -128,7 +128,8 @@ final class HistoryMenuAnchorView: NSView {
         monitor = window == nil ? nil : NSEvent.addLocalMonitorForEvents(
             matching: [.leftMouseDown, .leftMouseUp, .rightMouseDown]
         ) { [weak self] event in
-            MainActor.assumeIsolated { self?.handle(event) ?? event }
+            let swallowed = MainActor.assumeIsolated { self?.handle(event) == nil }
+            return swallowed ? nil : event
         }
     }
 

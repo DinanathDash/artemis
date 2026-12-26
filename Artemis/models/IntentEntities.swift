@@ -293,7 +293,7 @@ enum SpotlightIndex {
         for (id, entity, entry) in entries {
             now[id] = entry
             guard old[id] != entry else { continue }
-            let item = await CSSearchableItem(appEntity: entity)
+            let item = CSSearchableItem(appEntity: entity)
             item.domainIdentifier = entry.domain
             items.append(item)
         }

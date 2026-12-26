@@ -100,7 +100,7 @@ enum PageTranslation {
         guard webView.responds(to: NSSelectorFromString("_frames:")) else { return nil }
         return await withCheckedContinuation { done in
             unsafeBitCast(webView, to: WKWebViewFramesSPI.self)._frames { node in
-                done.resume(returning: node.map(FrameNode.init))
+                done.resume(returning: node.map { FrameNode($0) })
             }
         }
     }
@@ -112,7 +112,7 @@ enum PageTranslation {
         init(_ node: AnyObject) {
             let spi = unsafeBitCast(node, to: WKFrameTreeNodeSPI.self)
             info = spi.info
-            children = spi.childFrames.map(FrameNode.init)
+            children = spi.childFrames.map { FrameNode($0) }
         }
     }
 

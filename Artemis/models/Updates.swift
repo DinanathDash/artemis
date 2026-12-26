@@ -76,7 +76,7 @@ final class Updates: NSObject {
     nonisolated static let buildChannel = (Bundle.main.object(forInfoDictionaryKey: "ArtemisChannel") as? String)
         .flatMap { ["release", "beta", "nightly"].contains($0) ? $0 : nil }
     /// the commit this was built from, without deploy.sh's "-dirty"
-    static let buildCommit: String? = {
+    nonisolated static let buildCommit: String? = {
         let hex = (Bundle.main.object(forInfoDictionaryKey: "ArtemisGitSHA") as? String ?? "")
             .prefix { "0123456789abcdef".contains($0) }
         return hex.count >= 7 ? String(hex) : nil
@@ -273,7 +273,7 @@ final class Updates: NSObject {
     }
 }
 
-extension Updates: @preconcurrency SPUUpdaterDelegate {
+extension Updates: SPUUpdaterDelegate {
     func allowedChannels(for updater: SPUUpdater) -> Set<String> {
         switch UserDefaults.standard.string(forKey: Self.channelKey) {
         case "nightly": ["beta", "nightly"]
@@ -299,7 +299,7 @@ extension Updates: @preconcurrency SPUUpdaterDelegate {
     }
 }
 
-extension Updates: @preconcurrency SPUUserDriver {
+extension Updates: SPUUserDriver {
     func show(_ request: SPUUpdatePermissionRequest, reply: @escaping (SUUpdatePermissionResponse) -> Void) {
         reply(SUUpdatePermissionResponse(automaticUpdateChecks: true, sendSystemProfile: false))
     }

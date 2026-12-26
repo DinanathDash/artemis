@@ -369,6 +369,7 @@ struct Sidebar: View, Equatable {
         .overlay { Live { dragOverlay }.environment(\.layoutDirection, .leftToRight) }
         .onAppear {
             // each step re-posts the pointer, so the drop line follows the rows scrolling under it
+            let scroll = scroll, drag = drag
             drag.onMove = { [weak scroll, weak drag] point in
                 scroll?.follow(point) { if let drag { drag.location = drag.location } }
             }

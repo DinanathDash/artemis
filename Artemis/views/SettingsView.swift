@@ -48,12 +48,11 @@ nonisolated enum SettingsPane: Hashable, CaseIterable, Identifiable, RawRepresen
     /// the sidebar's sections: the store is followed by a page for each installed add-on
     /// the sidebar's rows, a section each
     @MainActor static var groups: [[SettingsPane]] {
-        var groups: [[SettingsPane]] = [
+        [
             [.general, .about, .appearance, .profiles, .privacy],
             [.sidebar, .tabs, .links, .search, .media, .shortcuts, .extensions],
             [.addons] + Addons.ID.offered.map(SettingsPane.addon).filter(\.isListed),
         ]
-        return groups
     }
 
     /// an add-on's page is listed while the add-on is installed

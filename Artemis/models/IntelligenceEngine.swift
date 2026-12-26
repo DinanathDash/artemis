@@ -138,7 +138,8 @@ nonisolated struct IntelligenceEngine: Codable, Identifiable, Hashable, Sendable
                 step += 1
             }
         }
-        Self.refused.withLock { $0[id] = step }
+        let finalStep = step
+        Self.refused.withLock { $0[id] = finalStep }
         var answer = Substring(try JSONDecoder().decode(Reply.self, from: data!).choices.first?.message.content ?? "")
         // a reasoning model's thoughts come first, and a chat model may fence the object
         if let thoughts = answer.range(of: "</think>") { answer = answer[thoughts.upperBound...] }

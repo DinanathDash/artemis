@@ -168,7 +168,7 @@ final class DownloadItem: NSObject, Identifiable {
     private static let agentPartials = AppStorageLocation.directory.appendingPathComponent("Agent downloads", isDirectory: true)
 
     /// `url`, or a numbered sibling of it: never a name anything, even a dangling link, already has
-    static func uniqueURL(for url: URL) -> URL {
+    nonisolated static func uniqueURL(for url: URL) -> URL {
         var candidate = url
         let base = url.deletingPathExtension().lastPathComponent
         let ext = url.pathExtension
@@ -208,7 +208,7 @@ extension DownloadItem: WKDownloadDelegate {
     /// one path component, shown as it is on one line: no separators, no bidi controls, which can show
     /// `gpj.command` as `dnammoc.jpg`, no line breaks pushing the extension off the label, no leading dot
     static func plainName(_ name: String) -> String {
-        let shown = name.unicodeScalars.filter(isShown).map { $0 == "/" || $0 == ":" ? "_" : $0 }
+        let shown = name.unicodeScalars.filter { isShown($0) }.map { $0 == "/" || $0 == ":" ? "_" : $0 }
         let plain = String(String.UnicodeScalarView(shown)).drop { $0 == "." }
         return plain.isEmpty ? "Download" : String(plain)
     }

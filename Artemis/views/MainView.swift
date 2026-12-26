@@ -1300,10 +1300,11 @@ final class CommandBarHost: NSHostingView<CommandBarRoot> {
 
     func holdEarlyKeys() {
         keyMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] event in
-            MainActor.assumeIsolated {
-                guard let self else { return event }
-                return self.route(event)
+            let swallowed = MainActor.assumeIsolated {
+                guard let self else { return false }
+                return self.route(event) == nil
             }
+            return swallowed ? nil : event
         }
     }
 

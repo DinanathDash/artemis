@@ -374,7 +374,7 @@ final class MiniPlayer {
 
     /// see `WKWebViewOcclusionSPI`
     private func setOcclusionDetection(_ enabled: Bool, on webView: WKWebView) {
-        guard webView.responds(to: Selector(("_setWindowOcclusionDetectionEnabled:")))
+        guard webView.responds(to: #selector(WKWebViewOcclusionSPI._setWindowOcclusionDetectionEnabled(_:)))
         else { return }
         unsafeBitCast(webView, to: WKWebViewOcclusionSPI.self)
             ._setWindowOcclusionDetectionEnabled(enabled)
@@ -789,7 +789,7 @@ final class MiniPlayer {
     /// shows a frame from before the isolation
     private func afterPresentation(_ done: @escaping () -> Void) {
         guard let webView,
-            webView.responds(to: Selector(("_doAfterNextPresentationUpdate:")))
+            webView.responds(to: #selector(WKWebViewPresentationSPI._doAfterNextPresentationUpdate(_:)))
         else { return done() }
         unsafeBitCast(webView, to: WKWebViewPresentationSPI.self)._doAfterNextPresentationUpdate(done)
     }

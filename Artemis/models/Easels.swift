@@ -29,7 +29,7 @@ final class EaselPages: NSObject, WKURLSchemeHandler, EaselHost {
     /// nil for an incognito page, which opens no easel
     private static func folder(of tab: BrowserTab) -> URL? {
         guard !tab.isPrivate else { return nil }
-        return BrowserCore.shared.profile(ProfileStore.proxyProfile(of: tab.dataStore)).map(folder)
+        return BrowserCore.shared.profile(ProfileStore.proxyProfile(of: tab.dataStore)).map { folder(of: $0) }
     }
 
     /// true when `action` may load an easel: the tab's own load, reload or history, never a page's link or frame
@@ -216,7 +216,7 @@ final class EaselPages: NSObject, WKURLSchemeHandler, EaselHost {
             task.didReceive(Data())
             return task.didFinish()
         }
-        let name = (webView.navigationDelegate as? BrowserTab).flatMap(Self.folder).flatMap { folder in
+        let name = (webView.navigationDelegate as? BrowserTab).flatMap { Self.folder(of: $0) }.flatMap { folder in
             Addons.easels?.easels(in: folder).first { $0.id == Self.id(of: url) }?.name
         }
         let note = name != nil ? "" : Addons.easels == nil ? "Add Easels in Settings to open this easel." : "This easel isn't on this Mac."

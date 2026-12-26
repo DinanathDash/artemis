@@ -14,8 +14,9 @@ enum SearchSuggest {
 
     /// sent through `profile`'s extension proxy, the way its pages are
     static func suggestions(
-        for query: String, profile: Profile.ID, engine: SearchEngine = .current, limit: Int = 3
+        for query: String, profile: Profile.ID, engine: SearchEngine? = nil, limit: Int = 3
     ) async -> [String] {
+        let engine = engine ?? .current
         let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
         guard isEnabled, trimmed.count >= 2, let url = url(for: trimmed, engine: engine)
         else { return [] }

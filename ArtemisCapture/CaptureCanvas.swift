@@ -355,7 +355,7 @@ final class CaptureCanvas: NSView, NSTextFieldDelegate {
         withObservationTracking {
             _ = (document.revision, editor.selection, editor.outline, editor.picked, editor.tool)
         } onChange: { [weak self] in
-            Task { @MainActor in
+            Task { @MainActor [weak self] in
                 self?.refresh()
                 self?.track()
             }

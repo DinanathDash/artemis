@@ -9,8 +9,8 @@ import AppKit
 /// keeps every file picker at normal dialog proportions.
 @MainActor
 enum FilePanel {
-    static let openSizeKey = "NSNavPanelExpandedSizeForOpenMode"
-    static let saveSizeKey = "NSNavPanelExpandedSizeForSaveMode"
+    nonisolated static let openSizeKey = "NSNavPanelExpandedSizeForOpenMode"
+    nonisolated static let saveSizeKey = "NSNavPanelExpandedSizeForSaveMode"
     static let defaultExpandedSize = NSSize(width: 880, height: 448)
     static let maxExpandedWidth: CGFloat = 1200
     static let maxExpandedHeight: CGFloat = 760

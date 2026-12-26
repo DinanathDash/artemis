@@ -151,7 +151,7 @@ private static let headerRulesID = "artemis.chrome-disguise."
 /// `modify-headers` rules act only where `_activeContentRuleListActionPatterns` names this list
 static let headerRules = Task<WKContentRuleList?, Never> { @MainActor in
     guard let store = WKContentRuleListStore.default() else { return nil }
-    for id in (try? await store.availableIdentifiers()) ?? [] where id.hasPrefix("artemis.chrome-disguise.") && id != headerRulesID {
+    for id in await store.availableIdentifiers() ?? [] where id.hasPrefix("artemis.chrome-disguise.") && id != headerRulesID {
         try? await store.removeContentRuleList(forIdentifier: id)
     }
     if let list = try? await store.contentRuleList(forIdentifier: headerRulesID) { return list }

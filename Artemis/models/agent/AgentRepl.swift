@@ -2,7 +2,7 @@
 // Copyright (c) 2026 Fin. Additional terms under GPL section 7 apply: see LICENSE-ADDITIONAL-TERMS.
 
 import Foundation
-import JavaScriptCore
+@preconcurrency import JavaScriptCore
 import Network
 import os
 

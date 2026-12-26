@@ -279,13 +279,14 @@ extension BrowserTab {
                 return command.resumeExecution(withResult: Scripting.fail(
                     command, "Artemis filled a saved password, code or card in this tab for an agent, so AppleScript runs no JavaScript here."))
             }
-            webView.evaluateJavaScript(source) { result, error in
-                if let error = error as NSError? {
-                    command.scriptErrorNumber = errAEEventFailed
-                    command.scriptErrorString =
-                        error.userInfo["WKJavaScriptExceptionMessage"] as? String ?? error.localizedDescription
-                }
+            do {
+                let result = try await webView.evaluateJavaScript(source)
                 command.resumeExecution(withResult: Scripting.descriptor(result))
+            } catch let error as NSError {
+                command.scriptErrorNumber = errAEEventFailed
+                command.scriptErrorString =
+                    error.userInfo["WKJavaScriptExceptionMessage"] as? String ?? error.localizedDescription
+                command.resumeExecution(withResult: Scripting.descriptor(nil))
             }
         }
         return nil

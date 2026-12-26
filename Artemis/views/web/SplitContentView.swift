@@ -489,7 +489,7 @@ struct SplitDivider: NSViewRepresentable {
         override func viewDidMoveToWindow() {
             super.viewDidMoveToWindow()
             monitor.map(NSEvent.removeMonitor)
-            monitor = window.map { window in
+            monitor = window.flatMap { window in
                 NSEvent.addLocalMonitorForEvents(matching: .mouseMoved) { [weak self, weak window] event in
                     guard let self, let window, event.window === window,
                         BrowserWindows.shared.manager(for: window)?.hasPointerLock != true

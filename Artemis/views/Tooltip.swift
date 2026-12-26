@@ -449,7 +449,12 @@ private final class TooltipPresenter {
     nonisolated(unsafe) private var panel: NSPanel?
 
     deinit {
-        panel?.orderOut(nil)
+        if Thread.isMainThread {
+            MainActor.assumeIsolated { panel?.orderOut(nil) }
+        } else {
+            let panel = panel
+            Task { @MainActor in panel?.orderOut(nil) }
+        }
     }
 
     /// one hosting view for the life of the panel: the bubble follows the pointer,

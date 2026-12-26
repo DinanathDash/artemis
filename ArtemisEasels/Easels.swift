@@ -26,7 +26,7 @@ final class Easels: ArtemisAddon, EaselService {
     }
 
     func canvas(_ id: String, in folder: URL) -> NSView? {
-        EaselDocument.open(id, in: folder).map(EaselCanvas.init)
+        EaselDocument.open(id, in: folder).map { EaselCanvas($0) }
     }
 
     func addLink(_ url: URL, to id: String, in folder: URL) -> Bool {

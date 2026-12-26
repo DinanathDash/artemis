@@ -530,7 +530,7 @@ private struct DevPhonePanel: View {
         .frame(width: 220)
         .onChange(of: url, initial: true) {
             link = DevMode.lanURL(for: url, address: DevMode.lanAddress)?.absoluteString
-            code = link.flatMap(DevMode.code)
+            code = link.flatMap { DevMode.code($0) }
         }
         .task(id: copied) {
             guard copied else { return }

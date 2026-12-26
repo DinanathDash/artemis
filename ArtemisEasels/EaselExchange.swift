@@ -15,7 +15,7 @@ extension EaselCanvas {
         let urls = board.readObjects(forClasses: [NSURL.self]) as? [URL] ?? []
         let pictures = urls.filter { $0.isFileURL && UTType(filenameExtension: $0.pathExtension)?.conforms(to: .image) == true }
         if !pictures.isEmpty { return addPictures(from: pictures, at: point) }
-        if let data = [NSPasteboard.PasteboardType.png, .tiff].lazy.compactMap { board.data(forType: $0) }.first {
+        if let data = [NSPasteboard.PasteboardType.png, .tiff].lazy.compactMap({ board.data(forType: $0) }).first {
             let assets = easel.assets
             land(at: point) { EaselDocument.store(data, in: assets).map { [$0] } ?? [] }
             return true

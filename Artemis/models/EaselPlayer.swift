@@ -8,7 +8,7 @@ import WebKit
 /// with no window, download, permission or channel to the app
 final class EaselPlayer: WKWebView, WKNavigationDelegate, WKUIDelegate {
     /// watch page → embed page, rebuilt from the video's id alone
-    static var trusted: [(URL) -> URL?] = [EaselPlayer.youtube, EaselPlayer.vimeo]
+    static var trusted: [(URL) -> URL?] = [{ EaselPlayer.youtube($0) }, { EaselPlayer.vimeo($0) }]
 
     static func embed(for url: URL) -> URL? { trusted.lazy.compactMap { $0(url) }.first }
 
@@ -59,7 +59,7 @@ final class EaselPlayer: WKWebView, WKNavigationDelegate, WKUIDelegate {
         configuration.preferences.isElementFullscreenEnabled = false
         // WebRTC skips the profile's proxy
         configuration.preferences.setSPIValue(false, forKey: "peerConnectionEnabled")
-        if configuration.preferences.responds(to: Selector(("_setAllowsPictureInPictureMediaPlayback:"))) {
+        if configuration.preferences.responds(to: #selector(WKPreferencesPiPSPI._setAllowsPictureInPictureMediaPlayback(_:))) {
             unsafeBitCast(configuration.preferences, to: WKPreferencesPiPSPI.self)._setAllowsPictureInPictureMediaPlayback(false)
         }
         ContentBlocker.shared.addRules(to: configuration.userContentController)

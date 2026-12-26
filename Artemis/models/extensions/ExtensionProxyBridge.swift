@@ -92,10 +92,10 @@ final class ExtensionProxyBridge {
         let (center, locked, unlocked) = Self.lockSignals
         center.addObserver(
             forName: locked, object: nil, queue: .main
-        ) { [weak self] _ in Task { @MainActor in self?.screenIsLocked = true } }
+        ) { [weak self] _ in Task { @MainActor [weak self] in self?.screenIsLocked = true } }
         center.addObserver(
             forName: unlocked, object: nil, queue: .main
-        ) { [weak self] _ in Task { @MainActor in self?.screenIsLocked = false } }
+        ) { [weak self] _ in Task { @MainActor [weak self] in self?.screenIsLocked = false } }
     }
 
     #if ARTEMIS_LAB

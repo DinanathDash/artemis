@@ -70,7 +70,7 @@ final class ExtensionSocket: NSObject, URLSessionWebSocketDelegate {
 
     private func receive() {
         task?.receive { [weak self] result in
-            Task { @MainActor in
+            Task { @MainActor [weak self] in
                 guard let self, case .success(let message) = result else { return }
                 switch message {
                 case .string(let text): self.tell(["socket": "message", "text": text])

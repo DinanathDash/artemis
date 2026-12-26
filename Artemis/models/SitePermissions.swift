@@ -157,7 +157,7 @@ final class SitePermissionStore {
 
     /// `scheme://host[:port]`, the key a decision is stored under; a default port
     /// (or WebKit's 0 for none) is left off
-    nonisolated static func originString(_ origin: WKSecurityOrigin) -> String {
+    static func originString(_ origin: WKSecurityOrigin) -> String {
         var text = "\(origin.protocol)://\(origin.host)"
         let isDefaultPort =
             origin.port == 0 || (origin.protocol == "https" && origin.port == 443)

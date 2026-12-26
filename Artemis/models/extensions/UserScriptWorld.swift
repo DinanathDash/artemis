@@ -332,11 +332,11 @@ final class UserScriptWorld: NSObject, WKScriptMessageHandlerWithReply {
     private func deliver(_ event: [String: Any], from page: WKWebView? = nil, waking: Bool = true) async -> Bool {
         let away = { page.map(Self.lockedAway) == true }
         if listeners.isEmpty, waking, !away() {
-            context?.loadBackgroundContent { _ in }
+            try? await context?.loadBackgroundContent()
             for _ in 0..<100 where listeners.isEmpty { try? await Task.sleep(for: .milliseconds(50)) }
         }
         guard !away() else { return false }
-        for port in listeners { port.sendMessage(event, completionHandler: nil) }
+        for port in listeners { try? await port.sendMessage(event) }
         return !listeners.isEmpty
     }
 

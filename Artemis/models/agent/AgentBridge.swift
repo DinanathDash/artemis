@@ -246,7 +246,7 @@ final class AgentBridge {
     private static let approvedKey = "agentsApproved"
     private static let untilKey = "agentsApprovedUntil"
     /// the single Advanced switch's profiles, read once into `AgentPower.storageKey`
-    static let advancedKey = "agentsAdvancedProfiles"
+    nonisolated static let advancedKey = "agentsAdvancedProfiles"
     static let advancedTools = Set(AgentPower.tools.keys)
     /// arguments of other tools that only outside agents get, with their power on
     static let advancedArguments = Set(AgentPower.arguments.keys)
@@ -1681,12 +1681,13 @@ final class AgentBridge {
     /// the call's answer with them, until the user answers it
     private static func page(
         _ tab: BrowserTab, _ call: String, _ arguments: [String: Any] = [:], in frame: WKFrameInfo? = nil,
-        world: WKContentWorld = AgentPage.current
+        world: WKContentWorld? = nil
     ) async throws -> String {
+        let world = world ?? AgentPage.current
         let source = world == .page ? call : AgentPage.library + call
         let latch = Latch()
         return try await withCheckedThrowingContinuation { (reply: CheckedContinuation<String, Error>) in
-            func finish(_ result: Result<String, Error>) {
+            @MainActor func finish(_ result: Result<String, Error>) {
                 guard !latch.isSet else { return }
                 latch.isSet = true
                 reply.resume(with: result)

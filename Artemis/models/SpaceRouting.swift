@@ -5,7 +5,7 @@ import SwiftUI
 
 /// which space a site opens in. the pattern is matched with host and path kept
 /// apart, so a `*` in the host never swallows a slash
-struct RoutingRule: Codable, Identifiable, Equatable {
+nonisolated struct RoutingRule: Codable, Identifiable, Equatable {
     var id: UUID
     /// glob over `host/path`, e.g. `*.github.com` or `mail.google.com/u/1/*`
     var pattern: String
@@ -60,7 +60,7 @@ struct RoutingRule: Codable, Identifiable, Equatable {
 
 /// a drafted rule, with the example urls offered for it and the verdict of
 /// checking them against the pattern
-struct RoutingProposal {
+nonisolated struct RoutingProposal {
     /// who wrote it: the on-device model, or the plain reading of the sentence
     /// that runs when the model is unavailable
     enum Source { case model, sentence }

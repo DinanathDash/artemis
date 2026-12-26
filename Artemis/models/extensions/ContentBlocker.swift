@@ -541,7 +541,7 @@ final class ContentBlocker {
         let priority: TaskPriority = reloadTabs ? .userInitiated : .utility
         var compiled: [WKContentRuleList] = []
         var converted = FilterConverter.Result()
-        let stored = Set((try? await WKContentRuleListStore.default()?.availableIdentifiers()) ?? [])
+        let stored = Set(await WKContentRuleListStore.default()?.availableIdentifiers() ?? [])
         for kind in BlockingKind.allCases {
             guard let part = sources[kind] else { continue }
             let before = compiled.count
@@ -719,7 +719,7 @@ final class ContentBlocker {
     /// removed; a kind left out keeps its newest, so a site switching it back on compiles nothing
     private func pruneStaleCompiledLists(keeping identifiers: Set<String>, of kinds: Set<BlockingKind>) async {
         guard let store = WKContentRuleListStore.default() else { return }
-        let existing = (try? await store.availableIdentifiers()) ?? []
+        let existing = await store.availableIdentifiers() ?? []
         for identifier in existing
         where kinds.contains(where: { identifier.hasPrefix(Self.prefix($0)) }) && !identifiers.contains(identifier) {
             try? await store.removeContentRuleList(forIdentifier: identifier)

@@ -40,7 +40,7 @@ enum ICloudMail {
             json["hsaChallengeRequired"] as? Bool != true,
             let info = json["dsInfo"] as? [String: Any],
             let dsid = info["dsid"] as? String ?? (info["dsid"] as? NSNumber)?.stringValue,
-            !dsid.isEmpty, dsid.allSatisfy { $0.isASCII && $0.isNumber },
+            !dsid.isEmpty, dsid.allSatisfy({ $0.isASCII && $0.isNumber }),
             let services = json["webservices"] as? [String: Any],
             let gateway = ((services["mccgateway"] as? [String: Any])?["url"] as? String).flatMap(URL.init(string:)),
             gateway.scheme == "https",

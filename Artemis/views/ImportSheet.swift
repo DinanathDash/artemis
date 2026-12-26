@@ -513,7 +513,7 @@ struct ImportSheet: View {
 
     private func lines(_ landed: [ImportModel.Line]) -> some View {
         VStack(alignment: .leading, spacing: 4) {
-            ForEach(Array(landed.map(Self.look).enumerated()), id: \.offset) { _, look in
+            ForEach(Array(landed.map { Self.look($0) }.enumerated()), id: \.offset) { _, look in
                 HStack(alignment: .top, spacing: 8) {
                     Image(systemName: look.symbol)
                         .font(.caption.weight(.semibold))

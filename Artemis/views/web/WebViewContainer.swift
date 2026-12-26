@@ -284,7 +284,7 @@ final class WebHostView: NSView {
             !(window.firstResponder is NSText && BrowserWindows.shared.manager(for: window)?.isCommandBarVisible == true),
             let webView = page
         else { return }
-        if let canvas = tab.flatMap(EaselPages.canvas(over:)) {
+        if let canvas = tab.flatMap({ EaselPages.canvas(over: $0) }) {
             if tab === BrowserWindows.shared.manager(for: window)?.displayedContentTab,
                 (window.firstResponder as? NSView)?.isDescendant(of: canvas) != true
             {

@@ -129,7 +129,7 @@ struct UrlField: View {
     /// plain http, or https through a certificate exception, off this machine and its local network,
     /// judged on the origin the pill names
     static func warnsNotSecure(_ tab: BrowserTab?) -> Bool {
-        guard let tab, let url = pageOrOpener(tab).map(origin),
+        guard let tab, let url = pageOrOpener(tab).map({ origin($0) }),
             !URLInput.isLocal(url.host()?.lowercased() ?? "")
         else { return false }
         return url.scheme == "http" || url.scheme == "https" && url == tab.url && !tab.isSecure

@@ -65,7 +65,7 @@ extension ExtensionAPIBridge {
             return ["sites": top.map { ["url": $0.url.absoluteString, "title": $0.title] }]
 
         case "sessions.recent":
-            guard ExtensionData.declares("sessions", context), let manager else { return ["sessions": []] }
+            guard ExtensionData.declares("sessions", context), manager != nil else { return ["sessions": []] }
             let limit = max(0, message["maxResults"] as? Int ?? 25)
             return ["sessions": closedTabs.prefix(limit).map { closed in
                 ["lastModified": Int(closed.closedAt.timeIntervalSince1970),

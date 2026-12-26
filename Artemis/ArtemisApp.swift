@@ -982,7 +982,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     private static func menus(in menu: NSMenu) -> [NSMenu] {
-        [menu] + menu.items.compactMap(\.submenu).flatMap(menus(in:))
+        [menu] + menu.items.compactMap(\.submenu).flatMap { menus(in: $0) }
     }
 
     /// a page handed off from another device opens in a tab, not a Scout window
@@ -1003,7 +1003,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     func application(_ application: NSApplication, open urls: [URL]) {
         // an app's launcher opens the app, a Boost asks to import, other files get tabs, all in one window;
         // a web link gets a Scout window
-        let boosts = urls.filter(BoostFile.claims)
+        let boosts = urls.filter { BoostFile.claims($0) }
         let files = urls.filter { $0.isFileURL && !boosts.contains($0) && !WebApps.shared.open(launcher: $0) }
         if !files.isEmpty {
             Task {

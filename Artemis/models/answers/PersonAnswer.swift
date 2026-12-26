@@ -35,7 +35,9 @@ enum PersonAnswer {
         } else if let frame = frames.first(where: { asked.hasPrefix($0.opener) && asked.hasSuffix($0.closer) && asked.count > $0.opener.count + $0.closer.count }) {
             found = (asked.dropFirst(frame.opener.count).dropLast(frame.closer.count), frame.ask)
         }
-        guard var (name, ask) = found else { return nil }
+        guard let found else { return nil }
+        var name = found.name
+        let ask = found.ask
         for tail in [" now", " today", " when he died", " when she died", " when they died"] where name.hasSuffix(tail) { name = name.dropLast(tail.count) }
         let words = name.split(separator: " ")
         // one word before `'s birthday` is as often mum's

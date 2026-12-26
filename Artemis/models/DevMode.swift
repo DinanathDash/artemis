@@ -123,7 +123,7 @@ final class DevMode: NSObject, WKScriptMessageHandler {
         if !on, tab.devOpen != nil { tab.devOpen = nil }
     }
 
-    private static func markAll() { BrowserWindows.shared.allManagers.flatMap(\.allTabs).forEach(mark) }
+    private static func markAll() { BrowserWindows.shared.allManagers.flatMap(\.allTabs).forEach { mark($0) } }
 
     /// flips developer mode for the page's host and reloads it, since a document keeps the scripts it started with
     static func toggle(for tab: BrowserTab) {
@@ -162,7 +162,7 @@ final class DevMode: NSObject, WKScriptMessageHandler {
     /// the Settings switch moved; off, no host keeps its scripts and no page its width or log
     static func enabledChanged() {
         if !isEnabled {
-            armed.keys.forEach(disarm)
+            armed.keys.forEach { disarm($0) }
             BrowserWindows.shared.allManagers.flatMap(\.allTabs).forEach { $0.endDeveloperState() }
         }
         markAll()

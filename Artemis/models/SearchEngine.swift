@@ -62,7 +62,7 @@ enum SearchEngine: Hashable, CaseIterable, Identifiable, RawRepresentable {
     /// the app-wide choice, which is the default profile's; DuckDuckGo until one is made
     static var stored: SearchEngine {
         let raw = UserDefaults.standard.string(forKey: storageKey)
-        return raw.flatMap(SearchEngine.init) ?? .duckduckgo
+        return raw.flatMap { SearchEngine(rawValue: $0) } ?? .duckduckgo
     }
 
     var label: String {

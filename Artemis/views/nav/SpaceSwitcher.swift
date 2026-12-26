@@ -82,9 +82,10 @@ struct SpaceSwitcher: View {
         .onHover { if !$0 { hovered = nil } }
         .onAppear {
             guard tabManager.kind == .main, flagsMonitor == nil else { return }
+            let manager = tabManager
             flagsMonitor = NSEvent.addLocalMonitorForEvents(matching: .flagsChanged) {
-                [weak tabManager] event in
-                guard let tabManager else { return event }
+                [weak manager] event in
+                guard let tabManager = manager else { return event }
                 let next = !tabManager.hasPointerLock
                     && BrowserWindows.shared.manager(for: event.window) === tabManager
                     && event.modifierFlags.intersection([.shift, .control, .option, .command]) == .control

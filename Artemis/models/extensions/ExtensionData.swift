@@ -5,7 +5,7 @@ import WebKit
 
 /// the browser-data namespaces' matching, shapes, website data and user-script files, which
 /// the bridge uses to answer from its profiles
-nonisolated enum ExtensionData {
+enum ExtensionData {
     /// WebKit drops the permission keys it doesn't implement, so the manifest is the record. only
     /// required ones count: nothing grants an optional one WebKit doesn't know
     static func declares(_ permission: String, _ context: WKWebExtensionContext) -> Bool {
@@ -16,7 +16,7 @@ nonisolated enum ExtensionData {
 
     /// Chrome's history.search: every word in the url or title, within the time
     /// range (the last 24 hours unless given), newest first; a `url` matches exactly
-    static func history(_ entries: [HistoryEntry], matching query: [String: Any]) -> [HistoryEntry] {
+    nonisolated static func history(_ entries: [HistoryEntry], matching query: [String: Any]) -> [HistoryEntry] {
         let date = { (key: String) in (query[key] as? Double).map { Date(timeIntervalSince1970: $0 / 1000) } }
         if let url = query["url"] as? String {
             return entries.filter { $0.url.absoluteString == url }
@@ -35,13 +35,13 @@ nonisolated enum ExtensionData {
             .prefix(limit).map { $0 }
     }
 
-    static func item(_ entry: HistoryEntry) -> [String: Any] {
+    nonisolated static func item(_ entry: HistoryEntry) -> [String: Any] {
         ["url": entry.url.absoluteString, "title": entry.title,
          "lastVisitTime": entry.lastVisited.timeIntervalSince1970 * 1000,
          "visitCount": entry.visitCount, "typedCount": entry.typedCount]
     }
 
-    static func sessionTab(id: String, url: URL, title: String, pinned: Bool) -> [String: Any] {
+    nonisolated static func sessionTab(id: String, url: URL, title: String, pinned: Bool) -> [String: Any] {
         ["sessionId": id, "url": url.absoluteString, "title": title, "index": -1, "windowId": -1,
          "active": false, "pinned": pinned, "highlighted": false, "incognito": false,
          "selected": false, "discarded": false, "autoDiscardable": true, "groupId": -1]
@@ -50,7 +50,7 @@ nonisolated enum ExtensionData {
     // MARK: - Browsing data
 
     /// passwords and form data stay: the vault is the user's, not an extension's to wipe
-    static let dataTypes: [String: [String]] = [
+    nonisolated static let dataTypes: [String: [String]] = [
         "appcache": [WKWebsiteDataTypeOfflineWebApplicationCache],
         "cache": [WKWebsiteDataTypeDiskCache, WKWebsiteDataTypeMemoryCache, WKWebsiteDataTypeFetchCache],
         "cacheStorage": [WKWebsiteDataTypeFetchCache],

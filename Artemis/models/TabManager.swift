@@ -485,9 +485,10 @@ final class TabManager {
     /// later window attaches to the core that is already running, choosing only
     /// which space it opens on.
     init(
-        core: BrowserCore = .shared, kind: WindowKind = .main, startingOn space: Space.ID? = nil,
+        core: BrowserCore? = nil, kind: WindowKind = .main, startingOn space: Space.ID? = nil,
         local: Bool = false, template: Space? = nil
     ) {
+        let core = core ?? .shared
         self.core = core
         self.kind = kind
         self.isLocal = local
@@ -525,14 +526,14 @@ final class TabManager {
         let sessionUnreadable =
             session == nil && FileManager.default.fileExists(atPath: SessionStore.fileURL.path)
             || FileManager.default.fileExists(atPath: SessionStore.fileURL.appendingPathExtension("unreadable").path)
-        let loadedProfiles = session.map { $0.profiles.map(Self.makeProfile(from:)) }
+        let loadedProfiles = session.map { $0.profiles.map { Self.makeProfile(from: $0) } }
             ?? [Self.makeProfile(from: .makeDefault())]
         #if ARTEMIS_LAB
             Bench.mark("TabManager: profiles made")
         #endif
         let loadedSpaces: [Space]
         if let loaded = session?.spaces, !loaded.isEmpty {
-            loadedSpaces = loaded.map(Self.makeSpace(from:))
+            loadedSpaces = loaded.map { Self.makeSpace(from: $0) }
         } else {
             let first = Space(
                 name: "Personal", icon: "circle.fill",
@@ -2283,7 +2284,7 @@ final class TabManager {
     private func spaceHosts(_ space: Space) -> Set<String> {
         guard !SpaceLock.shared.isLocked(space) else { return [] }
         return Set(space.tabs.compactMap { tab in
-            (tab.url ?? tab.lastAttemptedURL ?? tab.pinnedURL).flatMap(Self.baseDomain)
+            (tab.url ?? tab.lastAttemptedURL ?? tab.pinnedURL).flatMap { Self.baseDomain(of: $0) }
         })
     }
 
@@ -4680,7 +4681,7 @@ final class TabManager {
     /// backup restore has written it, in every browser window
     func reloadFromDisk() {
         guard let session = SessionStore.load(), !session.spaces.isEmpty else { return }
-        let rebuilt = session.spaces.map(Self.makeSpace(from:))
+        let rebuilt = session.spaces.map { Self.makeSpace(from: $0) }
         let old = spaces.flatMap(\.tabs) + core.allEssentials
         if let shown = miniPlayer.tab, old.contains(where: { $0 === shown }) { miniPlayer.dismiss() }
         // a close's teardown, less TabStateStore.remove: a restored tab can carry the same id
@@ -4691,7 +4692,7 @@ final class TabManager {
             tab.stopLoading()
         }
 
-        profiles = session.profiles.map(Self.makeProfile(from:))
+        profiles = session.profiles.map { Self.makeProfile(from: $0) }
         spaces = rebuilt
         selectedSpaceID = session.selectedSpaceID.flatMap { id in
             rebuilt.contains { $0.id == id } ? id : nil
@@ -4881,7 +4882,7 @@ final class TabManager {
         let own = data.id != Profile.defaultID
         let profile = Profile(
             id: data.id, name: data.name, icon: data.icon,
-            searchEngine: own ? data.searchEngine.flatMap(SearchEngine.init) : nil,
+            searchEngine: own ? data.searchEngine.flatMap { SearchEngine(rawValue: $0) } : nil,
             suggestsSearches: own ? data.searchSuggestions : nil,
             archiveAfterHours: own ? data.archiveAfterHours : nil)
         profile.essentials = data.favourites.compactMap { record in
@@ -4941,7 +4942,7 @@ final class TabManager {
                     let folder = TabFolder(
                         id: node.id, name: node.name ?? "Folder", isExpanded: node.expanded ?? true,
                         children: tree(node.children ?? [], depth: depth + 1))
-                    folder.live = node.live.flatMap(LiveFolder.init)
+                    folder.live = node.live.flatMap { LiveFolder($0) }
                     for item in folder.live.map({ Array($0.items.values) }) ?? [] {
                         byID[item.tab]?.adopt(restoredTitle: item.title)
                     }

@@ -41,7 +41,7 @@ final class DevTools: ArtemisAddon {
     override func locked(_ page: WKWebView) { close(page) }
 
     private static func inspector(_ page: WKWebView) -> WKInspectorSPI? {
-        guard page.responds(to: Selector(("_inspector"))),
+        guard page.responds(to: #selector(getter: WKWebViewInspectorSPI._inspector)),
             let inspector = unsafeBitCast(page, to: WKWebViewInspectorSPI.self)._inspector
         else { return nil }
         return unsafeBitCast(inspector, to: WKInspectorSPI.self)

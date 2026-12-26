@@ -661,13 +661,13 @@ final class BrowserTab: NSObject, Identifiable {
 
     /// push `isMuted` down to the engine
     private func applyMuteState() {
-        guard webView.responds(to: Selector(("_setPageMuted:"))) else { return }
+        guard webView.responds(to: #selector(WKWebViewMediaSPI._setPageMuted(_:))) else { return }
         unsafeBitCast(webView, to: WKWebViewMediaSPI.self)._setPageMuted(isMuted ? 1 : 0)
     }
 
     /// true while the tab is producing audio
     var isPlayingMedia: Bool {
-        guard let webView = madeWebView, webView.responds(to: Selector(("_isPlayingAudio"))) else { return false }
+        guard let webView = madeWebView, webView.responds(to: #selector(getter: WKWebViewMediaSPI._isPlayingAudio)) else { return false }
         return unsafeBitCast(webView, to: WKWebViewMediaSPI.self)._isPlayingAudio
     }
 
@@ -979,7 +979,7 @@ final class BrowserTab: NSObject, Identifiable {
 
     /// compare urls ignoring a trailing slash and case, so "site.com" and
     /// "site.com/" read as the same place
-    static func normalizedLocation(_ url: URL) -> String {
+    nonisolated static func normalizedLocation(_ url: URL) -> String {
         var s = url.absoluteString
         while s.hasSuffix("/") { s.removeLast() }
         return s.lowercased()
@@ -1247,12 +1247,15 @@ final class BrowserTab: NSObject, Identifiable {
         final class Once { var done = false }
         let once = Once()
         return await withCheckedContinuation { answer in
-            func finish(_ value: Bool) {
+            @MainActor func finish(_ value: Bool) {
                 guard !once.done else { return }
                 once.done = true
                 answer.resume(returning: value)
             }
-            webView.evaluateJavaScript(Self.unsentTextProbe, in: nil, in: Self.sleepWorld) { finish((try? $0.get()) as? Bool ?? false) }
+            webView.evaluateJavaScript(Self.unsentTextProbe, in: nil, in: Self.sleepWorld) { result in
+                let value = (try? result.get()) as? Bool ?? false
+                MainActor.assumeIsolated { finish(value) }
+            }
             DispatchQueue.main.asyncAfter(deadline: .now() + 1) { MainActor.assumeIsolated { finish(false) } }
         }
     }
@@ -1361,7 +1364,7 @@ final class BrowserTab: NSObject, Identifiable {
         for tab in BrowserWindows.shared.allManagers.lazy.flatMap(\.allTabs) where tab.dataStore === store {
             guard let view = tab.madeWebView, seen.insert(ObjectIdentifier(view)).inserted,
                 let pid = view.spiValue(forKey: "_webProcessIdentifier") as? Int32, pid > 0,
-                let pageSite = tab.committedURL.flatMap(Self.site(of:))
+                let pageSite = tab.committedURL.flatMap({ Self.site(of: $0) })
             else { continue }
             let blocked =
                 tab.pendingDialog != nil
@@ -1435,15 +1438,15 @@ final class BrowserTab: NSObject, Identifiable {
         // Delete is the page's key: WebKit would go back on any press the page lets through
         configuration.preferences.setSPIValue(false, forKey: "backspaceKeyNavigationEnabled")
         let prefs = configuration.preferences
-        if prefs.responds(to: Selector(("_setAllowsPictureInPictureMediaPlayback:"))) {
+        if prefs.responds(to: #selector(WKPreferencesPiPSPI._setAllowsPictureInPictureMediaPlayback(_:))) {
             unsafeBitCast(prefs, to: WKPreferencesPiPSPI.self)
                 ._setAllowsPictureInPictureMediaPlayback(false)
         }
         let mediaPrefs = unsafeBitCast(prefs, to: WKPreferencesMediaDevicesSPI.self)
-        if prefs.responds(to: Selector(("_setMediaStreamEnabled:"))) {
+        if prefs.responds(to: #selector(WKPreferencesMediaDevicesSPI._setMediaStreamEnabled(_:))) {
             mediaPrefs._setMediaStreamEnabled(true)
         }
-        if prefs.responds(to: Selector(("_setMediaDevicesEnabled:"))) {
+        if prefs.responds(to: #selector(WKPreferencesMediaDevicesSPI._setMediaDevicesEnabled(_:))) {
             mediaPrefs._setMediaDevicesEnabled(true)
         }
         #if ARTEMIS_LAB
@@ -1455,7 +1458,7 @@ final class BrowserTab: NSObject, Identifiable {
         // only the extensions with private access
         let isPrivate = dataStore?.isPersistent == false
         if !isPrivate { configuration.setURLSchemeHandler(EaselPages.shared, forURLScheme: EaselPages.scheme) }
-        let profile = dataStore.map(ProfileStore.proxyProfile(of:)) ?? Profile.defaultID
+        let profile = dataStore.map { ProfileStore.proxyProfile(of: $0) } ?? Profile.defaultID
         configuration.webExtensionController = WebExtensionRuntime.controller(for: profile)
         configuration.userContentController = SharedWebContent.userContentController(for: profile, isPrivate: isPrivate)
         return configuration
@@ -2748,7 +2751,7 @@ extension BrowserTab: WKUIDelegate {
     private static func acceptedTypes(_ parameters: WKOpenPanelParameters) -> [UTType] {
         let spi = unsafeBitCast(parameters, to: WKOpenPanelParametersSPI.self)
         var types: [UTType] = []
-        if parameters.responds(to: Selector(("_acceptedMIMETypes"))) {
+        if parameters.responds(to: #selector(getter: WKOpenPanelParametersSPI._acceptedMIMETypes)) {
             types += spi._acceptedMIMETypes.compactMap { mime in
                 switch mime.lowercased() {
                 case "image/*": .image
@@ -2758,7 +2761,7 @@ extension BrowserTab: WKUIDelegate {
                 }
             }
         }
-        if parameters.responds(to: Selector(("_acceptedFileExtensions"))) {
+        if parameters.responds(to: #selector(getter: WKOpenPanelParametersSPI._acceptedFileExtensions)) {
             types += spi._acceptedFileExtensions.compactMap {
                 UTType(filenameExtension: $0.hasPrefix(".") ? String($0.dropFirst()) : $0)
             }
@@ -3042,7 +3045,7 @@ extension BrowserTab: WKWebExtensionTab {
     @MainActor
     func reload(fromOrigin: Bool, for context: WKWebExtensionContext) async throws {
         try await awaitHeldRules(of: context)
-        fromOrigin ? webView.reloadFromOrigin() : webView.reload()
+        _ = fromOrigin ? webView.reloadFromOrigin() : webView.reload()
     }
 
     @MainActor

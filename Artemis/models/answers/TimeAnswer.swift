@@ -499,7 +499,7 @@ nonisolated enum DateAnswer {
         return formatter.dateFormat ?? "d/M/y"
     }
 
-    nonisolated(unsafe) private static let detector = try? NSDataDetector(types: NSTextCheckingResult.CheckingType.date.rawValue)
+    private static let detector = try? NSDataDetector(types: NSTextCheckingResult.CheckingType.date.rawValue)
 
     /// the whole phrase as a day; `future` moves a yearless date that has passed to next year
     static func date(_ phrase: String, today: Date, calendar: Calendar, future: Bool?) -> Date? {

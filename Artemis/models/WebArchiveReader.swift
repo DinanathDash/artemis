@@ -80,7 +80,7 @@ final class WebArchiveReader: NSObject, WKURLSchemeHandler {
         configuration.websiteDataStore = .nonPersistent()
         configuration.defaultWebpagePreferences.allowsContentJavaScript = false
         configuration.setURLSchemeHandler(self, forURLScheme: Self.scheme)
-        if configuration.preferences.responds(to: Selector(("_setDNSPrefetchingEnabled:"))) {
+        if configuration.preferences.responds(to: #selector(WKPreferencesPrefetchSPI._setDNSPrefetchingEnabled(_:))) {
             unsafeBitCast(configuration.preferences, to: WKPreferencesPrefetchSPI.self)._setDNSPrefetchingEnabled(false)
         }
         return configuration

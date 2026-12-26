@@ -168,7 +168,7 @@ final class InstalledExtension: Identifiable {
         } else if !hosts.isEmpty {
             lines.append("Read and change data on: \(hosts.joined(separator: ", "))")
         }
-        lines += requestedPermissionLabels.map(Self.consentLabel)
+        lines += requestedPermissionLabels.map { Self.consentLabel($0) }
         return lines.isEmpty ? ["Run with no special permissions"] : lines
     }
 

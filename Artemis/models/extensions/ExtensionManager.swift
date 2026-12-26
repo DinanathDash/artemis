@@ -24,7 +24,7 @@ extension WKWebExtensionContext {
 /// a manifest's sandbox pages, which WebKit serves under the extension_pages policy: served here to
 /// frames in the extension's own pages, under the sandbox policy and with no extension API
 final class SandboxPages: NSObject, WKURLSchemeHandler {
-    static let scheme = "artemis-sandbox"
+    nonisolated static let scheme = "artemis-sandbox"
     static let shared = SandboxPages()
 
     func webView(_ webView: WKWebView, start task: WKURLSchemeTask) {
