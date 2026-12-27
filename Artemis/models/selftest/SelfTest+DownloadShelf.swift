@@ -43,11 +43,18 @@ extension SelfTest {
             climbed?.standardizedFileURL.deletingLastPathComponent().path == DownloadManager.defaultFolder.standardizedFileURL.path
                 && climbed?.lastPathComponent.contains(":") == false,
             climbed?.path ?? "nil")
+        let defaults = UserDefaults.standard
+        let savedTop = defaults.object(forKey: WindowChrome.tabsOnTopKey)
+        let wasCollapsed = manager.isSidebarCollapsed
+        defaults.set(false, forKey: WindowChrome.tabsOnTopKey)
+        manager.isSidebarCollapsed = false
         let previous = manager.selectedTabID
         let tab = manager.newTab(select: false)
         defer {
             manager.close(tab)
             manager.selectedTabID = previous
+            manager.isSidebarCollapsed = wasCollapsed
+            defaults.set(savedTop, forKey: WindowChrome.tabsOnTopKey)
         }
         let name = "artemis-selftest-\(UUID().uuidString.prefix(8)).txt"
         tab.webView.loadHTMLString(
@@ -244,6 +251,10 @@ extension SelfTest {
                 note("downloads: skipped the private failure log check (WebKit kept the page alive)")
             }
             // two running: each has its own Cancel in Library › Downloads
+            // SwiftUI builds its tree only once an assistive client sets this, as VoiceOver does
+            let enhanced = Selector(("accessibilitySetEnhancedUserInterfaceAttribute:"))
+            if NSApp.responds(to: enhanced) { NSApp.perform(enhanced, with: NSNumber(value: true)) }
+            defer { if NSApp.responds(to: enhanced) { NSApp.perform(enhanced, with: NSNumber(value: false)) } }
             var running: [DownloadItem] = []
             for _ in 0..<2 {
                 DownloadManager.shared.register(await tab.webView.startDownload(using: request))
@@ -421,7 +432,6 @@ extension SelfTest {
             if let file = saved.destination { try? FileManager.default.removeItem(at: file) }
         }
 
-        let defaults = UserDefaults.standard
         let picked = defaults.string(forKey: DownloadManager.folderKey)
         defaults.set(FileManager.default.temporaryDirectory.appendingPathComponent("gone-\(UUID().uuidString)").path, forKey: DownloadManager.folderKey)
         let fallback = DownloadManager.folder
