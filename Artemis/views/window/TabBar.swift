@@ -92,7 +92,7 @@ private struct BarFavourite: View {
             .onTapGesture { click(NSApp.currentEvent) }
             .onHover { isHovering = $0 }
             .modifier(TabPreviewHover(tab: tab))
-            .tooltip(tab.badgedTitle)
+            .tabMemoryTooltip(tab, title: tab.badgedTitle)
             .accessibilityElement(children: .ignore)
             .accessibilityLabel(tab.badgedTitle)
             .accessibilityAddTraits(isSelected ? [.isButton, .isSelected] : .isButton)
@@ -147,7 +147,7 @@ private struct BarPin: View {
                 .contentShape(Rectangle())
                 .onHover { iconHovering = $0 }
                 .onTapGesture { iconClick() }
-                .tooltip(isSelected && tab.isOffPinnedURL ? "Back to pinned URL" : tab.badgedTitle)
+                .tabMemoryTooltip(tab, title: isSelected && tab.isOffPinnedURL ? "Back to pinned URL" : tab.badgedTitle)
             if isSelected {
                 if tab.isOffPinnedURL { OffHomeSlash().scaleEffect(0.8) }
                 Text(tab.badgedTitle)

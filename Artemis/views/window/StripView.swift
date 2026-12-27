@@ -633,6 +633,11 @@ final class StripCell: NSView {
     private var watching: String?
     /// a split's panes as last drawn; its row id outlives a change of members
     private(set) var members: [BrowserTab.ID] = []
+    nonisolated(unsafe) private var tooltipTask: Task<Void, Never>?
+
+    deinit {
+        tooltipTask?.cancel()
+    }
 
     var ink: NSColor = .labelColor { didSet { restyle() } }
     var isSelected = false { didSet { if isSelected != oldValue { restyle() } } }
@@ -706,11 +711,25 @@ final class StripCell: NSView {
             self.iconOnly = iconOnly
             needsLayout = true
         }
-        let ids = isGroup ? row.tabs.map(\.id) : []
+        let ids = isFolder ? [] : row.tabs.map(\.id)
         guard watching != row.id || members != ids else { return }
         watching = row.id
         members = ids
+        tooltipTask?.cancel()
+        tooltipTask = nil
+        toolTip = nil
         fill(row)
+        if isHovered { scheduleToolTipRefresh() }
+    }
+
+    override func viewWillMove(toSuperview newSuperview: NSView?) {
+        super.viewWillMove(toSuperview: newSuperview)
+        if newSuperview == nil {
+            isHovered = false
+            tooltipTask?.cancel()
+            tooltipTask = nil
+            toolTip = nil
+        }
     }
 
     /// re-reads one row's titles and icons whenever any changes, and nothing else
@@ -809,6 +828,97 @@ final class StripCell: NSView {
         needsLayout = true
     }
 
-    override func mouseEntered(with event: NSEvent) { isHovered = true }
-    override func mouseExited(with event: NSEvent) { isHovered = false }
+    private func scheduleToolTipRefresh() {
+        tooltipTask?.cancel()
+        tooltipTask = nil
+        guard !isFolder, !members.isEmpty else {
+            toolTip = nil
+            return
+        }
+        let watchedRow = watching
+        let watchedMembers = members
+        tooltipTask = Task { [weak self] in
+            do {
+                try await Task.sleep(for: .milliseconds(250))
+            } catch {
+                return
+            }
+            guard let self, !Task.isCancelled, self.isHovered,
+                self.watching == watchedRow, self.members == watchedMembers
+            else { return }
+            await self.refreshToolTipAsync(watchedRow: watchedRow, watchedMembers: watchedMembers)
+        }
+    }
+
+    private func refreshToolTipAsync(watchedRow: String?, watchedMembers: [BrowserTab.ID]) async {
+        let wanted = Set(watchedMembers)
+        var tabsByID: [UUID: BrowserTab] = [:]
+        tabsByID.reserveCapacity(wanted.count)
+        for tab in BrowserWindows.shared.allManagers.lazy.flatMap(\.allTabs) where wanted.contains(tab.id) {
+            tabsByID[tab.id] = tab
+            if tabsByID.count == wanted.count { break }
+        }
+        let tabs = watchedMembers.compactMap { tabsByID[$0] }
+        guard !tabs.isEmpty else {
+            toolTip = nil
+            return
+        }
+
+        var pidByTabID: [UUID: Int32] = [:]
+        var pids: Set<Int32> = []
+        for tab in tabs {
+            if let pid = tab.webContentPID {
+                pidByTabID[tab.id] = pid
+                pids.insert(pid)
+            }
+        }
+
+        let footprints: [Int32: UInt64]
+        if pids.isEmpty {
+            footprints = [:]
+        } else {
+            let pidList = pids
+            footprints = await Task.detached(priority: .utility) {
+                var result: [Int32: UInt64] = [:]
+                for pid in pidList {
+                    if Task.isCancelled { return [:] }
+                    if let bytes = BrowserTab.physicalFootprint(pid: pid) {
+                        result[pid] = bytes
+                    }
+                }
+                return result
+            }.value
+        }
+
+        guard !Task.isCancelled, isHovered, watching == watchedRow, members == watchedMembers else { return }
+        let sharedCounts = BrowserTab.sharedTabCounts(for: Set(footprints.keys))
+        let prefixed = watchedMembers.count == 1
+        let labels = tabs.compactMap { tab -> String? in
+            let usage: BrowserTab.MemoryUsage?
+            if tab.isHibernated {
+                usage = BrowserTab.MemoryUsage(bytes: 0, sharedTabs: 0, isSleeping: true, isUnloaded: false)
+            } else if tab.isDormantPin || (tab.madeWebView == nil && tab.pendingURL != nil) {
+                usage = BrowserTab.MemoryUsage(bytes: 0, sharedTabs: 0, isSleeping: false, isUnloaded: true)
+            } else if let pid = pidByTabID[tab.id], let bytes = footprints[pid] {
+                usage = BrowserTab.MemoryUsage(
+                    bytes: bytes, sharedTabs: max(1, sharedCounts[pid] ?? 1), isSleeping: false, isUnloaded: false)
+            } else {
+                usage = nil
+            }
+            guard let mem = usage?.label(prefixed: prefixed) else { return nil }
+            return prefixed ? mem : "\(tab.displayTitle) · \(mem)"
+        }
+        toolTip = labels.isEmpty ? nil : labels.joined(separator: "\n")
+    }
+
+    override func mouseEntered(with event: NSEvent) {
+        isHovered = true
+        scheduleToolTipRefresh()
+    }
+    override func mouseExited(with event: NSEvent) {
+        isHovered = false
+        tooltipTask?.cancel()
+        tooltipTask = nil
+        toolTip = nil
+    }
 }

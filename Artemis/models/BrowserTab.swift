@@ -3074,3 +3074,101 @@ extension BrowserTab: WKWebExtensionTab {
         manager?.close(self)
     }
 }
+
+extension BrowserTab {
+    struct MemoryUsage: Equatable {
+        let bytes: UInt64
+        let sharedTabs: Int
+        let isSleeping: Bool
+        let isUnloaded: Bool
+
+        private static let byteFormatter: ByteCountFormatter = {
+            let formatter = ByteCountFormatter()
+            formatter.countStyle = .memory
+            return formatter
+        }()
+
+        var formattedBytes: String {
+            Self.byteFormatter.string(fromByteCount: Int64(bytes))
+        }
+
+        func label(prefixed: Bool = true) -> String? {
+            let value: String
+            if isSleeping {
+                value = "Sleeping"
+            } else if isUnloaded {
+                value = "Unloaded"
+            } else if bytes > 0 {
+                value = sharedTabs > 1 ? "\(formattedBytes) (shared across \(sharedTabs) tabs)" : formattedBytes
+            } else {
+                return nil
+            }
+            return prefixed ? "Memory: \(value)" : value
+        }
+    }
+
+    nonisolated static func physicalFootprint(pid: Int32) -> UInt64? {
+        guard pid > 0 else { return nil }
+        var info = rusage_info_v4()
+        let ok = withUnsafeMutablePointer(to: &info) {
+            $0.withMemoryRebound(to: rusage_info_t?.self, capacity: 1) {
+                proc_pid_rusage(pid, RUSAGE_INFO_V4, $0)
+            }
+        }
+        return ok == 0 ? info.ri_phys_footprint : nil
+    }
+
+    static func sharedTabCounts(for pids: Set<Int32>) -> [Int32: Int] {
+        guard !pids.isEmpty else { return [:] }
+        var counts: [Int32: Int] = [:]
+        var seen = Set<UUID>()
+        for tab in BrowserWindows.shared.allManagers.lazy.flatMap(\.allTabs) {
+            guard let view = tab.madeWebView, seen.insert(tab.id).inserted else { continue }
+            if let pid = view.spiValue(forKey: "_webProcessIdentifier") as? Int32, pids.contains(pid) {
+                counts[pid, default: 0] += 1
+            }
+        }
+        return counts
+    }
+
+    var webContentPID: Int32? {
+        guard !isHibernated, !isDormantPin, let view = madeWebView,
+            let pid = view.spiValue(forKey: "_webProcessIdentifier") as? Int32, pid > 0
+        else { return nil }
+        return pid
+    }
+
+    /// samples the tab's WebContent process physical footprint without waking a sleeping or unloaded view
+    func memoryUsage() -> MemoryUsage? {
+        if isHibernated {
+            return MemoryUsage(bytes: 0, sharedTabs: 0, isSleeping: true, isUnloaded: false)
+        }
+        if isDormantPin || (madeWebView == nil && pendingURL != nil) {
+            return MemoryUsage(bytes: 0, sharedTabs: 0, isSleeping: false, isUnloaded: true)
+        }
+        guard let pid = webContentPID, let bytes = Self.physicalFootprint(pid: pid) else { return nil }
+        let shared = Self.sharedTabCounts(for: [pid])[pid] ?? 1
+        return MemoryUsage(bytes: bytes, sharedTabs: max(1, shared), isSleeping: false, isUnloaded: false)
+    }
+
+    /// samples the tab's WebContent process footprint off the main thread without waking sleeping or unloaded views
+    func sampleMemoryUsage() async -> MemoryUsage? {
+        if isHibernated {
+            return MemoryUsage(bytes: 0, sharedTabs: 0, isSleeping: true, isUnloaded: false)
+        }
+        if isDormantPin || (madeWebView == nil && pendingURL != nil) {
+            return MemoryUsage(bytes: 0, sharedTabs: 0, isSleeping: false, isUnloaded: true)
+        }
+        guard let pid = webContentPID else { return nil }
+        let bytes = await Task.detached(priority: .utility) {
+            Self.physicalFootprint(pid: pid)
+        }.value
+        guard !Task.isCancelled, let bytes else { return nil }
+        let shared = Self.sharedTabCounts(for: [pid])[pid] ?? 1
+        return MemoryUsage(bytes: bytes, sharedTabs: max(1, shared), isSleeping: false, isUnloaded: false)
+    }
+
+    func memoryLabel(prefixed: Bool = true) -> String? {
+        memoryUsage()?.label(prefixed: prefixed)
+    }
+}

@@ -230,7 +230,7 @@ struct EssentialTile: View {
             }
             .modifier(TabPreviewHover(tab: tab))
             // inside the element, so its words never become the tile's name
-            .tooltip(tab.badgedTitle)
+            .tabMemoryTooltip(tab, title: tab.badgedTitle)
             .accessibilityElement(children: .ignore)
             .accessibilityLabel(tab.badgedTitle)
             .accessibilityValue(accessibilityState)

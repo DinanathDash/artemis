@@ -293,6 +293,111 @@ extension SelfTest {
             unsizedItem.cancel()
             DownloadManager.shared.remove(unsizedItem)
             unsized.cancel(nil)
+
+            let sized = await tab.webView.startDownload(using: request)
+            DownloadManager.shared.register(sized)
+            let sizedItem = DownloadManager.shared.items[0]
+            let bigReply = URLResponse(url: request.url!, mimeType: "application/zip", expectedContentLength: 20_000_000, textEncodingName: nil)
+            sizedItem.download(sized, decideDestinationUsing: bigReply, suggestedFilename: "sized-\(UUID().uuidString.prefix(8)).zip") { _ in }
+            sized.progress.totalUnitCount = 20_000_000
+            sized.progress.completedUnitCount = 2_000_000
+            try? await Task.sleep(for: .milliseconds(550))
+            sized.progress.completedUnitCount = 6_000_000
+            await settle { sizedItem.bytesReceived == 6_000_000 && sizedItem.bytesPerSecond != nil }
+            let detail = sizedItem.detailText
+            record(
+                "downloads: a running download exposes received of total, speed, and remaining time",
+                sizedItem.totalBytes == 20_000_000 && detail.contains(" of ") && detail.contains("/s") && detail.contains("left"),
+                detail)
+            sizedItem.cancel()
+            DownloadManager.shared.remove(sizedItem)
+            sized.cancel(nil)
+
+            // two concurrent downloads group into the pill, and clicking it opens a list showing each individually
+            let firstID = UUID().uuidString.prefix(8)
+            let secondID = UUID().uuidString.prefix(8)
+            let firstName = "first-\(firstID).zip"
+            let secondName = "second-\(secondID).zip"
+            let firstDL = await tab.webView.startDownload(using: request)
+            DownloadManager.shared.register(firstDL)
+            let firstItem = DownloadManager.shared.items[0]
+            firstItem.download(firstDL, decideDestinationUsing: bigReply, suggestedFilename: firstName) { _ in }
+            firstDL.progress.totalUnitCount = 20_000_000
+            firstDL.progress.completedUnitCount = 2_000_000
+
+            let secondDL = await tab.webView.startDownload(using: request)
+            DownloadManager.shared.register(secondDL)
+            let secondItem = DownloadManager.shared.items[0]
+            let hugeReply = URLResponse(url: request.url!, mimeType: "application/zip", expectedContentLength: 40_000_000, textEncodingName: nil)
+            secondItem.download(secondDL, decideDestinationUsing: hugeReply, suggestedFilename: secondName) { _ in }
+            secondDL.progress.totalUnitCount = 40_000_000
+            secondDL.progress.completedUnitCount = 1_000_000
+
+            try? await Task.sleep(for: .milliseconds(550))
+            firstDL.progress.completedUnitCount = 8_000_000
+            secondDL.progress.completedUnitCount = 3_000_000
+            await settle {
+                firstItem.bytesReceived == 8_000_000 && firstItem.bytesPerSecond != nil
+                    && secondItem.bytesReceived == 3_000_000 && secondItem.bytesPerSecond != nil
+            }
+            let separateDetails = firstItem.detailText != DownloadManager.shared.detailText
+                && secondItem.detailText != DownloadManager.shared.detailText
+                && firstItem.detailText != secondItem.detailText
+
+            func labelledAX(_ label: String, in e: NSObject, depth: Int = 0) -> NSObject? {
+                if (ax(e, "accessibilityLabel") as? String) == label { return e }
+                guard depth < 60 else { return nil }
+                return (ax(e, "accessibilityChildren") as? [Any] ?? []).lazy
+                    .compactMap { ($0 as? NSObject).flatMap { labelledAX(label, in: $0, depth: depth + 1) } }
+                    .first
+            }
+
+            func hasText(_ text: String, in e: NSObject, depth: Int = 0) -> Bool {
+                if (ax(e, "accessibilityValue") as? String) == text || (ax(e, "accessibilityLabel") as? String) == text {
+                    return true
+                }
+                guard depth < 60 else { return false }
+                return (ax(e, "accessibilityChildren") as? [Any] ?? []).contains {
+                    ($0 as? NSObject).map { hasText(text, in: $0, depth: depth + 1) } ?? false
+                }
+            }
+
+            let ownerWindow = BrowserWindows.shared.window(of: manager)
+            await settle { labelledAX("\(DownloadManager.shared.shelf.count) downloads", in: content) != nil }
+            let pillButton = labelledAX("\(DownloadManager.shared.shelf.count) downloads", in: content)
+            _ = pillButton?.perform(Selector(("accessibilityPerformPress")))
+
+            func listPopover() -> NSWindow? {
+                NSApp.windows.first { win in
+                    guard win !== ownerWindow, win.isVisible, let view = win.contentView else { return false }
+                    return labelledAX(firstName, in: view) != nil && labelledAX(secondName, in: view) != nil
+                }
+            }
+            await settle { listPopover() != nil }
+            let pop = listPopover()
+            let popView = pop?.contentView
+            let rowFirst = popView.flatMap { labelledAX(firstName, in: $0) }
+            let rowSecond = popView.flatMap { labelledAX(secondName, in: $0) }
+            let showsFirstDetail = rowFirst.map { hasText(firstItem.detailText, in: $0) && hasText(firstItem.progressText, in: $0) } ?? false
+            let showsSecondDetail = rowSecond.map { hasText(secondItem.detailText, in: $0) && hasText(secondItem.progressText, in: $0) } ?? false
+            let cancelFirst = popView.flatMap { labelledAX("Cancel \(firstName)", in: $0) }
+            _ = cancelFirst?.perform(Selector(("accessibilityPerformPress")))
+            await settle { firstItem.state == .cancelled }
+            let cancelledOneKeptOther = firstItem.state == .cancelled && secondItem.state == .downloading
+                && DownloadManager.shared.shelf.contains { $0.id == secondItem.id }
+
+            record(
+                "downloads: clicking the grouped pill opens a list showing each download's speed and cancel control",
+                separateDetails && pop != nil && showsFirstDetail && showsSecondDetail
+                    && cancelFirst != nil && cancelledOneKeptOther,
+                "separate=\(separateDetails) pop=\(pop != nil) row1=\(showsFirstDetail) row2=\(showsSecondDetail) cancelBtn=\(cancelFirst != nil) kept=\(cancelledOneKeptOther)")
+
+            firstItem.cancel()
+            secondItem.cancel()
+            DownloadManager.shared.remove(firstItem)
+            DownloadManager.shared.remove(secondItem)
+            firstDL.cancel(nil)
+            secondDL.cancel(nil)
             for download in [lateFail, lateFinish, stuck, privateDownload] { download.cancel(nil) }
         } else {
             record("downloads: a stalled local server for the cancel checks", false)

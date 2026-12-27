@@ -235,10 +235,49 @@ extension SelfTest {
                         isolatedClose && isolatedReopen,
                         "closeOK=\(isolatedClose) reopenOK=\(isolatedReopen) mainTabs=\(main.currentSpace.tabs.count)")
 
+                    // ⌘L in BlankWindow (with Window 1 open, then with Window 1 closed) opens and refocuses its own bar
+                    blank.isCommandBarVisible = false
+                    main.isCommandBarVisible = false
+                    becomeKey(blankWindow)
+                    await settle { blankWindow.isKeyWindow }
+                    press("l")
+                    await settle { blank.isCommandBarVisible }
+                    let openedBlankBar = blank.isCommandBarVisible
+                    await settle { blankWindow.firstResponder is NSTextView }
+                    let focusWhileOpen = blank.commandBarFocusRequest
+                    press("l")
+                    await settle { blank.commandBarFocusRequest > focusWhileOpen }
+                    let refocusedBlankBar = blank.commandBarFocusRequest > focusWhileOpen
+                    record(
+                        "windowless: ⌘L in BlankWindow while Window 1 is open targets BlankWindow",
+                        openedBlankBar && !main.isCommandBarVisible && refocusedBlankBar,
+                        "blankBar=\(openedBlankBar) mainBar=\(main.isCommandBarVisible) refocused=\(refocusedBlankBar)")
+
                     main.close(tabB)
                     main.close(tabA)
                     mainWindow.close()
                     await settle { BrowserWindows.shared.sharedMainManagers.isEmpty && BrowserWindows.shared.seed === main }
+                    becomeKey(blankWindow)
+                    await settle { blankWindow.isKeyWindow }
+                    blank.isCommandBarVisible = false
+                    let navigateCount = NSApp.mainMenu?.items.filter { $0.title == "Navigate" && !$0.isHidden }.count ?? 0
+                    let spacesCount = NSApp.mainMenu?.items.filter { $0.title == "Spaces" && !$0.isHidden }.count ?? 0
+                    let fileOpenLocCount = (NSApp.mainMenu?.items.first { $0.title == "File" }?.submenu?.items.filter { $0.title == "Open Location…" && !$0.isHidden }.count) ?? 0
+                    let editPasteCount = (NSApp.mainMenu?.items.first { $0.title == "Edit" }?.submenu?.items.filter { $0.title == "Paste and Match Style" && !$0.isHidden }.count) ?? 0
+                    let viewZoomCount = (NSApp.mainMenu?.items.first { $0.title == "View" }?.submenu?.items.filter { $0.title == "Zoom In" && !$0.isHidden }.count) ?? 0
+                    let aboutCount = (NSApp.mainMenu?.items.first?.submenu?.items.filter { $0.title == "About Artemis" && !$0.isHidden }.count) ?? 0
+                    press("l")
+                    await settle { blank.isCommandBarVisible }
+                    let openedAlone = blank.isCommandBarVisible
+                    let focusAlone = blank.commandBarFocusRequest
+                    press("l")
+                    await settle { blank.commandBarFocusRequest > focusAlone }
+                    let refocusedAlone = blank.commandBarFocusRequest > focusAlone
+                    record(
+                        "windowless: ⌘L opens and refocuses the address bar in BlankWindow with Window 1 closed",
+                        navigateCount == 1 && spacesCount == 1 && fileOpenLocCount == 1 && editPasteCount == 1 && viewZoomCount == 1 && aboutCount == 1 && openedAlone && refocusedAlone,
+                        "navVis=\(navigateCount) spVis=\(spacesCount) openLoc=\(fileOpenLocCount) paste=\(editPasteCount) zoom=\(viewZoomCount) about=\(aboutCount) open=\(openedAlone) refocus=\(refocusedAlone)")
+
                     let reopenWhileBlank = AppDelegate.shared?.applicationShouldHandleReopen(NSApp, hasVisibleWindows: true)
                     blankWindow.close()
                     await settle { BrowserWindows.shared.allManagers.isEmpty }

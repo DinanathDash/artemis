@@ -886,8 +886,8 @@ private struct DownloadingRow: View {
 
     var body: some View {
         LibraryRow(
-            title: item.isPrivate ? "Private download" : item.filename, detail: item.progressText,
-            open: {}
+            title: item.isPrivate ? "Private download" : item.filename, detail: item.detailText,
+            detailLines: 2, open: {}
         ) {
             ProgressView(value: item.fractionCompleted).progressViewStyle(.circular).controlSize(.small)
         } trailing: { _ in
@@ -904,6 +904,7 @@ private struct LibraryRow<Icon: View, Trailing: View>: View {
     @Environment(\.chromeInk) private var ink
     let title: String
     let detail: String
+    var detailLines: Int = 1
     let open: () -> Void
     /// 30 is the two text lines' height, the most a row holds without growing
     var iconSide: CGFloat = 22
@@ -922,7 +923,8 @@ private struct LibraryRow<Icon: View, Trailing: View>: View {
                     .foregroundStyle(ink)
                 Text(detail)
                     .font(.subheadline)
-                    .lineLimit(1)
+                    .monospacedDigit()
+                    .lineLimit(detailLines)
                     .truncationMode(.tail)
                     .foregroundStyle(ink.opacity(0.5))
             }

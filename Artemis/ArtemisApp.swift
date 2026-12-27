@@ -45,12 +45,19 @@ struct ArtemisApp: App {
 
     /// the window a menu command belongs to: whichever browser window has focus,
     /// else the manager the next window takes
-    private var tabManager: TabManager { focusedManager ?? windows.seed ?? seedManager }
+    private var tabManager: TabManager {
+        // read `@State focusedManager` so SwiftUI re-evaluates commands on focus change,
+        // while preferring live `windows.current` if an action runs before `.onChange` lands
+        let state = focusedManager
+        return windows.current ?? state ?? windows.seed ?? seedManager
+    }
 
     /// commands only the full browser can answer — a new tab, the Library, the
     /// spaces — belong to a browser window even when a Scout window has focus
     private var browser: TabManager {
-        if let focusedManager, focusedManager.kind == .main { return focusedManager }
+        let state = focusedManager
+        if let current = windows.current, current.kind == .main { return current }
+        if let state, state.kind == .main { return state }
         return windows.browserOrSeed ?? seedManager
     }
 
@@ -91,15 +98,27 @@ struct ArtemisApp: App {
         BrowserWindows.shared.seed = seed
     }
 
+    private func syncFocusedManager() {
+        let current = windows.current
+        if focusedManager !== current { focusedManager = current }
+    }
+
+    private func windowContent(_ root: some View) -> some View {
+        root
+            .environment(ExtensionManager.shared)
+            .navigationTitle("")
+            .onDisappear {
+                if windows.current == nil, focusedManager != nil { focusedManager = nil }
+            }
+    }
+
     var body: some Scene {
         #if ARTEMIS_LAB
             let _ = Bench.markOnce("ArtemisApp: body")
         #endif
         // menu items track app state only while they hang off a group with a window
         WindowGroup(id: Self.browserWindowID) {
-            BrowserWindowRoot()
-                .environment(ExtensionManager.shared)
-                .navigationTitle("")
+            windowContent(BrowserWindowRoot())
         }
         // external URL events belong to the delegate, never this group
         .handlesExternalEvents(matching: ["artemis-main"])
@@ -107,240 +126,283 @@ struct ArtemisApp: App {
             if phase != .active { seedManager.save() }
         }
         .onChange(of: windows.current.map(ObjectIdentifier.init), initial: true) { _, _ in
-            focusedManager = windows.current
+            syncFocusedManager()
         }
         .defaultSize(width: 1000, height: 640)
         .windowStyle(.hiddenTitleBar)
         .windowToolbarStyle(.unifiedCompact)
         .windowResizability(.contentMinSize)
-        .commands {
-            #if ARTEMIS_LAB
-                let _ = Bench.markOnce("ArtemisApp: commands")
-            #endif
-            // the standard Close (⌘W) item would race our Close Tab — remove it
-            CommandGroup(replacing: .saveItem) {}
+        .commands { browserCommands }
 
-            CommandGroup(replacing: .appInfo) {
-                Button("About Artemis") { SettingsView.open(.about) }
-                    .keyboardShortcut(shortcuts[.about])
-                if Updates.shared.isEnabled {
-                    Button("Check for Updates…") { Updates.shared.checkNow() }
-                        .keyboardShortcut(shortcuts[.checkUpdates])
+        // blank normal windows: independent local space, never restored or handed an external link
+        WindowGroup(id: BlankWindow.id) {
+            windowContent(BlankWindowRoot())
+        }
+        .restorationBehavior(.disabled)
+        .defaultLaunchBehavior(.suppressed)
+        .handlesExternalEvents(matching: [])
+        .onChange(of: windows.current.map(ObjectIdentifier.init), initial: true) { _, _ in
+            syncFocusedManager()
+        }
+        .defaultSize(width: 1000, height: 640)
+        .windowStyle(.hiddenTitleBar)
+        .windowToolbarStyle(.unifiedCompact)
+        .windowResizability(.contentMinSize)
+        .commands { windowCommands }
+
+        // incognito: never restored, opened at launch, or handed an external link
+        WindowGroup(id: IncognitoWindow.id) {
+            windowContent(IncognitoWindowRoot())
+        }
+        .restorationBehavior(.disabled)
+        .defaultLaunchBehavior(.suppressed)
+        .handlesExternalEvents(matching: [])
+        .onChange(of: windows.current.map(ObjectIdentifier.init), initial: true) { _, _ in
+            syncFocusedManager()
+        }
+        .defaultSize(width: 1000, height: 640)
+        .windowStyle(.hiddenTitleBar)
+        .windowToolbarStyle(.unifiedCompact)
+        .windowResizability(.contentMinSize)
+        .commands { windowCommands }
+
+        Settings {
+            SettingsView()
+                .environment(windows.browserOrSeed ?? seedManager)
+                .environment(ExtensionManager.shared)
+        }
+    }
+
+    @CommandsBuilder
+    private var windowCommands: some Commands {
+        // the standard Close (⌘W) item would race our Close Tab — remove it
+        CommandGroup(replacing: .saveItem) {}
+
+        CommandGroup(replacing: .appInfo) {
+            Button("About Artemis") { SettingsView.open(.about) }
+                .keyboardShortcut(shortcuts[.about])
+            if Updates.shared.isEnabled {
+                Button("Check for Updates…") { Updates.shared.checkNow() }
+                    .keyboardShortcut(shortcuts[.checkUpdates])
+            }
+            Button("\(Gift.title)…") { Gift.open(in: strip ?? browser) }
+                .keyboardShortcut(shortcuts[.gift])
+        }
+
+        // replaces `.newItem` so the group's own New Window item isn't shown too
+        CommandGroup(replacing: .newItem) {
+            Button("New Tab…") {
+                shown(tabManager).requestNewTab()
+            }
+            .keyboardShortcut(shortcuts[.newTab])
+            .disabled(tabManager.kind == .scout)
+
+            Button("New Window") {
+                if windows.seed != nil {
+                    windows.pendingSpaceID = browser.selectedSpaceID
+                    openWindow(id: Self.browserWindowID)
+                } else {
+                    BlankWindow.open(
+                        openWindow,
+                        like: windows.browserScope?.currentSpace ?? browser.currentSpace)
                 }
-                Button("\(Gift.title)…") { Gift.open(in: strip ?? browser) }
-                    .keyboardShortcut(shortcuts[.gift])
+            }
+            .keyboardShortcut(shortcuts[.newWindow])
+
+            Button("New Incognito Window") {
+                IncognitoWindow.open(openWindow)
+            }
+            .keyboardShortcut(shortcuts[.incognito])
+
+            let closesWindow = tabManager.closesWindowOnCloseCommand
+            Button(closesWindow ? "Close Window" : "Close Tab") {
+                handleCloseShortcut()
+            }
+            .keyboardShortcut(shortcuts[.close])
+
+            // hidden when ⌘W itself says "Close Window"
+            if !closesWindow {
+                Button("Close Window") {
+                    NSApp.keyWindow?.performClose(nil)
+                }
+                .keyboardShortcut(shortcuts[.closeWindow])
             }
 
-            // replaces `.newItem` so the group's own New Window item isn't shown too
-            CommandGroup(replacing: .newItem) {
-                Button("New Tab…") {
-                    shown(tabManager).requestNewTab()
-                }
-                .keyboardShortcut(shortcuts[.newTab])
-                .disabled(tabManager.kind == .scout)
-
-                Button("New Window") {
-                    if windows.seed != nil {
-                        windows.pendingSpaceID = browser.selectedSpaceID
-                        openWindow(id: Self.browserWindowID)
-                    } else {
-                        BlankWindow.open(
-                            openWindow,
-                            like: windows.browserScope?.currentSpace ?? browser.currentSpace)
-                    }
-                }
-                .keyboardShortcut(shortcuts[.newWindow])
-
-                Button("New Incognito Window") {
-                    IncognitoWindow.open(openWindow)
-                }
-                .keyboardShortcut(shortcuts[.incognito])
-
-                let closesWindow = tabManager.closesWindowOnCloseCommand
-                Button(closesWindow ? "Close Window" : "Close Tab") {
-                    handleCloseShortcut()
-                }
-                .keyboardShortcut(shortcuts[.close])
-
-                // hidden when ⌘W itself says "Close Window"
-                if !closesWindow {
-                    Button("Close Window") {
-                        NSApp.keyWindow?.performClose(nil)
-                    }
-                    .keyboardShortcut(shortcuts[.closeWindow])
-                }
-
-                Button(browser.reopensFolderNext ? "Reopen Closed Folder" : "Reopen Closed Tab") {
-                    shown(browser).reopenLastClosedTab()
-                }
-                .keyboardShortcut(shortcuts[.reopenClosed])
-                // incognito keeps no closed tabs, and never reopens the browser's
-                .disabled(windows.current?.kind == .incognito || !browser.canReopenClosed)
-
-                Button((strip?.unlockedContentTab?.isPinned ?? false) ? "Unpin Tab" : "Pin Tab") {
-                    if let strip, let tab = strip.unlockedContentTab { strip.togglePin(tab) }
-                }
-                .keyboardShortcut(shortcuts[.pin])
-                .disabled(strip?.unlockedContentTab == nil)
-
-                Button("Duplicate Tab") {
-                    if let strip, let tab = strip.unlockedContentTab { strip.duplicateTab(tab) }
-                }
-                .keyboardShortcut(shortcuts[.duplicate])
-                .disabled(strip?.unlockedContentTab?.url == nil)
-
-                Button("Clear Today's Tabs") {
-                    strip?.clearTodayTabs()
-                }
-                .keyboardShortcut(shortcuts[.clearToday])
-                .disabled((strip?.currentSpace.todayTabs.count ?? 0) < 2)
-
-                Button("Tidy Tabs") {
-                    strip?.tidyTabs()
-                }
-                .keyboardShortcut(shortcuts[.sortTabs])
-                .disabled(strip?.kind != .main || (strip?.currentSpace.todayTabs.count ?? 0) < 2)
-
-                Button("Open Anything…") {
-                    GlobalHotkey.shared.fire()
-                }
-                .keyboardShortcut("n", modifiers: [.command, .option])
-
-                Button("Open File…") {
-                    openLocalFile()
-                }
-                .keyboardShortcut(shortcuts[.openFile])
-
-                Divider()
-
-                Button("Copy Page Link") {
-                    tabManager.unlockedContentTab?.copyLink()
-                }
-                .keyboardShortcut(shortcuts[.copyURL])
-                .disabled(tabManager.unlockedContentTab?.url == nil)
-
-                Button("Copy Page Link as Markdown") {
-                    tabManager.unlockedContentTab?.copyLink(asMarkdown: true)
-                }
-                .keyboardShortcut(shortcuts[.copyMarkdown])
-                .disabled(tabManager.unlockedContentTab?.url == nil)
-
-                Divider()
-
-                Button("Open Location…") {
-                    shown(tabManager).urlFieldFocusRequest += 1
-                }
-                .keyboardShortcut(shortcuts[.openLocation])
-
-                Button("Find…") {
-                    tabManager.opensFindBarAsking = false
-                    tabManager.isFindBarVisible = true
-                }
-                .keyboardShortcut(shortcuts[.find])
-
-                Button("Find Next") {
-                    tabManager.findNextRequest += 1
-                }
-                .keyboardShortcut(shortcuts[.findNext])
-                .disabled(!tabManager.isFindBarVisible)
-
-                Button("Find Previous") {
-                    tabManager.findPreviousRequest += 1
-                }
-                .keyboardShortcut(shortcuts[.findPrevious])
-                .disabled(!tabManager.isFindBarVisible)
-
-                Button("Ask About This Page…") {
-                    guard addons.installed.contains(.intelligence) else { return tabManager.card = .addon(.intelligence) }
-                    tabManager.opensFindBarAsking = true
-                    tabManager.isFindBarVisible = true
-                }
-                .keyboardShortcut(shortcuts[.askPage])
-                .disabled(
-                    addons.installed.contains(.intelligence)
-                        && (tabManager.unlockedContentTab?.url == nil || !Addons.canRun(IntelligenceKeys.askPage)))
-
-                Button(tabManager.isAgentPanelVisible ? "Hide Agent" : "Ask Agent…") {
-                    guard addons.installed.contains(.agent) else { return tabManager.card = .addon(.agent) }
-                    strip?.toggleAgent()
-                }
-                .keyboardShortcut(shortcuts[.agent])
-                .disabled(tabManager.kind != .main || SpaceLock.shared.isLocked(tabManager.currentSpace))
-
-                Divider()
-
-                Button("Export Backup…") { Task { await BackupIO.export(from: browser) } }
-                    .keyboardShortcut(shortcuts[.exportBackup])
-                Button("Restore from Backup…") { BackupIO.chooseAndRestore(into: browser) }
-                    .keyboardShortcut(shortcuts[.restoreBackup])
-                if Addons.ID.offered.contains(.easels), addons.arcEaselImport {
-                    Button("Import Arc Easels…") { tabManager.chooseArcEasels() }
-                        .disabled(tabManager.kind != .main)
-                }
-                Button("Import from Browser…") { ImportModel.open(in: browser) }
-                    .keyboardShortcut(shortcuts[.importBrowser])
-                    .disabled(browser.importer != nil)
-
-                Divider()
-
-                Button("Print…") {
-                    tabManager.unlockedContentTab?.printPage()
-                }
-                .keyboardShortcut(shortcuts[.print])
-                .disabled(tabManager.unlockedContentTab?.url == nil)
-
-                Menu("Export Page") {
-                    Button("PDF") { exportPage(.pdf) }
-                        .keyboardShortcut(shortcuts[.exportPDF])
-                    Button("Web Archive") { exportPage(.webArchive) }
-                        .keyboardShortcut(shortcuts[.exportArchive])
-                }
-                .disabled(tabManager.unlockedContentTab?.url == nil)
-
-                Menu("Capture") {
-                    Button("Element or Area…") { capture(nil) }
-                        .keyboardShortcut(shortcuts[.capture])
-                    Button("Visible Area") { capture(.visible) }
-                        .keyboardShortcut(shortcuts[.captureVisible])
-                    Button("Full Page") { capture(.fullPage) }
-                        .keyboardShortcut(shortcuts[.captureFull])
-                }
-                .disabled(tabManager.unlockedContentTab?.url == nil)
-
-                Button("Install as App…") {
-                    guard addons.installed.contains(.webApps) else { return tabManager.card = .addon(.webApps) }
-                    if let tab = tabManager.unlockedContentTab { WebApps.shared.askToInstall(tab) }
-                }
-                .keyboardShortcut(shortcuts[.installApp])
-                .disabled(addons.installed.contains(.webApps) && !(tabManager.unlockedContentTab.map(WebApps.canInstall) ?? false))
+            Button(browser.reopensFolderNext ? "Reopen Closed Folder" : "Reopen Closed Tab") {
+                shown(browser).reopenLastClosedTab()
             }
+            .keyboardShortcut(shortcuts[.reopenClosed])
+            // incognito keeps no closed tabs, and never reopens the browser's
+            .disabled(windows.current?.kind == .incognito || !browser.canReopenClosed)
 
-            CommandGroup(replacing: .undoRedo) {
-                Button(undoRoute.undoTitle) { undoRoute.perform(redo: false) }
-                    .keyboardShortcut("z")
-                    .disabled(!undoRoute.canUndo)
-                Button(undoRoute.redoTitle) { undoRoute.perform(redo: true) }
-                    .keyboardShortcut("z", modifiers: [.command, .shift])
-                    .disabled(!undoRoute.canRedo)
+            Button((strip?.unlockedContentTab?.isPinned ?? false) ? "Unpin Tab" : "Pin Tab") {
+                if let strip, let tab = strip.unlockedContentTab { strip.togglePin(tab) }
             }
+            .keyboardShortcut(shortcuts[.pin])
+            .disabled(strip?.unlockedContentTab == nil)
 
-            CommandGroup(after: .pasteboard) {
-                Button("Paste and Match Style") {
-                    NSApp.sendAction(#selector(NSTextView.pasteAsPlainText(_:)), to: nil, from: nil)
-                }
-                .keyboardShortcut(shortcuts[.pasteMatch])
-                Button("Payment Card Vault…") { strip?.toggleCardVault() }
-                    .keyboardShortcut(shortcuts[.cardVault])
-                    .disabled(strip == nil || SpaceLock.shared.isLocked(tabManager.currentSpace))
+            Button("Duplicate Tab") {
+                if let strip, let tab = strip.unlockedContentTab { strip.duplicateTab(tab) }
             }
+            .keyboardShortcut(shortcuts[.duplicate])
+            .disabled(strip?.unlockedContentTab?.url == nil)
 
-            CommandGroup(replacing: .sidebar) {}
-            CommandGroup(replacing: .help) {
-                Button("Send Feedback…") { FeedbackDraft.open(in: strip ?? browser) }
-                    .keyboardShortcut(shortcuts[.feedback])
+            Button("Clear Today's Tabs") {
+                strip?.clearTodayTabs()
             }
+            .keyboardShortcut(shortcuts[.clearToday])
+            .disabled((strip?.currentSpace.todayTabs.count ?? 0) < 2)
 
-            CommandGroup(before: .toolbar) {
+            Button("Tidy Tabs") {
+                strip?.tidyTabs()
+            }
+            .keyboardShortcut(shortcuts[.sortTabs])
+            .disabled(strip?.kind != .main || (strip?.currentSpace.todayTabs.count ?? 0) < 2)
+
+            Button("Open Anything…") {
+                GlobalHotkey.shared.fire()
+            }
+            .keyboardShortcut("n", modifiers: [.command, .option])
+
+            Button("Open File…") {
+                openLocalFile()
+            }
+            .keyboardShortcut(shortcuts[.openFile])
+
+            Divider()
+
+            Button("Copy Page Link") {
+                tabManager.unlockedContentTab?.copyLink()
+            }
+            .keyboardShortcut(shortcuts[.copyURL])
+            .disabled(tabManager.unlockedContentTab?.url == nil)
+
+            Button("Copy Page Link as Markdown") {
+                tabManager.unlockedContentTab?.copyLink(asMarkdown: true)
+            }
+            .keyboardShortcut(shortcuts[.copyMarkdown])
+            .disabled(tabManager.unlockedContentTab?.url == nil)
+
+            Divider()
+
+            Button("Open Location…") {
+                shown(tabManager).urlFieldFocusRequest += 1
+            }
+            .keyboardShortcut(shortcuts[.openLocation])
+
+            Button("Find…") {
+                tabManager.opensFindBarAsking = false
+                tabManager.isFindBarVisible = true
+            }
+            .keyboardShortcut(shortcuts[.find])
+
+            Button("Find Next") {
+                tabManager.findNextRequest += 1
+            }
+            .keyboardShortcut(shortcuts[.findNext])
+            .disabled(!tabManager.isFindBarVisible)
+
+            Button("Find Previous") {
+                tabManager.findPreviousRequest += 1
+            }
+            .keyboardShortcut(shortcuts[.findPrevious])
+            .disabled(!tabManager.isFindBarVisible)
+
+            Button("Ask About This Page…") {
+                guard addons.installed.contains(.intelligence) else { return tabManager.card = .addon(.intelligence) }
+                tabManager.opensFindBarAsking = true
+                tabManager.isFindBarVisible = true
+            }
+            .keyboardShortcut(shortcuts[.askPage])
+            .disabled(
+                addons.installed.contains(.intelligence)
+                    && (tabManager.unlockedContentTab?.url == nil || !Addons.canRun(IntelligenceKeys.askPage)))
+
+            Button(tabManager.isAgentPanelVisible ? "Hide Agent" : "Ask Agent…") {
+                guard addons.installed.contains(.agent) else { return tabManager.card = .addon(.agent) }
+                strip?.toggleAgent()
+            }
+            .keyboardShortcut(shortcuts[.agent])
+            .disabled(tabManager.kind != .main || SpaceLock.shared.isLocked(tabManager.currentSpace))
+
+            Divider()
+
+            Button("Export Backup…") { Task { await BackupIO.export(from: browser) } }
+                .keyboardShortcut(shortcuts[.exportBackup])
+            Button("Restore from Backup…") { BackupIO.chooseAndRestore(into: browser) }
+                .keyboardShortcut(shortcuts[.restoreBackup])
+            if Addons.ID.offered.contains(.easels), addons.arcEaselImport {
+                Button("Import Arc Easels…") { tabManager.chooseArcEasels() }
+                    .disabled(tabManager.kind != .main)
+            }
+            Button("Import from Browser…") { ImportModel.open(in: browser) }
+                .keyboardShortcut(shortcuts[.importBrowser])
+                .disabled(browser.importer != nil)
+
+            Divider()
+
+            Button("Print…") {
+                tabManager.unlockedContentTab?.printPage()
+            }
+            .keyboardShortcut(shortcuts[.print])
+            .disabled(tabManager.unlockedContentTab?.url == nil)
+
+            Menu("Export Page") {
+                Button("PDF") { exportPage(.pdf) }
+                    .keyboardShortcut(shortcuts[.exportPDF])
+                Button("Web Archive") { exportPage(.webArchive) }
+                    .keyboardShortcut(shortcuts[.exportArchive])
+            }
+            .disabled(tabManager.unlockedContentTab?.url == nil)
+
+            Menu("Capture") {
+                Button("Element or Area…") { capture(nil) }
+                    .keyboardShortcut(shortcuts[.capture])
+                Button("Visible Area") { capture(.visible) }
+                    .keyboardShortcut(shortcuts[.captureVisible])
+                Button("Full Page") { capture(.fullPage) }
+                    .keyboardShortcut(shortcuts[.captureFull])
+            }
+            .disabled(tabManager.unlockedContentTab?.url == nil)
+
+            Button("Install as App…") {
+                guard addons.installed.contains(.webApps) else { return tabManager.card = .addon(.webApps) }
+                if let tab = tabManager.unlockedContentTab { WebApps.shared.askToInstall(tab) }
+            }
+            .keyboardShortcut(shortcuts[.installApp])
+            .disabled(addons.installed.contains(.webApps) && !(tabManager.unlockedContentTab.map(WebApps.canInstall) ?? false))
+        }
+
+        CommandGroup(replacing: .undoRedo) {
+            Button(undoRoute.undoTitle) { undoRoute.perform(redo: false) }
+                .keyboardShortcut("z")
+                .disabled(!undoRoute.canUndo)
+            Button(undoRoute.redoTitle) { undoRoute.perform(redo: true) }
+                .keyboardShortcut("z", modifiers: [.command, .shift])
+                .disabled(!undoRoute.canRedo)
+        }
+
+        CommandGroup(replacing: .sidebar) {}
+        CommandGroup(replacing: .help) {
+            Button("Send Feedback…") { FeedbackDraft.open(in: strip ?? browser) }
+                .keyboardShortcut(shortcuts[.feedback])
+        }
+    }
+
+    @CommandsBuilder
+    private var browserCommands: some Commands {
+        windowCommands
+        CommandGroup(after: .pasteboard) {
+            Button("Paste and Match Style") {
+                NSApp.sendAction(#selector(NSTextView.pasteAsPlainText(_:)), to: nil, from: nil)
+            }
+            .keyboardShortcut(shortcuts[.pasteMatch])
+            Button("Payment Card Vault…") { strip?.toggleCardVault() }
+                .keyboardShortcut(shortcuts[.cardVault])
+                .disabled(strip == nil || SpaceLock.shared.isLocked(tabManager.currentSpace))
+        }
+
+        CommandGroup(before: .toolbar) {
                 Button("Zoom In") {
                     tabManager.unlockedContentTab?.zoomIn()
                 }
@@ -694,44 +756,6 @@ struct ArtemisApp: App {
                     .disabled(!tabManager.isSharedBrowser)
                 }
             }
-        }
-
-        // blank normal windows: independent local space, never restored or handed an external link
-        WindowGroup(id: BlankWindow.id) {
-            BlankWindowRoot()
-                .environment(ExtensionManager.shared)
-                .navigationTitle("")
-        }
-        .restorationBehavior(.disabled)
-        .defaultLaunchBehavior(.suppressed)
-        .handlesExternalEvents(matching: [])
-        .defaultSize(width: 1000, height: 640)
-        .windowStyle(.hiddenTitleBar)
-        .windowToolbarStyle(.unifiedCompact)
-        .windowResizability(.contentMinSize)
-        .commands { CommandGroup(replacing: .saveItem) {} }
-
-        // incognito: never restored, opened at launch, or handed an external link
-        WindowGroup(id: IncognitoWindow.id) {
-            IncognitoWindowRoot()
-                .environment(ExtensionManager.shared)
-                .navigationTitle("")
-        }
-        .restorationBehavior(.disabled)
-        .defaultLaunchBehavior(.suppressed)
-        .handlesExternalEvents(matching: [])
-        .defaultSize(width: 1000, height: 640)
-        .windowStyle(.hiddenTitleBar)
-        .windowToolbarStyle(.unifiedCompact)
-        .windowResizability(.contentMinSize)
-        // a scene's own Close (⌘W) shows while its window has focus and would close it outright
-        .commands { CommandGroup(replacing: .saveItem) {} }
-
-        Settings {
-            SettingsView()
-                .environment(windows.browserOrSeed ?? seedManager)
-                .environment(ExtensionManager.shared)
-        }
     }
 
     /// ⌘O: each picked file opens in a tab

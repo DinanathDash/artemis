@@ -159,8 +159,82 @@ extension View {
     /// show a styled tooltip after a brief hover. `style` picks cursor-attached
     /// (default) or a pill centred above the control. `keys` are keycap glyphs for
     /// the control's shortcut (e.g. ["⌘", "S"]) shown as space-tinted caps.
-    func tooltip(_ text: String, keys: [String] = [], style: TooltipStyle = .cursor) -> some View {
-        modifier(TooltipModifier(text: text, keys: keys, style: style))
+    func tooltip(
+        _ text: String, keys: [String] = [], style: TooltipStyle = .cursor, accessibility: Bool = true
+    ) -> some View {
+        modifier(TooltipModifier(text: text, keys: keys, style: style, labelsAccessibility: accessibility))
+    }
+
+    /// shows a tab's live memory usage in its tooltip only while hovered
+    func tabMemoryTooltip(_ tab: BrowserTab, title: String? = nil) -> some View {
+        modifier(TabMemoryModifier(tab: tab, title: title))
+    }
+}
+
+private struct TabMemoryKey: Equatable {
+    let hovering: Bool
+    let tabID: UUID
+    let hibernated: Bool
+    let generation: Int
+}
+
+private struct TabMemoryModifier: ViewModifier {
+    @Environment(TooltipState.self) private var environmentState: TooltipState?
+    let tab: BrowserTab
+    let title: String?
+    @State private var isHovering = false
+    @State private var memoryLabel: String?
+
+    func body(content: Content) -> some View {
+        let text =
+            if let title {
+                memoryLabel.map { "\(title) · \($0)" } ?? title
+            } else {
+                memoryLabel ?? ""
+            }
+        let key = TabMemoryKey(
+            hovering: isHovering,
+            tabID: tab.id,
+            hibernated: tab.isHibernated,
+            generation: tab.webViewGeneration
+        )
+        content
+            .onHover { isHovering = $0 }
+            .onDisappear {
+                isHovering = false
+                memoryLabel = nil
+            }
+            .task(id: key) {
+                guard isHovering else {
+                    if memoryLabel != nil { memoryLabel = nil }
+                    return
+                }
+                let tooltipState = environmentState ?? TooltipState.fallback
+                if tooltipState?.warm != true {
+                    do {
+                        try await Task.sleep(for: .milliseconds(1200))
+                    } catch {
+                        return
+                    }
+                }
+                while !Task.isCancelled, isHovering {
+                    if tooltipState?.isSuppressed != true {
+                        let usage = await tab.sampleMemoryUsage()
+                        guard !Task.isCancelled else { return }
+                        let next = usage?.label(prefixed: title == nil)
+                        if memoryLabel != next { memoryLabel = next }
+                        if usage == nil || usage?.isSleeping == true || usage?.isUnloaded == true {
+                            return
+                        }
+                    }
+                    do {
+                        try await Task.sleep(for: .seconds(1.5))
+                    } catch {
+                        return
+                    }
+                }
+            }
+            .tooltip(text, accessibility: title != nil)
     }
 }
 
@@ -170,6 +244,7 @@ private struct TooltipModifier: ViewModifier {
     let text: String
     let keys: [String]
     let style: TooltipStyle
+    let labelsAccessibility: Bool
 
     /// identifies this control as the owner of the shown tooltip, so leaving it
     /// only clears the bubble if it's still ours (not a neighbour's that took over)
@@ -191,14 +266,45 @@ private struct TooltipModifier: ViewModifier {
 
     private func leave(_ state: TooltipState) {
         hovering = false
+        place.hoverEnteredAt = nil
         showTask?.cancel()
+        showTask = nil
         state.hide(id: id)
     }
 
+    private func startHover(state: TooltipState, enteredAt: CFAbsoluteTime) {
+        hovering = true
+        place.window = NSWindow.windowNumber(at: NSEvent.mouseLocation, belowWindowWithWindowNumber: 0)
+        showTask?.cancel()
+        // warm → appear instantly; cold → wait out the remaining dwell
+        if state.warm {
+            state.show(bubble)
+        } else {
+            let elapsedMS = Int((CFAbsoluteTimeGetCurrent() - enteredAt) * 1000)
+            let remainingMS = max(0, Self.delayMS - max(0, elapsedMS))
+            showTask = Task {
+                if remainingMS > 0 {
+                    do {
+                        try await Task.sleep(for: .milliseconds(remainingMS))
+                    } catch {
+                        return
+                    }
+                }
+                guard !Task.isCancelled else { return }
+                if !place.text.isEmpty, place.pointerInside { state.show(bubble) } else { hovering = false }
+            }
+        }
+    }
+
+    @ViewBuilder
     private func labelled(_ view: some View) -> some View {
-        view
-            .accessibilityLabel(text)
-            .accessibilityHint(keys.isEmpty ? "" : keys.joined(separator: " "))
+        if labelsAccessibility, !text.isEmpty {
+            view
+                .accessibilityLabel(text)
+                .accessibilityHint(keys.isEmpty ? "" : keys.joined(separator: " "))
+        } else {
+            view
+        }
     }
 
     @ViewBuilder
@@ -207,7 +313,9 @@ private struct TooltipModifier: ViewModifier {
             content
                 .onGeometryChange(for: CGRect.self, of: { $0.frame(in: .global) }) { frame in
                     place.frame = frame
-                    if hovering, !place.pointerInside { leave(state) }
+                    if !place.pointerInside {
+                        if hovering { leave(state) } else { place.hoverEnteredAt = nil }
+                    }
                 }
                 .onContinuousHover(coordinateSpace: .global) { phase in
                     switch phase {
@@ -218,37 +326,45 @@ private struct TooltipModifier: ViewModifier {
                         // a shown bubble rides the pointer rather than staying
                         // where it was first summoned
                         if state.active?.id == id { state.active?.cursor = loc }
-                        guard !hovering, place.pointerInside else { return }
-                        hovering = true
-                        place.window = NSWindow.windowNumber(at: NSEvent.mouseLocation, belowWindowWithWindowNumber: 0)
-                        showTask?.cancel()
-                        // warm → appear instantly; cold → wait out the dwell
-                        if state.warm {
-                            state.show(bubble)
-                        } else {
-                            showTask = Task {
-                                try? await Task.sleep(for: .milliseconds(Self.delayMS))
-                                guard !Task.isCancelled else { return }
-                                if place.pointerInside { state.show(bubble) } else { hovering = false }
-                            }
+                        guard place.pointerInside else { return }
+                        let now = CFAbsoluteTimeGetCurrent()
+                        if place.hoverEnteredAt == nil {
+                            place.hoverEnteredAt = now
+                            place.window = NSWindow.windowNumber(at: mouse, belowWindowWithWindowNumber: 0)
                         }
+                        guard !place.text.isEmpty, !hovering else { return }
+                        startHover(state: state, enteredAt: place.hoverEnteredAt ?? now)
                     case .ended:
                         leave(state)
                     }
                 }
                 .onDisappear {
                     place.frame = .null
+                    place.hoverEnteredAt = nil
+                    hovering = false
                     showTask?.cancel()
+                    showTask = nil
                     state.hideNow(id: id)
                 }
                 // a control whose label changes (e.g. Copy → Copied!) refreshes the
                 // live bubble in place, and a dwell still running shows the new label
-                .onChange(of: text, initial: true) { _, new in
+                .onChange(of: text, initial: true) { old, new in
                     place.text = new
-                    if state.active?.id == id { state.active?.text = new }
+                    if new.isEmpty {
+                        hovering = false
+                        showTask?.cancel()
+                        showTask = nil
+                        state.hideNow(id: id)
+                    } else if state.active?.id == id {
+                        state.active?.text = new
+                    } else if old.isEmpty, !hovering, let enteredAt = place.hoverEnteredAt, place.pointerInside {
+                        startHover(state: state, enteredAt: enteredAt)
+                    }
                 }
-        } else {
+        } else if labelsAccessibility, !text.isEmpty {
             content.help(text)
+        } else {
+            content
         }
     }
 
@@ -265,6 +381,7 @@ private final class AnchorBox {
     /// the window under the pointer as the hover began, which is the control's
     var window = 0
     var text = ""
+    var hoverEnteredAt: CFAbsoluteTime?
     /// screen minus global on x, screen plus global on y, as of the last hover event
     var shift: CGPoint = .zero
     /// the pointer is on the control as it stands now; never once it has gone (frame .null)

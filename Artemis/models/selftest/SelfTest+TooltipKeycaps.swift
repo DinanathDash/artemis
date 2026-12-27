@@ -52,6 +52,19 @@ extension SelfTest {
         record(
             "tooltip: and one whose shortcut goes stops watching",
             withKeys > 0 && afterLosingKeys == 0, "\(afterLosingKeys) left")
+
+        let blankTab = BrowserTab(configuration: BrowserTab.defaultConfiguration(dataStore: manager.currentProfile.dataStore))
+        let loadedTab = manager.newTab(select: false)
+        defer { manager.close(loadedTab) }
+        await navigate(loadedTab, to: URL(string: "https://memory.selftest.example/")!)
+        await settle { (loadedTab.memoryUsage()?.bytes ?? 0) > 0 }
+        let liveLabel = loadedTab.memoryLabel()
+        loadedTab.hibernate()
+        let sleepingLabel = loadedTab.memoryLabel()
+        record(
+            "tab memory: loaded tab reports footprint, hibernated reports sleeping, uncreated blank reports none",
+            blankTab.memoryLabel() == nil && (liveLabel?.hasPrefix("Memory: ") == true) && sleepingLabel == "Memory: Sleeping",
+            "blank=\(blankTab.memoryLabel() ?? "nil") live=\(liveLabel ?? "nil") sleeping=\(sleepingLabel ?? "nil")")
     }
 }
 #endif

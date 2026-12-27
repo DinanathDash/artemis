@@ -2376,13 +2376,17 @@ private struct SplitSegmentCell: View {
     var body: some View {
         let shown = isHovering ? control : nil
         HStack(spacing: 6) {
-            favicon
-            Text(tab.displayTitle)
-                .font(.system(size: metrics.fontSize))
-                .lineLimit(1)
-                .foregroundStyle(ink)
-                .fadesWhenTooLong(tab.displayTitle)
-                .frame(maxWidth: .infinity, alignment: .leading)
+            HStack(spacing: 6) {
+                favicon
+                Text(tab.displayTitle)
+                    .font(.system(size: metrics.fontSize))
+                    .lineLimit(1)
+                    .foregroundStyle(ink)
+                    .fadesWhenTooLong(tab.displayTitle)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+            }
+            .contentShape(Rectangle())
+            .tabMemoryTooltip(tab)
             if let shown {
                 HoverIconButton(boxSize: metrics.closeBoxSize, inRow: true, action: shown.action) {
                     MinusCrossGlyph(isCross: shown.isCross)
@@ -2594,23 +2598,27 @@ struct TabRow: View {
     /// the ordinary row: favicon, title and accessory under one full-width highlight
     private var plainRow: some View {
         HStack(spacing: 8) {
-            faviconView
+            HStack(spacing: 8) {
+                faviconView
 
-            // the name, and — on the tab you're already on — the hint that says
-            // what clicking it again does. the hint slides up from under the
-            // name exactly as the pinned row's "Back to pinned URL" does
-            VStack(alignment: .leading, spacing: 1) {
-                titleText
-                if showsRenameHint {
-                    Text("Click to rename")
-                        .font(.caption)
-                        .foregroundStyle(ink.opacity(0.3))
-                        .lineLimit(1)
-                        .transition(Motion.slide(.bottom))
+                // the name, and — on the tab you're already on — the hint that says
+                // what clicking it again does. the hint slides up from under the
+                // name exactly as the pinned row's "Back to pinned URL" does
+                VStack(alignment: .leading, spacing: 1) {
+                    titleText
+                    if showsRenameHint {
+                        Text("Click to rename")
+                            .font(.caption)
+                            .foregroundStyle(ink.opacity(0.3))
+                            .lineLimit(1)
+                            .transition(Motion.slide(.bottom))
+                    }
                 }
+                .animation(Motion.pop, value: showsRenameHint)
+                .frame(maxWidth: .infinity, alignment: .leading)
             }
-            .animation(Motion.pop, value: showsRenameHint)
-            .frame(maxWidth: .infinity, alignment: .leading)
+            .contentShape(Rectangle())
+            .tabMemoryTooltip(tab)
             // hovered, the ✕ sits as far from the title's end as from the row's end (8: the stack's spacing)
             .padding(.trailing, showsHover ? metrics.rowTrailingPadding - 8 : 3)
 
@@ -2671,6 +2679,8 @@ struct TabRow: View {
                     }
                 }
                 .frame(maxWidth: .infinity, alignment: .leading)
+                .contentShape(Rectangle())
+                .tabMemoryTooltip(tab)
                 accessory(visible: textHovering && !dragInProgress)
             }
             .animation(Motion.pop, value: iconHovering)

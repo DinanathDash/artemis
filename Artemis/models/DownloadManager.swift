@@ -3,6 +3,7 @@
 
 import AppKit
 import SwiftUI
+import UniformTypeIdentifiers
 import WebKit
 
 /// a single in-flight or completed download
@@ -16,8 +17,11 @@ final class DownloadItem: NSObject, Identifiable {
     private(set) var filename = "Download"
     private(set) var state: State = .downloading
     private(set) var fractionCompleted: Double = 0
-    /// bytes so far, while the server hasn't said how many are coming
-    private(set) var unsizedBytes: Int64?
+    private(set) var bytesReceived: Int64 = 0
+    /// expected total size when known; nil for chunked/unsized responses
+    private(set) var totalBytes: Int64?
+    private(set) var bytesPerSecond: Double?
+    private(set) var secondsRemaining: TimeInterval?
     private(set) var destination: URL?
     private(set) var errorText: String?
 
@@ -32,6 +36,9 @@ final class DownloadItem: NSObject, Identifiable {
     func isFrom(_ webView: WKWebView) -> Bool { download?.webView === webView }
     @ObservationIgnored private var progressObservation: NSKeyValueObservation?
     @ObservationIgnored private var bytesObservation: NSKeyValueObservation?
+    @ObservationIgnored private var totalObservation: NSKeyValueObservation?
+    @ObservationIgnored private let sampleLock = NSLock()
+    @ObservationIgnored private var rateSample = RateSample()
     /// the name the requester chose, over the one the response suggests
     @ObservationIgnored private let preferredFilename: String?
     /// where WebKit writes until the download finishes: `name.download`, so Finder,
@@ -39,6 +46,24 @@ final class DownloadItem: NSObject, Identifiable {
     @ObservationIgnored private var partial: URL?
     /// `destination` came from a save panel, which has already confirmed replacing a file there
     @ObservationIgnored private var replacesDestination = false
+
+    private struct RateSample {
+        let startTime = CFAbsoluteTimeGetCurrent()
+        var lastRateTime = CFAbsoluteTimeGetCurrent()
+        var lastRateBytes: Int64 = 0
+        var emaRate: Double?
+        var lastPublishTime: CFAbsoluteTime = 0
+        var lastPublishedBytes: Int64 = -1
+        var lastPublishedTotal: Int64?
+        var lastPublishedFraction = -1.0
+        var isStopped = false
+        var publishPending = false
+        var pendingFraction: Double = 0
+        var pendingBytes: Int64 = 0
+        var pendingTotal: Int64?
+        var pendingSpeed: Double?
+        var pendingETA: TimeInterval?
+    }
 
     init(download: WKDownload, filename: String? = nil, into agentFolder: URL? = nil) {
         self.download = download
@@ -48,31 +73,198 @@ final class DownloadItem: NSObject, Identifiable {
         isBlocked = false
         super.init()
         download.delegate = self
-        // whole percents only: every view showing progress redraws per update
-        var sent = -1.0
         progressObservation = download.progress.observe(
             \.fractionCompleted, options: [.initial, .new]
         ) { [weak self] progress, _ in
-            let fraction = progress.fractionCompleted
-            guard fraction - sent >= 0.01 || fraction >= 1 else { return }
-            sent = fraction
-            DispatchQueue.main.async {
-                self?.fractionCompleted = fraction
+            self?.sampleProgress(progress)
+        }
+        bytesObservation = download.progress.observe(
+            \.completedUnitCount, options: [.initial, .new]
+        ) { [weak self] progress, _ in
+            self?.sampleProgress(progress)
+        }
+        totalObservation = download.progress.observe(
+            \.totalUnitCount, options: [.initial, .new]
+        ) { [weak self] progress, _ in
+            self?.sampleProgress(progress)
+        }
+    }
+
+    deinit {
+        progressObservation?.invalidate()
+        bytesObservation?.invalidate()
+        totalObservation?.invalidate()
+    }
+
+    private func stopObserving() {
+        sampleLock.lock()
+        rateSample.isStopped = true
+        rateSample.publishPending = false
+        sampleLock.unlock()
+        progressObservation?.invalidate()
+        progressObservation = nil
+        bytesObservation?.invalidate()
+        bytesObservation = nil
+        totalObservation?.invalidate()
+        totalObservation = nil
+    }
+
+    nonisolated private func sampleProgress(_ progress: Progress) {
+        let now = CFAbsoluteTimeGetCurrent()
+        let fraction = progress.fractionCompleted
+        let received = max(0, progress.completedUnitCount)
+        let total: Int64? = progress.totalUnitCount > 0 ? progress.totalUnitCount : nil
+        let throughput = progress.throughput.map(Double.init)
+        let progressETA = progress.estimatedTimeRemaining
+
+        sampleLock.lock()
+        guard !rateSample.isStopped else {
+            sampleLock.unlock()
+            return
+        }
+        let dt = now - rateSample.lastRateTime
+        if dt >= 0.5 {
+            let delta = max(0, received - rateSample.lastRateBytes)
+            let instant = Double(delta) / dt
+            rateSample.emaRate = rateSample.emaRate.map { $0 * 0.65 + instant * 0.35 } ?? instant
+            rateSample.lastRateTime = now
+            rateSample.lastRateBytes = received
+        }
+        let speed = rateSample.emaRate ?? (
+            (now - rateSample.startTime >= 0.25 && received > 0)
+                ? Double(received) / (now - rateSample.startTime)
+                : throughput
+        )
+        let eta: TimeInterval? =
+            if let total, total > received, let speed, speed >= 1 {
+                Double(total - received) / speed
+            } else if let progressETA, progressETA > 0 {
+                progressETA
+            } else {
+                nil
+            }
+        let fractionChanged =
+            abs(fraction - rateSample.lastPublishedFraction) >= 0.01
+            || (fraction >= 1 && rateSample.lastPublishedFraction < 1)
+        let detailsChanged =
+            total != rateSample.lastPublishedTotal
+            || (total.map { received >= $0 } ?? false)
+            || (rateSample.lastPublishedBytes <= 0 && received > 0)
+            || (now - rateSample.lastPublishTime >= 0.5)
+            || (received - rateSample.lastPublishedBytes >= (1 << 18) && now - rateSample.lastPublishTime >= 0.15)
+        var shouldSchedule = false
+        if fractionChanged || detailsChanged {
+            if detailsChanged {
+                rateSample.lastPublishTime = now
+                rateSample.lastPublishedBytes = received
+                rateSample.lastPublishedTotal = total
+            }
+            if fractionChanged {
+                rateSample.lastPublishedFraction = fraction
+            }
+            rateSample.pendingFraction = fraction
+            rateSample.pendingBytes = received
+            rateSample.pendingTotal = total
+            rateSample.pendingSpeed = speed
+            rateSample.pendingETA = eta
+            if !rateSample.publishPending {
+                rateSample.publishPending = true
+                shouldSchedule = true
             }
         }
-        // whole MB only, for the same reason
-        var counted: Int64 = -(1 << 20)
-        bytesObservation = download.progress.observe(\.completedUnitCount) { [weak self] progress, _ in
-            let bytes = progress.completedUnitCount
-            guard progress.totalUnitCount < 0, bytes - counted >= 1 << 20 else { return }
-            counted = bytes
-            DispatchQueue.main.async { self?.unsizedBytes = bytes }
+        sampleLock.unlock()
+
+        guard shouldSchedule else { return }
+        DispatchQueue.main.async { [weak self] in
+            self?.flushProgress()
         }
+    }
+
+    private func flushProgress() {
+        sampleLock.lock()
+        let stopped = rateSample.isStopped
+        let fraction = rateSample.pendingFraction
+        let received = rateSample.pendingBytes
+        let total = rateSample.pendingTotal
+        let speed = rateSample.pendingSpeed
+        let eta = rateSample.pendingETA
+        rateSample.publishPending = false
+        sampleLock.unlock()
+
+        guard !stopped, state == .downloading else { return }
+        if fractionCompleted != fraction { fractionCompleted = fraction }
+        if bytesReceived != received { bytesReceived = received }
+        if totalBytes != total { totalBytes = total }
+        if bytesPerSecond != speed { bytesPerSecond = speed }
+        if secondsRemaining != eta { secondsRemaining = eta }
+    }
+
+    private static let fileByteFormatter: ByteCountFormatter = {
+        let formatter = ByteCountFormatter()
+        formatter.countStyle = .file
+        return formatter
+    }()
+
+    static func formatBytes(_ count: Int64) -> String {
+        fileByteFormatter.string(fromByteCount: count)
+    }
+
+    private static var iconCache: [String: NSImage] = [:]
+
+    static func fileIcon(for filename: String) -> NSImage {
+        let ext = (filename as NSString).pathExtension.lowercased()
+        if let cached = iconCache[ext] { return cached }
+        let type = UTType(filenameExtension: ext) ?? .data
+        let image = NSWorkspace.shared.icon(for: type)
+        if iconCache.count >= 64 { iconCache.removeAll(keepingCapacity: true) }
+        iconCache[ext] = image
+        return image
+    }
+
+    private static let remainingFormatter: DateComponentsFormatter = {
+        let formatter = DateComponentsFormatter()
+        formatter.allowedUnits = [.day, .hour, .minute, .second]
+        formatter.unitsStyle = .abbreviated
+        formatter.maximumUnitCount = 2
+        formatter.zeroFormattingBehavior = .dropLeading
+        return formatter
+    }()
+
+    static func formatRemaining(_ seconds: TimeInterval) -> String {
+        let clamped = max(1, Int(seconds.rounded()))
+        return remainingFormatter.string(from: TimeInterval(clamped)) ?? "\(clamped)s"
     }
 
     /// how far it has got: a percentage, or the bytes so far while the size is unknown
     var progressText: String {
-        unsizedBytes.map { ByteCountFormatter.string(fromByteCount: $0, countStyle: .file) } ?? "\(Int(fractionCompleted * 100))%"
+        totalBytes == nil && bytesReceived > 0 ? Self.formatBytes(bytesReceived) : "\(Int(fractionCompleted * 100))%"
+    }
+
+    /// safari-style progress line: received of total, speed, and remaining time
+    var detailText: String {
+        switch state {
+        case .downloading:
+            var parts: [String] = []
+            if let totalBytes {
+                parts.append("\(Self.formatBytes(bytesReceived)) of \(Self.formatBytes(totalBytes))")
+            } else if bytesReceived > 0 {
+                parts.append(Self.formatBytes(bytesReceived))
+            }
+            if let bytesPerSecond, bytesPerSecond >= 1 {
+                parts.append("\(Self.formatBytes(Int64(bytesPerSecond)))/s")
+            }
+            if let secondsRemaining, secondsRemaining >= 1 {
+                parts.append("\(Self.formatRemaining(secondsRemaining)) left")
+            }
+            return parts.isEmpty ? "Starting…" : parts.joined(separator: " · ")
+        case .finished:
+            let finalSize = totalBytes ?? (bytesReceived > 0 ? bytesReceived : nil)
+            return finalSize.map(Self.formatBytes) ?? ""
+        case .failed:
+            return errorText ?? "Failed"
+        case .cancelled:
+            return ""
+        }
     }
 
     init(blocked filename: String, isPrivate: Bool) {
@@ -101,7 +293,12 @@ final class DownloadItem: NSObject, Identifiable {
 
     func cancel() {
         state = .cancelled
-        download?.cancel()
+        bytesPerSecond = nil
+        secondsRemaining = nil
+        stopObserving()
+        let active = download
+        download = nil
+        active?.cancel()
         // the path stays known, so a finish WebKit already had in flight is deleted too
         if let partial { try? FileManager.default.removeItem(at: partial) }
         DownloadManager.shared.changed(self)
@@ -273,6 +470,8 @@ extension DownloadItem: WKDownloadDelegate {
     }
 
     func downloadDidFinish(_ download: WKDownload) {
+        stopObserving()
+        self.download = nil
         guard state != .cancelled else { return discardPartial() }
         if let partial, let destination {
             do {
@@ -290,6 +489,11 @@ extension DownloadItem: WKDownloadDelegate {
             }
             self.partial = nil
         }
+        fractionCompleted = 1
+        bytesPerSecond = nil
+        secondsRemaining = nil
+        if let total = totalBytes, bytesReceived < total { bytesReceived = total }
+        else if totalBytes == nil, bytesReceived > 0 { totalBytes = bytesReceived }
         state = .finished
         DownloadManager.shared.changed(self)
         debugLog("download finished: \(filename)")
@@ -297,6 +501,8 @@ extension DownloadItem: WKDownloadDelegate {
 
     func download(_ download: WKDownload, didFailWithError error: Error, resumeData: Data?) {
         debugLog("download FAILED: \(error as NSError) userInfo: \((error as NSError).userInfo)")
+        stopObserving()
+        self.download = nil
         discardPartial()
         guard state != .cancelled else { return }
 
@@ -306,6 +512,8 @@ extension DownloadItem: WKDownloadDelegate {
             return
         }
 
+        bytesPerSecond = nil
+        secondsRemaining = nil
         state = .failed
         errorText = error.localizedDescription
         DownloadManager.shared.changed(self)
@@ -359,10 +567,11 @@ final class DownloadManager {
     /// what the sidebar's download pill shows: running and failed downloads, and
     /// finished ones for a few seconds
     private(set) var shelf: [DownloadItem] = []
+    @ObservationIgnored private var dismissTasks: [UUID: Task<Void, Never>] = [:]
 
     /// the share of everything on the shelf still running, of known size, that has arrived
     var fraction: Double {
-        let running = shelf.filter { $0.state == .downloading && $0.unsizedBytes == nil }
+        let running = shelf.filter { $0.state == .downloading && $0.totalBytes != nil }
         guard !running.isEmpty else { return shelf.contains { $0.state == .downloading } ? 0 : 1 }
         return running.map(\.fractionCompleted).reduce(0, +) / Double(running.count)
     }
@@ -370,8 +579,30 @@ final class DownloadManager {
     /// the shelf's progress: the share arrived, or the bytes so far while no running download has a known size
     var progressText: String {
         let running = shelf.filter { $0.state == .downloading }
-        guard !running.isEmpty, running.allSatisfy({ $0.unsizedBytes != nil }) else { return "\(Int(fraction * 100))%" }
-        return ByteCountFormatter.string(fromByteCount: running.compactMap(\.unsizedBytes).reduce(0, +), countStyle: .file)
+        guard !running.isEmpty, running.allSatisfy({ $0.totalBytes == nil && $0.bytesReceived > 0 }) else {
+            return "\(Int(fraction * 100))%"
+        }
+        return DownloadItem.formatBytes(running.map(\.bytesReceived).reduce(0, +))
+    }
+
+    /// aggregate received/total, speed, and remaining time across running shelf items
+    var detailText: String {
+        let running = shelf.filter { $0.state == .downloading }
+        guard !running.isEmpty else { return "" }
+        let received = running.reduce(Int64(0)) { $0 + $1.bytesReceived }
+        var parts: [String] = []
+        if running.allSatisfy({ $0.totalBytes != nil }) {
+            let total = running.compactMap(\.totalBytes).reduce(0, +)
+            parts.append("\(DownloadItem.formatBytes(received)) of \(DownloadItem.formatBytes(total))")
+        } else if received > 0 {
+            parts.append(DownloadItem.formatBytes(received))
+        }
+        let speed = running.compactMap(\.bytesPerSecond).filter { $0 >= 1 }.reduce(0, +)
+        if speed >= 1 { parts.append("\(DownloadItem.formatBytes(Int64(speed)))/s") }
+        if let remaining = running.compactMap(\.secondsRemaining).filter({ $0 >= 1 }).max() {
+            parts.append("\(DownloadItem.formatRemaining(remaining)) left")
+        }
+        return parts.isEmpty ? "Starting…" : parts.joined(separator: " · ")
     }
 
     func register(_ download: WKDownload, filename: String? = nil, into agentFolder: URL? = nil) {
@@ -415,6 +646,9 @@ final class DownloadManager {
 
     /// everything but what's still running, from the Library and the sidebar's shelf
     func clearFinished() {
+        for item in shelf where item.state != .downloading {
+            dismissTasks.removeValue(forKey: item.id)?.cancel()
+        }
         items.removeAll { $0.state != .downloading }
         shelf.removeAll { $0.state != .downloading }
     }
@@ -425,6 +659,7 @@ final class DownloadManager {
     }
 
     func dismiss(_ item: DownloadItem) {
+        dismissTasks.removeValue(forKey: item.id)?.cancel()
         shelf.removeAll { $0.id == item.id }
         updateDock()
     }
@@ -437,11 +672,20 @@ final class DownloadManager {
         case .finished:
             updateDock()
             if !NSApp.isActive { NSApp.requestUserAttention(.informationalRequest) }
-            Task {
-                try? await Task.sleep(for: .seconds(5))
-                dismiss(item)
+            let id = item.id
+            dismissTasks.removeValue(forKey: id)?.cancel()
+            dismissTasks[id] = Task { [weak self, weak item] in
+                do {
+                    try await Task.sleep(for: .seconds(5))
+                } catch {
+                    return
+                }
+                guard let self, !Task.isCancelled else { return }
+                self.dismissTasks.removeValue(forKey: id)
+                if let item { self.dismiss(item) }
             }
         case .failed, .downloading:
+            dismissTasks.removeValue(forKey: item.id)?.cancel()
             updateDock()
         }
     }
