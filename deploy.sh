@@ -35,12 +35,49 @@ if (( INSTALL && !ANY_TREE )) && [[ -n "$PIN" ]] && ! { [[ "$(git branch --show-
   exit 1
 fi
 
+RELEASE_BUNDLE_ID="app.artemisbrowser.Artemis"
+INSTALLED_BUNDLE_ID=""
+INSTALLED_MARKETING=""
+INSTALLED_BUILD=""
+if [[ -f "$INSTALLED/Contents/Info.plist" ]]; then
+  INSTALLED_BUNDLE_ID=$(/usr/libexec/PlistBuddy -c "Print :CFBundleIdentifier" "$INSTALLED/Contents/Info.plist" 2>/dev/null || true)
+  INSTALLED_MARKETING=$(/usr/libexec/PlistBuddy -c "Print :CFBundleShortVersionString" "$INSTALLED/Contents/Info.plist" 2>/dev/null || true)
+  INSTALLED_BUILD=$(/usr/libexec/PlistBuddy -c "Print :CFBundleVersion" "$INSTALLED/Contents/Info.plist" 2>/dev/null || true)
+fi
+
+if [[ -n "${ARTEMIS_BUNDLE_ID:-}" ]]; then
+  BUNDLE_ID="$ARTEMIS_BUNDLE_ID"
+elif [[ -d "$HOME/Library/Application Support/$RELEASE_BUNDLE_ID" ]]; then
+  BUNDLE_ID="$RELEASE_BUNDLE_ID"
+elif [[ -n "$INSTALLED_BUNDLE_ID" ]]; then
+  BUNDLE_ID="$INSTALLED_BUNDLE_ID"
+else
+  BUNDLE_ID="$RELEASE_BUNDLE_ID"
+fi
+
+if [[ -n "$INSTALLED_BUNDLE_ID" && "$INSTALLED_BUNDLE_ID" != "$BUNDLE_ID" ]]; then
+  echo "warning: $INSTALLED currently has bundle ID $INSTALLED_BUNDLE_ID; switching to $BUNDLE_ID" >&2
+fi
+
+if [[ "$INSTALLED_BUNDLE_ID" == "$BUNDLE_ID" ]]; then
+  MARKETING_VER="${MARKETING_VERSION:-${INSTALLED_MARKETING:-1.0}}"
+  BUILD_NUM="${CURRENT_PROJECT_VERSION:-${INSTALLED_BUILD:-1}}"
+else
+  MARKETING_VER="${MARKETING_VERSION:-1.0}"
+  BUILD_NUM="${CURRENT_PROJECT_VERSION:-1}"
+fi
+
 if (( BUILD )); then
-  echo "→ building ($CONFIG)"
+  echo "→ building ($CONFIG, $BUNDLE_ID $MARKETING_VER ($BUILD_NUM))"
   # always relinked: a build that doesn't relink regenerates the dSYM from the stripped, re-signed binary, empty
   rm -f "$BUILT/Contents/MacOS/Artemis"
-  xcodebuild -scheme Artemis -configuration "$CONFIG" -derivedDataPath .build build \
-    | { grep -E "error:|warning: .*(unused|never)|BUILD" || true; }
+  xcodebuild -scheme Artemis -configuration "$CONFIG" -derivedDataPath .build \
+    ARTEMIS_BUNDLE_ID="$BUNDLE_ID" \
+    MARKETING_VERSION="$MARKETING_VER" \
+    CURRENT_PROJECT_VERSION="$BUILD_NUM" \
+    ARTEMIS_FEED_URL="" \
+    ARTEMIS_CHANNEL="" \
+    build | { grep -E "error:|warning: .*(unused|never)|BUILD" || true; }
   plutil -replace ArtemisGitSHA -string "$(git rev-parse --short=8 HEAD)$(git diff --quiet HEAD || echo -dirty)" "$BUILT/Contents/Info.plist"
 
   if [[ "$CONFIG" == "Release" ]]; then
@@ -58,6 +95,11 @@ if (( BUILD )); then
     --entitlements "$ENTITLEMENTS" --generate-entitlement-der "$BUILT"
 fi
 (( INSTALL )) || { echo "built $BUILT ($(defaults read "$PWD/$BUILT/Contents/Info" ArtemisGitSHA))"; exit 0; }
+BUILT_BUNDLE_ID=$(/usr/libexec/PlistBuddy -c "Print :CFBundleIdentifier" "$BUILT/Contents/Info.plist" 2>/dev/null || true)
+[[ "$BUILT_BUNDLE_ID" == "$BUNDLE_ID" ]] || {
+  echo "refusing to install: $BUILT has bundle ID '$BUILT_BUNDLE_ID', expected '$BUNDLE_ID' (rebuild without --install-only)" >&2
+  exit 1
+}
 codesign --verify "$BUILT"
 
 echo "→ installing to $INSTALLED"

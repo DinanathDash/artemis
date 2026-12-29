@@ -70,9 +70,10 @@ PRODUCTS_DIR="$DERIVED/Build/Products/$CONFIG"
 PRODUCT="$PRODUCTS_DIR/Artemis.app"
 ENTITLEMENTS="$DERIVED/Build/Intermediates.noindex/Artemis.build/$CONFIG/Artemis.build/Artemis.app.xcent"
 
-# Preserve the existing /Applications/Artemis.app bundle ID and version so
-# AppStorageLocation (`~/Library/Application Support/<bundle-id>`) and
-# UserDefaults (`~/Library/Preferences/<bundle-id>.plist`) stay intact.
+# Resolve the release bundle ID so /Applications/Artemis.app stays attached to
+# the user's real profile (`~/Library/Application Support/app.artemisbrowser.Artemis`)
+# even if a prior build overwrote it with the xcodeproj default (`dev.findles.Artemis`).
+RELEASE_BUNDLE_ID="app.artemisbrowser.Artemis"
 INSTALLED_BUNDLE_ID=""
 INSTALLED_MARKETING=""
 INSTALLED_BUILD=""
@@ -84,16 +85,25 @@ fi
 
 if [[ -n "${ARTEMIS_BUNDLE_ID:-}" ]]; then
   BUNDLE_ID="$ARTEMIS_BUNDLE_ID"
+elif [[ -d "$HOME/Library/Application Support/$RELEASE_BUNDLE_ID" ]]; then
+  BUNDLE_ID="$RELEASE_BUNDLE_ID"
 elif [[ -n "$INSTALLED_BUNDLE_ID" ]]; then
   BUNDLE_ID="$INSTALLED_BUNDLE_ID"
-elif [[ -d "$HOME/Library/Application Support/app.artemisbrowser.Artemis" ]]; then
-  BUNDLE_ID="app.artemisbrowser.Artemis"
 else
-  BUNDLE_ID="dev.findles.Artemis"
+  BUNDLE_ID="$RELEASE_BUNDLE_ID"
 fi
 
-MARKETING_VER="${MARKETING_VERSION:-${INSTALLED_MARKETING:-1.0}}"
-BUILD_NUM="${CURRENT_PROJECT_VERSION:-${INSTALLED_BUILD:-1}}"
+if [[ -n "$INSTALLED_BUNDLE_ID" && "$INSTALLED_BUNDLE_ID" != "$BUNDLE_ID" ]]; then
+  echo "run_release.sh: warning: $TARGET currently has bundle ID $INSTALLED_BUNDLE_ID; switching to $BUNDLE_ID." >&2
+fi
+
+if [[ "$INSTALLED_BUNDLE_ID" == "$BUNDLE_ID" ]]; then
+  MARKETING_VER="${MARKETING_VERSION:-${INSTALLED_MARKETING:-1.0}}"
+  BUILD_NUM="${CURRENT_PROJECT_VERSION:-${INSTALLED_BUILD:-1}}"
+else
+  MARKETING_VER="${MARKETING_VERSION:-1.0}"
+  BUILD_NUM="${CURRENT_PROJECT_VERSION:-1}"
+fi
 IDENTITY=$(resolve_identity)
 
 if [[ -z "$IDENTITY" ]]; then
@@ -110,11 +120,14 @@ printf 'Version:    %s (%s)\n' "$MARKETING_VER" "$BUILD_NUM"
 printf 'Git SHA:    %s\n' "$GIT_SHA"
 printf 'Identity:   %s\n' "$IDENTITY"
 printf 'Target:     %s\n' "$TARGET"
+DATA_DIR_NAME="$BUNDLE_ID"
+[[ "$BUNDLE_ID" == "dev.findles.Artemis" ]] && DATA_DIR_NAME="Artemis"
+printf 'Data Dir:   %s\n' "$HOME/Library/Application Support/$DATA_DIR_NAME"
 
 if (( DRY_RUN )); then
   printf '\n[dry-run] Would build Artemis (%s), embed signed add-ons, verify signature' "$CONFIG"
   if (( INSTALL )); then
-    printf ', politely quit %s, swap %s via ditto without touching ~/Library' "$BUNDLE_ID" "$TARGET"
+    printf ', politely quit %s, swap %s via ditto without touching ~/Library' "${INSTALLED_BUNDLE_ID:-$BUNDLE_ID}" "$TARGET"
     (( RUN )) && printf ', and relaunch %s' "$TARGET"
   fi
   printf '.\n'
@@ -167,6 +180,11 @@ if (( BUILD )); then
 fi
 
 [[ -d "$PRODUCT" ]] || { echo "run_release.sh: product not found at $PRODUCT (run without --install-only)" >&2; exit 1; }
+BUILT_BUNDLE_ID=$(/usr/libexec/PlistBuddy -c "Print :CFBundleIdentifier" "$PRODUCT/Contents/Info.plist" 2>/dev/null || true)
+if [[ "$BUILT_BUNDLE_ID" != "$BUNDLE_ID" ]]; then
+  echo "run_release.sh: refusing to install: $PRODUCT has bundle ID '$BUILT_BUNDLE_ID', expected '$BUNDLE_ID' (rebuild without --install-only)." >&2
+  exit 1
+fi
 codesign --verify --deep --strict "$PRODUCT"
 
 if (( ! INSTALL )); then
