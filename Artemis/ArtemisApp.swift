@@ -423,6 +423,18 @@ struct ArtemisApp: App {
             Button("Payment Card Vault…") { strip?.toggleCardVault() }
                 .keyboardShortcut(shortcuts[.cardVault])
                 .disabled(strip == nil || SpaceLock.shared.isLocked(tabManager.currentSpace))
+            Button("AutoFill from Passwords…") {
+                let selector = NSSelectorFromString("_handleInsertFromPasswordsCommand:")
+                if let webView = tabManager.unlockedContentTab?.webView,
+                    NSApp.target(forAction: selector, to: nil, from: webView) != nil
+                {
+                    webView.window?.makeFirstResponder(webView)
+                    NSApp.sendAction(selector, to: nil, from: webView)
+                } else if let app = NSWorkspace.shared.urlForApplication(withBundleIdentifier: "com.apple.Passwords") {
+                    NSWorkspace.shared.openApplication(at: app, configuration: NSWorkspace.OpenConfiguration(), completionHandler: nil)
+                }
+            }
+            .disabled(strip == nil || SpaceLock.shared.isLocked(tabManager.currentSpace))
         }
 
         CommandGroup(before: .toolbar) {

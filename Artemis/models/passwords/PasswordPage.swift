@@ -153,6 +153,7 @@ enum PasswordPage {
       const has = (el, token) => autocomplete(el).split(/\\s+/).includes(token);
       const root = el => el.form || el.closest("form,[role=form]") || document.body;
       const passwords = r => [...r.querySelectorAll("input[type=password]")].filter(visible);
+      const webauthnFields = r => [...r.querySelectorAll('input[autocomplete~="webauthn" i]')].filter(texty);
       // a verification-code field is tagged, or named like one and shaped for a short number
       const codeName = /one.?time|otp|mfa|2fa|two.?factor|verif|passcode|security.?code|auth\\w*.?code|sms.?code/i;
       const notCode = /post|zip|promo|coupon|discount|gift|voucher|referr|country|area|captcha/i;
@@ -207,7 +208,7 @@ enum PasswordPage {
         }
         const { current, fresh, user } = seen.get(r);
         return codeField(t) ? "code" : fresh.includes(t) ? "new" : t === current ? "password"
-          : texty(t) && t === user ? "username" : null;
+          : texty(t) && (t === user || has(t, "webauthn")) ? "username" : null;
       }
 
       // `listed` rows are shown under the open field, which ↑ and ↓ walk to `chosen`
@@ -295,7 +296,10 @@ enum PasswordPage {
         if (e.target === field && e.key !== "Tab" && e.key !== "Shift") dismiss();
         if (e.key === "Enter" && e.target instanceof HTMLInputElement) submitted(root(e.target));
       }, true);
-      addEventListener("focusin", e => { if (e.isTrusted && Date.now() - gesture < 300) offer(e.target); }, true);
+      addEventListener("focusin", e => {
+        if (!e.isTrusted) return;
+        if (Date.now() - gesture < 300 || (e.target instanceof HTMLInputElement && has(e.target, "webauthn"))) offer(e.target);
+      }, true);
       addEventListener("focusout", e => { if (e.target === field) dismiss(); }, true);
       addEventListener("blur", e => { if (e.target === window) dismiss(); });
       addEventListener("scroll", dismiss, { capture: true, passive: true });
@@ -312,12 +316,12 @@ enum PasswordPage {
         if (keyKinds) post({ type: "keys", keys: null });
       });
 
-      // No document-wide observer: the input and password-field counts are polled every 250 ms for 5 s after load, a
-      // trusted gesture or a history move, else every 4 s and never while hidden; password fields with no size are
-      // watched for size. All of it stops once a form is reported.
+      // No document-wide observer: the input, password and webauthn field counts are polled every 250 ms for 5 s after
+      // load, a trusted gesture or a history move, else every 4 s and never while hidden; password fields with no size
+      // are watched for size. All of it stops once a form is reported.
       let reported = false, timer = 0, counts = "", active = 0, poller = 0;
       const inputs = document.getElementsByTagName("input");
-      const tally = () => inputs.length + ":" + document.querySelectorAll("input[type=password]").length;
+      const tally = () => inputs.length + ":" + document.querySelectorAll("input[type=password]").length + ":" + document.querySelectorAll('input[autocomplete~="webauthn" i]').length;
       const soon = () => { if (!reported) timer ||= setTimeout(scan, 150); };
       const appeared = new ResizeObserver(entries => {
         if (entries.some(e => e.contentRect.width > 1 && e.contentRect.height > 1)) soon();
@@ -327,7 +331,8 @@ enum PasswordPage {
         appeared.disconnect();
         if (reported) return;
         const all = passwords(document);
-        if (!all.length) {
+        const passkeyInputs = webauthnFields(document);
+        if (!all.length && !passkeyInputs.length) {
           for (const el of [...document.querySelectorAll("input[type=password]")].filter(el => el.offsetWidth <= 1).slice(0, 20)) {
             appeared.observe(el);
           }

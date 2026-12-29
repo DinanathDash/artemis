@@ -57,18 +57,18 @@ enum PasskeyPage {
         #r;
         constructor(t, r) {
           super(t, r.clientDataJSON);
-          this.#r = { ...r, attestationObject: decode(r.attestationObject),
+          this.#r = { ...r, algorithm: r.algorithm ?? -7, attestationObject: decode(r.attestationObject),
             authenticatorData: decode(r.authenticatorData), publicKey: decode(r.publicKey) };
         }
         get attestationObject() { return this.#r.attestationObject; }
         getAuthenticatorData() { return this.#r.authenticatorData.slice(0); }
         getPublicKey() { return this.#r.publicKey.slice(0); }
-        getPublicKeyAlgorithm() { return -7; }
+        getPublicKeyAlgorithm() { return this.#r.algorithm; }
         getTransports() { return ["internal"]; }
         toJSON() {
           return { clientDataJSON: this.#r.clientDataJSON, attestationObject: encode(this.#r.attestationObject),
             authenticatorData: this.#r.authenticatorData && encode(this.#r.authenticatorData),
-            transports: ["internal"], publicKey: encode(this.#r.publicKey), publicKeyAlgorithm: -7 };
+            transports: ["internal"], publicKey: encode(this.#r.publicKey), publicKeyAlgorithm: this.#r.algorithm };
         }
       }
       class AuthenticatorAssertionResponse extends AuthenticatorResponse {
@@ -116,6 +116,8 @@ enum PasskeyPage {
       async function ceremony(kind, options) {
         const pk = options.publicKey, signal = options.signal;
         if (signal?.aborted) throw aborted(signal);
+        const conditional = kind === "get" && options.mediation === "conditional";
+        const requestId = conditional ? crypto.randomUUID() : undefined;
         const request = kind === "create" ? {
           type: "create", challenge: encode(pk.challenge), rpId: pk.rp?.id,
           user: { id: encode(pk.user.id), name: String(pk.user.name ?? ""),
@@ -123,15 +125,37 @@ enum PasskeyPage {
           algorithms: (pk.pubKeyCredParams ?? []).map(p => p.alg),
           exclude: (pk.excludeCredentials ?? []).map(c => encode(c.id)),
         } : {
-          type: "get", conditional: options.mediation === "conditional", challenge: encode(pk.challenge), rpId: pk.rpId,
+          type: "get", conditional, requestId, challenge: encode(pk.challenge), rpId: pk.rpId,
           allow: (pk.allowCredentials ?? []).map(c => encode(c.id)),
         };
         const reply = await new Promise((resolve, reject) => {
-          signal?.addEventListener("abort", () => {
-            if (request.conditional) send({ type: "cancel" });
+          let settled = false;
+          const cleanup = () => {
+            signal?.removeEventListener("abort", onAbort);
+            if (conditional) removeEventListener("pagehide", onHide);
+          };
+          const cancel = () => {
+            if (conditional) send({ type: "cancel", requestId });
+          };
+          const onAbort = () => {
+            if (settled) return;
+            settled = true;
+            cleanup();
+            cancel();
             reject(aborted(signal));
-          });
-          send(request).then(resolve, reject);
+          };
+          const onHide = () => {
+            if (settled) return;
+            settled = true;
+            cleanup();
+            cancel();
+            reject(new DOMException("The operation was aborted.", "AbortError"));
+          };
+          signal?.addEventListener("abort", onAbort, { once: true });
+          if (conditional) addEventListener("pagehide", onHide, { once: true });
+          send(request).then(
+            value => { if (settled) return; settled = true; cleanup(); resolve(value); },
+            err => { if (settled) return; settled = true; cleanup(); reject(err); });
         });
         if (reply.error === "TypeError") throw new TypeError(reply.message);
         if (reply.error) throw new DOMException(reply.message, reply.error);

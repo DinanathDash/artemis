@@ -405,6 +405,12 @@ final class PasswordAutofill: NSObject, WKScriptMessageHandler {
                 usePasskey: { passkey in
                     self.closeSuggestions()
                     PasskeyBridge.shared.answer(passkey, for: tab.id)
+                },
+                autoFillPasswords: Self.systemAutoFillAction(for: tab).map { trigger in
+                    {
+                        self.closeSuggestions()
+                        trigger()
+                    }
                 })
             present(list, below: field, in: tab, from: target.frame)
         }
@@ -456,10 +462,30 @@ final class PasswordAutofill: NSObject, WKScriptMessageHandler {
 
     // MARK: - Keys
 
-    /// the field kinds a key serves from what `origin` has saved
+    /// invokes macOS's AutoFill › Passwords panel when exposed, or opens Apple Passwords otherwise
+    private static func systemAutoFillAction(for tab: BrowserTab) -> (() -> Void)? {
+        let selector = NSSelectorFromString("_handleInsertFromPasswordsCommand:")
+        if NSApp.target(forAction: selector, to: nil, from: tab.webView) != nil {
+            return { [weak tab] in
+                guard let webView = tab?.webView else { return }
+                webView.window?.makeFirstResponder(webView)
+                NSApp.sendAction(selector, to: nil, from: webView)
+            }
+        }
+        guard let app = NSWorkspace.shared.urlForApplication(withBundleIdentifier: "com.apple.Passwords") else {
+            return nil
+        }
+        return {
+            NSWorkspace.shared.openApplication(at: app, configuration: NSWorkspace.OpenConfiguration(), completionHandler: nil)
+        }
+    }
+
+    /// the field kinds a key serves from what `origin` has saved or waiting passkeys
     private func savedKinds(for origin: String, in tab: BrowserTab) -> [String] {
         let store = PasswordStore.shared
-        return (store.matches(for: origin, in: tab.loginProfile).isEmpty ? [] : ["username", "password"])
+        let hasLogins = !store.matches(for: origin, in: tab.loginProfile).isEmpty
+        let hasPasskey = !hasLogins && !PasskeyBridge.shared.offered(to: origin, in: tab).isEmpty
+        return (hasLogins ? ["username", "password"] : hasPasskey ? ["username"] : [])
             + (store.codeMatches(for: origin, in: tab.loginProfile).isEmpty ? [] : ["code"])
     }
 
@@ -570,6 +596,7 @@ struct LoginSuggestions: View {
     /// what the page's waiting conditional passkey request would take
     var passkeys: [SavedPasskey] = []
     var usePasskey: (SavedPasskey) -> Void = { _ in }
+    var autoFillPasswords: (() -> Void)? = nil
     /// the row ↑ and ↓ in the page have reached, an index into `rows`
     var highlighted: Int?
 
@@ -629,6 +656,9 @@ struct LoginSuggestions: View {
                     action: row.action)
             }
             Divider().padding(.vertical, 2)
+            if let autoFillPasswords {
+                SuggestionRow(icon: "key.viewfinder", title: "Passwords App…", detail: nil, action: autoFillPasswords)
+            }
             SuggestionRow(icon: "gearshape", title: "Manage Passwords…", detail: nil, action: manage)
         }
         .padding(6)

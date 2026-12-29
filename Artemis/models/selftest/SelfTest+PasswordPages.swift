@@ -462,8 +462,46 @@ extension SelfTest {
             return flags != "nil"
         }
         record(
-            "passkeys: a sign-in that reports user verification asked the owner itself, inside an open unlock",
+            "passkeys: a sign-in inside an open unlock reuses it without asking again",
+            asked == 0 && flags == "5", "asked \(asked), flags \(flags)")
+        _ = await read("""
+            window.__flags = undefined;
+            navigator.credentials.get({ mediation: "conditional", publicKey: { challenge: new Uint8Array(32) } }).then(
+              c => window.__flags = String(new Uint8Array(c.response.authenticatorData)[32]), e => window.__flags = e.name);
+            return 1
+            """)
+        await settle(.seconds(5)) { !PasskeyBridge.shared.offered(to: origin, in: tab).isEmpty }
+        asked = 0
+        flags = "nil"
+        OwnerUnlock.unlockedAt = nil
+        PasskeyBridge.shared.answer(waiting, for: tab.id)
+        await settle(.seconds(5)) {
+            flags = await read("return window.__flags ?? 'nil'")
+            return flags != "nil"
+        }
+        record(
+            "passkeys: a sign-in with no open unlock asks the owner once",
             asked == 1 && flags == "5", "asked \(asked), flags \(flags)")
+
+        await load(tab, html: """
+            <html><body><form><input id=wa autocomplete="webauthn" style="width:240px"></form>
+            <iframe id=sub srcdoc="<script>PublicKeyCredential.isUserVerifyingPlatformAuthenticatorAvailable().then(v => parent.__subUvpa = String(v))</script>"></iframe>
+            <script>
+            navigator.credentials.get({ mediation: "conditional", publicKey: { challenge: new Uint8Array(32) } }).catch(() => {});
+            </script></body></html>
+            """)
+        await settle(.seconds(5)) {
+            tab.loginTarget != nil && !PasskeyBridge.shared.offered(to: origin, in: tab).isEmpty
+        }
+        var subUvpa = "nil"
+        await settle(.seconds(5)) {
+            subUvpa = await read("return window.__subUvpa ?? 'nil'")
+            return subUvpa != "nil"
+        }
+        record("passkeys: an autocomplete=webauthn field without a password input is reported", tab.loginTarget != nil)
+        record("passkeys: a subframe receives the platform authenticator script", subUvpa == "true", subUvpa)
+        await settle { !keys().isEmpty }
+        record("passkeys: a waiting conditional request puts a key on the webauthn field", !keys().isEmpty)
         PasswordStore.shared.delete(waiting)
     }
 }

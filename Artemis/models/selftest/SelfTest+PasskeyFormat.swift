@@ -57,6 +57,14 @@ extension SelfTest {
         let expected = #"{"type":"webauthn.get","challenge":"c2VsZnRlc3Q","origin":"https://login.example.com","crossOrigin":false}"#
         record("passkeys: clientDataJSON keeps the spec's field order", String(decoding: clientData, as: UTF8.self) == expected,
                String(decoding: clientData, as: UTF8.self))
+        let crossClientData = Passkeys.clientDataJSON(
+            type: "webauthn.get", challenge: "c2VsZnRlc3Q", origin: "https://auth.example.com",
+            crossOrigin: true, topOrigin: "https://shop.test")
+        let crossExpected =
+            #"{"type":"webauthn.get","challenge":"c2VsZnRlc3Q","origin":"https://auth.example.com","crossOrigin":true,"topOrigin":"https://shop.test"}"#
+        record("passkeys: cross-origin clientDataJSON includes crossOrigin and topOrigin",
+               String(decoding: crossClientData, as: UTF8.self) == crossExpected,
+               String(decoding: crossClientData, as: UTF8.self))
 
         let assertion = Passkeys.authenticatorData(rpID: "example.com", verified: true)
         record("passkeys: assertion authData is 37 bytes with UP|UV", assertion.count == 37 && assertion[32] == 0x05)
@@ -77,6 +85,27 @@ extension SelfTest {
             signed.map { fresh.publicKey.isValidSignature($0, for: message) } == true
                 && reloaded?.rawRepresentation == fresh.publicKey.rawRepresentation,
             fresh.enclave ? "Secure Enclave" : "software key")
+
+        let rsa = Passkeys.makeRSAKey()
+        let rsaSig = rsa.flatMap {
+            try? Passkeys.sign(authData: assertion, clientData: clientData, blob: $0.blob, enclave: false, algorithm: Passkeys.rs256)
+        }
+        let rsaValid: Bool = {
+            guard let rsa, let rsaSig,
+                let priv = SecKeyCreateWithData(
+                    rsa.blob as CFData,
+                    [kSecAttrKeyType as String: kSecAttrKeyTypeRSA, kSecAttrKeyClass as String: kSecAttrKeyClassPrivate] as CFDictionary,
+                    nil),
+                let pub = SecKeyCopyPublicKey(priv)
+            else { return false }
+            return SecKeyVerifySignature(pub, .rsaSignatureMessagePKCS1v15SHA256, message as CFData, rsaSig as CFData, nil)
+        }()
+        let rsaAuth = rsa.map { Passkeys.authenticatorData(rpID: "example.com", verified: true, credential: (id, Data()), coseKey: $0.cose) }
+        record(
+            "passkeys: an RS256 key produces a valid COSE key, SPKI DER and verifiable signature",
+            rsaValid && rsa?.cose.prefix(4) == Data([0xa4, 0x01, 0x03, 0x03]) && rsa?.spki.first == 0x30
+                && rsaAuth.map { $0.count == 37 + 16 + 2 + id.count + (rsa?.cose.count ?? 0) } == true,
+            "rsaValid=\(rsaValid), spki=\(rsa?.spki.count ?? 0)B, cose=\(rsa?.cose.count ?? 0)B")
 
         record("passkeys: a subdomain may claim its registrable domain", Passkeys.isValid(rpID: "example.com", for: "login.example.com"))
         record("passkeys: a site may claim itself", Passkeys.isValid(rpID: "login.example.com", for: "login.example.com"))

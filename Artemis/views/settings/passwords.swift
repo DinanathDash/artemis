@@ -171,11 +171,11 @@ struct PasswordsSettings: View {
 
             SettingsCard(
                 title: "Ask for \(OwnerUnlock.method)",
-                info: "Locking, sleeping or switching user always asks again. These apply to every profile."
+                info: "Locking, sleeping or switching user always asks again. If macOS also asks for your login keychain password, click Always Allow once for that item. These apply to every profile."
             ) {
                 UnlockPicker(
                     .passwords,
-                    info: "Covers filling, viewing and copying passwords and codes, and signing in with passkeys."
+                    info: "Covers filling, viewing and copying passwords and codes, and creating or using passkeys."
                 )
                 .settingsAnchor(.unlockPasswords)
             }
@@ -198,6 +198,12 @@ struct PasswordsSettings: View {
                 HStack {
                     Button("Import from Apple Passwords…") { importsFromApple = true }
                         .settingsAnchor(.importApplePasswords)
+                    if let passwordsApp = NSWorkspace.shared.urlForApplication(withBundleIdentifier: "com.apple.Passwords") {
+                        Button("Open Passwords") {
+                            NSWorkspace.shared.openApplication(
+                                at: passwordsApp, configuration: NSWorkspace.OpenConfiguration(), completionHandler: nil)
+                        }
+                    }
                     Spacer()
                     Button("Import CSV…") { importCSV() }
                     Button("Export CSV…") { Task { await exportCSV() } }

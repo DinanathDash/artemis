@@ -44,8 +44,11 @@ nonisolated struct SavedPasskey: Codable, Identifiable, Hashable {
     let enclave: Bool
     /// nil is the default profile
     var profileID: UUID? = nil
+    /// COSE algorithm identifier; nil means ES256 (-7)
+    var algorithm: Int? = nil
 
     var profile: UUID { profileID ?? Profile.defaultID }
+    var coseAlgorithm: Int { algorithm ?? -7 }
 }
 
 /// Generic-password items in the login keychain whose attributes say nothing: a UUID or
