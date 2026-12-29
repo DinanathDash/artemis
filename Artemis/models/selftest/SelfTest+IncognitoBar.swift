@@ -64,7 +64,6 @@ extension SelfTest {
             "first responder \(window.firstResponder.map { "\(type(of: $0))" } ?? "none") key \(window.isKeyWindow)")
         if let field {
             field.insertText(url.absoluteString, replacementRange: NSRange(location: 0, length: (field.string as NSString).length))
-            // typing folds the scope buttons away, which re-hosts the field
             try? await Task.sleep(for: .milliseconds(600))
             (window.firstResponder as? NSTextView)?.insertNewline(nil)
             await settle { !incognito.isCommandBarVisible }
@@ -238,13 +237,12 @@ extension SelfTest {
         tab.webView(view, getContextMenuFromProposedMenu: proposed, forElement: Element(target), userInfo: nil) {
             forwarded = $0
         }
-        let captured = view.contextMenuLink
         view.willOpenMenu(proposed, with: event)
         let openIndex = proposed.items.firstIndex { $0.title == "Open Link in New Tab" }
-        let incognitoIndex = proposed.items.firstIndex { $0.title == "Open Link in New Incognito Window" }
+        let incognitoIndex = proposed.items.firstIndex { $0.title == "Open in Incognito Window" }
         record(
             "incognito link menu: captures link from WebKit element and inserts item after Open Link in New Tab",
-            forwarded === proposed && captured == target && view.contextMenuLink == nil
+            forwarded === proposed
                 && openIndex != nil && incognitoIndex == openIndex.map { $0 + 1 }
                 && (incognitoIndex.flatMap { proposed.items[$0].representedObject as? URL }) == target,
             "titles \(proposed.items.map(\.title))")
@@ -254,7 +252,7 @@ extension SelfTest {
         view.willOpenMenu(plainMenu, with: event)
         record(
             "incognito link menu: plain page menu omits the link item",
-            !plainMenu.items.contains { $0.title == "Open Link in New Incognito Window" })
+            !plainMenu.items.contains { $0.title == "Open in Incognito Window" })
 
         let mailtoMenu = linkMenu()
         tab.webView(
@@ -263,17 +261,7 @@ extension SelfTest {
         view.willOpenMenu(mailtoMenu, with: event)
         record(
             "incognito link menu: non-web scheme omits the incognito item",
-            !mailtoMenu.items.contains { $0.title == "Open Link in New Incognito Window" })
-
-        manager.hoveredLinkURL = target
-        let hoverMenu = linkMenu()
-        view.willOpenMenu(hoverMenu, with: event)
-        manager.hoveredLinkURL = nil
-        record(
-            "incognito link menu: falls back to hoveredLinkURL when element info is absent",
-            hoverMenu.items.contains {
-                $0.title == "Open Link in New Incognito Window" && ($0.representedObject as? URL) == target
-            })
+            !mailtoMenu.items.contains { $0.title == "Open in Incognito Window" })
 
         let beforeManagers = Set(BrowserWindows.shared.allManagers.map(ObjectIdentifier.init))
         let beforeTabs = manager.spaces.flatMap(\.tabs).count

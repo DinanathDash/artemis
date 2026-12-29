@@ -108,7 +108,7 @@ extension SelfTest {
             visit(host, 0)
             return found
         }
-        let sections = ["Favourites", "SH pinned", "Today", "SH today"]
+        let sections = ["Favourites", "SH pinned", "Unpinned", "SH today"]
         func layout(_ style: SpaceHeaderStyle) async -> [String: CGRect] {
             defaults.set(style.rawValue, forKey: SpaceHeaderStyle.storageKey)
             var shown: [String: CGRect] = [:]
@@ -265,16 +265,9 @@ extension SelfTest {
             let image = createImage?(rect, 1 << 3, CGWindowID(window.windowNumber), 1 | 1 << 3)?.takeRetainedValue()
             return image.flatMap { NSBitmapImageRep(cgImage: $0).representation(using: .png, properties: [:]) }
         }
-        // through the window's own dispatch: the rule lives in a pager page's nested hosting view, which the
-        // sidebar host's tracking area never forwards to
         func pointer(_ screen: CGPoint) {
-            guard let window, let top = NSScreen.screens.first?.frame.maxY else { return }
-            CGWarpMouseCursorPosition(CGPoint(x: screen.x, y: top - screen.y))
-            NSEvent.mouseEvent(
-                with: .mouseMoved, location: window.convertPoint(fromScreen: screen), modifierFlags: [],
-                timestamp: ProcessInfo.processInfo.systemUptime, windowNumber: window.windowNumber, context: nil,
-                eventNumber: 0, clickCount: 0, pressure: 0
-            ).map(window.sendEvent)
+            guard let window else { return }
+            movePointer(to: screen, in: window)
         }
         if let window {
             NSApp.activate(ignoringOtherApps: true)

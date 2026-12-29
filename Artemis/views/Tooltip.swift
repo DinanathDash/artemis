@@ -156,15 +156,6 @@ final class TooltipState {
 }
 
 extension View {
-    /// show a styled tooltip after a brief hover. `style` picks cursor-attached
-    /// (default) or a pill centred above the control. `keys` are keycap glyphs for
-    /// the control's shortcut (e.g. ["⌘", "S"]) shown as space-tinted caps.
-    func tooltip(
-        _ text: String, keys: [String] = [], style: TooltipStyle = .cursor, accessibility: Bool = true
-    ) -> some View {
-        modifier(TooltipModifier(text: text, keys: keys, style: style, labelsAccessibility: accessibility))
-    }
-
     /// shows a tab's live memory usage in its tooltip only while hovered
     func tabMemoryTooltip(_ tab: BrowserTab, title: String? = nil) -> some View {
         modifier(TabMemoryModifier(tab: tab, title: title))
@@ -238,12 +229,26 @@ private struct TabMemoryModifier: ViewModifier {
     }
 }
 
+extension View {
+    /// a styled tooltip after a brief hover: `style` picks cursor-attached or a pill centred above the control, and
+    /// `keys` are keycap glyphs for the control's shortcut. `spoken` is the control's own value, for VoiceOver to
+    /// say in place of the tooltip's words, which it then hears as the hint
+    func tooltip(
+        _ text: String, keys: [String] = [], style: TooltipStyle = .cursor,
+        spoken: String? = nil, accessibility: Bool = true
+    ) -> some View {
+        modifier(TooltipModifier(
+            text: text, keys: keys, style: style, spoken: spoken, labelsAccessibility: accessibility))
+    }
+}
+
 private struct TooltipModifier: ViewModifier {
     @Environment(TooltipState.self) private var environmentState: TooltipState?
     private var state: TooltipState? { environmentState ?? TooltipState.fallback }
     let text: String
     let keys: [String]
     let style: TooltipStyle
+    let spoken: String?
     let labelsAccessibility: Bool
 
     /// identifies this control as the owner of the shown tooltip, so leaving it
@@ -260,7 +265,7 @@ private struct TooltipModifier: ViewModifier {
 
     @ViewBuilder
     func body(content: Content) -> some View {
-        // the tooltip's words are also the control's accessibility label
+        // the tooltip's words are also the control's accessibility label, unless it has a value to say
         labelled(decorated(content))
     }
 
@@ -298,10 +303,10 @@ private struct TooltipModifier: ViewModifier {
 
     @ViewBuilder
     private func labelled(_ view: some View) -> some View {
-        if labelsAccessibility, !text.isEmpty {
+        if spoken != nil || (labelsAccessibility && !text.isEmpty) {
             view
-                .accessibilityLabel(text)
-                .accessibilityHint(keys.isEmpty ? "" : keys.joined(separator: " "))
+                .accessibilityLabel(spoken ?? text)
+                .accessibilityHint(spoken == nil ? keys.joined(separator: " ") : text)
         } else {
             view
         }
@@ -560,24 +565,15 @@ private struct TooltipPlacement: Layout {
 /// over a popover, a sheet, or the page.
 @MainActor
 private final class TooltipPresenter {
-    /// `nonisolated(unsafe)` only so `deinit` can reach it: a presenter dies
-    /// with the window whose state owned it, and a panel left on screen then has
-    /// nothing left alive to take it down
-    nonisolated(unsafe) private var panel: NSPanel?
+    private var panel: NSPanel?
 
-    deinit {
-        if Thread.isMainThread {
-            MainActor.assumeIsolated { panel?.orderOut(nil) }
-        } else {
-            let panel = panel
-            Task { @MainActor in panel?.orderOut(nil) }
-        }
-    }
+    /// a presenter dies with the window whose state owned it, and nothing else takes the panel down
+    isolated deinit { hide() }
 
     /// one hosting view for the life of the panel: the bubble follows the pointer,
     /// so this is re-rooted on every move, and a fresh view each time would restart
-    /// the keycap tracker as fast as the mouse reports
-    private var host: NSHostingView<TooltipBubble>?
+    /// the keycap tracker as fast as the mouse reports. empty while hidden, so no keys are watched
+    private var host: NSHostingView<TooltipBubble?>?
 
     /// gap above a `.centered` bubble's control
     private nonisolated static let gap: CGFloat = 6
@@ -587,11 +583,16 @@ private final class TooltipPresenter {
     /// when flipped to the cursor's left, sit this much closer to the pointer
     private nonisolated static let flippedNudge: CGFloat = 5
 
+    private func hide() {
+        guard measuredKey != nil else { return }
+        measuredKey = nil
+        panel?.orderOut(nil)
+        host?.rootView = nil
+        host?.layout()
+    }
+
     func update(_ active: TooltipState.Active?, accent: Color, light: Bool) {
-        guard let active else {
-            panel?.orderOut(nil)
-            return
-        }
+        guard let active else { return hide() }
         let panel = panel ?? makePanel()
         self.panel = panel
         let mouse = NSEvent.mouseLocation
@@ -684,7 +685,7 @@ private final class TooltipPresenter {
 
     /// re-root the bubble and size the panel to it
     private func fit(_ bubble: TooltipBubble, in panel: NSPanel) -> CGSize {
-        let view: NSHostingView<TooltipBubble>
+        let view: NSHostingView<TooltipBubble?>
         if let host {
             host.rootView = bubble
             view = host

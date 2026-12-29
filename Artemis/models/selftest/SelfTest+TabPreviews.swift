@@ -609,6 +609,36 @@ extension SelfTest {
             "dwell \(offInDwell) loading \(loadingUp) shown \(previews.shown?.card.heading ?? "none")")
         previews.leave(mail.id)
 
+        let home = manager.currentSpace, wasSelected = manager.selectedTabID
+        manager.isCommandBarVisible = false
+        manager.selectSpace(space, animatePosition: false)
+        if let slot = manager.spaces.firstIndex(where: { $0.id == space.id }) {
+            manager.spacePagePosition = Double(slot)
+            manager.backdropPosition = Double(slot)
+        }
+        manager.selectedTabID = loose.id
+        await testPreviewWatch(manager: manager, space: space, home: home, rest: loose)
+        if let slot = manager.spaces.firstIndex(where: { $0.id == space.id }) {
+            manager.spacePagePosition = Double(slot)
+            manager.backdropPosition = Double(slot)
+        }
+        await settle(.seconds(2)) { manager.builtPanels.contains(space.id) }
+        let bodies = await Bench.bodies {
+            for round in 0..<6 {
+                manager.selectedTabID = round.isMultiple(of: 2) ? plain.id : loose.id
+                try? await Task.sleep(for: .milliseconds(150))
+            }
+        }
+        record(
+            "previews: switching tabs re-runs no row's card hover while no card is up",
+            bodies["TabRow", default: 0] > 0 && bodies["TabPreviewHover", default: 0] == 0, "\(bodies)")
+        manager.selectSpace(home, animatePosition: false)
+        if let slot = manager.spaces.firstIndex(where: { $0.id == home.id }) {
+            manager.spacePagePosition = Double(slot)
+            manager.backdropPosition = Double(slot)
+        }
+        manager.selectedTabID = wasSelected
+
         previews.load = fetch
         previews.dismiss()
         for (key, value) in zip(switches, saved) { defaults.set(value, forKey: key) }
@@ -617,6 +647,92 @@ extension SelfTest {
         manager.deleteSpace(space)
         incognito.windowWillClose()
         scout.windowWillClose()
+    }
+
+    /// the real pointer on a row of its own over the page: what takes its card, pending and up, while it stays there
+    private static func testPreviewWatch(manager: TabManager, space: Space, home: Space, rest: BrowserTab) async {
+        guard let window = BrowserWindows.shared.window(of: manager), let root = window.contentView,
+            let top = NSScreen.screens.first?.frame.maxY
+        else { return record("previews: the window is up", false) }
+        let previews = TabPreviews.shared, drag = SidebarDragState()
+        NSApp.activate(ignoringOtherApps: true)
+        window.orderFrontRegardless()
+        becomeKey(window)
+        await settle(.seconds(5)) { NSApp.isActive && window.isKeyWindow && window.isOnActiveSpace }
+        var activeRow: NSView?
+        var overRow: NSView?
+        func pointer(_ point: NSPoint) {
+            let screen = window.convertPoint(toScreen: point)
+            CGWarpMouseCursorPosition(CGPoint(x: screen.x, y: top - screen.y))
+            guard let event = NSEvent.mouseEvent(
+                with: .mouseMoved, location: point, modifierFlags: [],
+                timestamp: ProcessInfo.processInfo.systemUptime,
+                windowNumber: window.windowNumber, context: nil, eventNumber: 0, clickCount: 0, pressure: 0)
+            else { return }
+            let hit = activeRow.flatMap { row in
+                row.bounds.contains(row.convert(point, from: nil)) ? row : nil
+            }
+            if overRow !== hit {
+                overRow?.mouseExited(with: event)
+                overRow = hit
+                hit?.mouseEntered(with: event)
+            }
+            hit?.mouseMoved(with: event)
+            window.sendEvent(event)
+        }
+        let changes: [(name: String, make: (BrowserTab) -> Void, undo: () -> Void)] = [
+            ("nothing", { _ in }, {}),
+            ("drag", { drag.tab = $0 }, { drag.tab = nil }),
+            ("space", { _ in manager.selectSpace(home, animatePosition: false) }, { manager.selectSpace(space, animatePosition: false) }),
+            ("selection", { manager.selectedTabID = $0.id }, {}),
+        ]
+        var wrong: [String] = []
+        for change in changes {
+            for isUp in [false, true] {
+                let tab = BrowserTab(restoring: URL(string: "https://watch.selftest.example/")!, pinned: true)
+                space.tabs.append(tab)
+                space.normalizeTree()
+                WebNotifications.shared.recent[tab.id] = [.init(id: "w", title: "Watched", body: "", date: .now)]
+                let rowOrigin = CGPoint(x: root.bounds.midX - 100, y: root.bounds.midY - 20)
+                pointer(root.convert(CGPoint(x: rowOrigin.x + 100, y: rowOrigin.y + 140), to: nil))
+                let row = NSHostingView(
+                    rootView: Color.gray.frame(width: 200, height: 40).modifier(TabPreviewHover(tab: tab))
+                        .environment(manager).environment(drag))
+                row.frame = CGRect(origin: rowOrigin, size: CGSize(width: 200, height: 40))
+                root.addSubview(row)
+                row.layoutSubtreeIfNeeded()
+                activeRow = row
+                let middle = row.convert(CGPoint(x: 100, y: 20), to: nil)
+                pointer(CGPoint(x: middle.x, y: middle.y + 120))
+                try? await Task.sleep(for: .milliseconds(100))
+                for x in [-60, -40, -20, 0] as [CGFloat] {
+                    pointer(CGPoint(x: middle.x + x, y: middle.y))
+                    try? await Task.sleep(for: .milliseconds(30))
+                }
+                if isUp {
+                    await settle(.seconds(3)) { previews.shown?.tab == tab.id }
+                    if previews.shown?.tab != tab.id { wrong.append("no card before \(change.name)") }
+                }
+                change.make(tab)
+                if isUp { try? await Task.sleep(for: .milliseconds(300)) } else { try? await Task.sleep(for: .milliseconds(1200)) }
+                if (previews.shown != nil) != (change.name == "nothing") {
+                    wrong.append("\(change.name) \(isUp ? "with the card up" : "in the dwell")")
+                }
+                change.undo()
+                manager.selectedTabID = rest.id
+                activeRow = nil
+                overRow = nil
+                row.removeFromSuperview()
+                previews.leave(tab.id)
+                previews.dismiss()
+                space.tabs.removeAll { $0 === tab }
+                space.normalizeTree()
+                WebNotifications.shared.recent[tab.id] = nil
+            }
+        }
+        record(
+            "previews: under a still pointer, selecting the tab, a space switch or a drag takes its card, pending or up",
+            wrong.isEmpty, wrong.joined(separator: ", "))
     }
 
     // MARK: - Helpers

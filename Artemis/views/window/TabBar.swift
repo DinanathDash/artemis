@@ -30,7 +30,7 @@ struct TabBar: View {
                 .padding(.leading, 6)
             if tabManager.isSharedBrowser {
                 BarIconButton(symbol: "pencil", help: "Edit Space…") { isEditingSpace = true }
-                    .popover(isPresented: $isEditingSpace) { SpaceEditor(space: space) }
+                    .popover(isPresented: $isEditingSpace) { SpaceEditor(space: space).equatable() }
             }
             ProfileButton()
                 .scaleEffect(BarFavourite.side / SidebarMetrics.glassSide)
@@ -41,7 +41,7 @@ struct TabBar: View {
         .overlay(alignment: .topLeading) { dropMark }
         .onGeometryChange(for: CGFloat.self) { $0.frame(in: .global).minX } action: { barX = $0 }
         .environment(\.chromeInk, tabManager.blendedInk)
-        .environment(\.spaceAccent, tabManager.blendedAccent)
+        .environment(\.accentSpace, nil)
     }
 
     @State private var isEditingSpace = false
@@ -79,7 +79,7 @@ private struct BarFavourite: View {
     let tab: BrowserTab
     @State private var isHovering = false
 
-    private var isSelected: Bool { tabManager.displayedContentTab?.id == tab.id }
+    private var isSelected: Bool { tabManager.selectedTab?.id == tab.id }
 
     var body: some View {
         BarFavicon(tab: tab)

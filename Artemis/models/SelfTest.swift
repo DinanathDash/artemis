@@ -1088,6 +1088,85 @@ enum SelfTest {
         }
     }
 
+    private final class ActiveTracking {
+        weak var window: NSWindow?
+        weak var view: NSView?
+        weak var area: NSTrackingArea?
+        weak var owner: NSResponder?
+        init(window: NSWindow, view: NSView, area: NSTrackingArea, owner: NSResponder) {
+            self.window = window
+            self.view = view
+            self.area = area
+            self.owner = owner
+        }
+    }
+    private static var activeTrackingAreas: [ActiveTracking] = []
+
+    /// Moves the pointer to `screen` (AppKit points, y up) and delivers matching NSTrackingArea
+    /// enter/exit/move events inside `window`, since CGWarpMouseCursorPosition + window.sendEvent
+    /// alone does not generate AppKit tracking-area crossings.
+    static func movePointer(to screen: CGPoint, in window: NSWindow) {
+        if let top = NSScreen.screens.first?.frame.maxY {
+            let cgPoint = CGPoint(x: screen.x, y: top - screen.y)
+            CGWarpMouseCursorPosition(cgPoint)
+            if let cg = CGEvent(mouseEventSource: nil, mouseType: .mouseMoved, mouseCursorPosition: cgPoint, mouseButton: .left) {
+                cg.post(tap: .cgSessionEventTap)
+            }
+        }
+        let inWindow = window.convertPoint(fromScreen: screen)
+        let themeFrame = window.contentView?.superview
+        let hit = window.frame.contains(screen) ? themeFrame?.hitTest(inWindow) : nil
+        var next: [(view: NSView, area: NSTrackingArea, owner: NSResponder)] = []
+        if let hit {
+            var seenAreas: Set<ObjectIdentifier> = []
+            for view in sequence(first: hit, next: \.superview)
+                where view !== themeFrame && !view.isHiddenOrHasHiddenAncestor
+            {
+                let local = view.convert(inWindow, from: nil)
+                for area in view.trackingAreas {
+                    guard area.options.contains(.mouseEnteredAndExited) || area.options.contains(.mouseMoved),
+                        let owner = (area.owner as? NSResponder) ?? view as NSResponder?,
+                        seenAreas.insert(ObjectIdentifier(area)).inserted
+                    else { continue }
+                    let rect = area.options.contains(.inVisibleRect) ? view.visibleRect : area.rect
+                    if rect.contains(local) {
+                        next.append((view, area, owner))
+                    }
+                }
+            }
+        }
+        let now = ProcessInfo.processInfo.systemUptime
+        let nextIDs = Set(next.map { ObjectIdentifier($0.area) })
+        let prevIDs = Set(activeTrackingAreas.compactMap { entry -> ObjectIdentifier? in
+            guard entry.window === window, let area = entry.area else { return nil }
+            return ObjectIdentifier(area)
+        })
+        for entry in activeTrackingAreas where entry.window === window {
+            guard let area = entry.area, let owner = entry.owner, !nextIDs.contains(ObjectIdentifier(area)) else { continue }
+            let number = Int(bitPattern: Unmanaged.passUnretained(area).toOpaque())
+            NSEvent.enterExitEvent(
+                with: .mouseExited, location: inWindow, modifierFlags: [], timestamp: now,
+                windowNumber: window.windowNumber, context: nil, eventNumber: 0, trackingNumber: number, userData: nil
+            ).map { owner.mouseExited(with: $0) }
+        }
+        for item in next where !prevIDs.contains(ObjectIdentifier(item.area)) {
+            let number = Int(bitPattern: Unmanaged.passUnretained(item.area).toOpaque())
+            NSEvent.enterExitEvent(
+                with: .mouseEntered, location: inWindow, modifierFlags: [], timestamp: now,
+                windowNumber: window.windowNumber, context: nil, eventNumber: 0, trackingNumber: number, userData: nil
+            ).map { item.owner.mouseEntered(with: $0) }
+        }
+        if let moved = NSEvent.mouseEvent(
+            with: .mouseMoved, location: inWindow, modifierFlags: [], timestamp: now,
+            windowNumber: window.windowNumber, context: nil, eventNumber: 0, clickCount: 0, pressure: 0)
+        {
+            for item in next { item.owner.mouseMoved(with: moved) }
+            NSApp.sendEvent(moved)
+        }
+        activeTrackingAreas.removeAll { $0.window == nil || $0.window === window || $0.area == nil || $0.owner == nil }
+        activeTrackingAreas.append(contentsOf: next.map { ActiveTracking(window: window, view: $0.view, area: $0.area, owner: $0.owner) })
+    }
+
     /// wait for `condition`, up to `timeout`
     static func settle(
         _ timeout: Duration = .seconds(3), until condition: () async -> Bool
@@ -1127,6 +1206,8 @@ enum SelfTest {
 
     static func run(manager: TabManager) async {
         if ProcessInfo.processInfo.environment["ARTEMIS_SELFTEST"] == "addonpreview" { return await stageAddonPreview() }
+        // tools/upgrade-lab.sh kills this launch once it has migrated
+        if ProcessInfo.processInfo.environment["ARTEMIS_SELFTEST"] == "upgradestart" { return }
         openLog()
         lines = []
         emit("Artemis self-test — \(Date())")
@@ -1188,19 +1269,23 @@ enum SelfTest {
         let plumbing: [(String, () async -> Void)] = [
             // before every group that reads the accessibility tree
             ("leaks", { await testLeaks(manager: manager) }),
+            ("loginkeysteardown", { await testLoginKeysTeardown(manager: manager) }),
             ("durablestorage", { await testDurableStorage(manager: manager) }),
             ("diagnostics", { testDiagnostics() }),
             ("iconsearch", { await testIconSearch() }),
             ("settingssearch", { await testSettingsSearch() }),
+            ("scopepicker", { await testScopePicker() }),
             ("homeegg", { await testHomeEgg(manager: manager) }),
             ("homepopup", { await testHomePopup(manager: manager) }),
             ("reports", { await testReports() }),
             ("hardreset", { await testHardReset() }),
             ("feedback", { testFeedback(manager: manager) }),
+            ("feedbacklock", { await testFeedbackLock(manager: manager) }),
             ("session", { await testSession(manager: manager) }),
             ("scoutfront", { await testScoutFront(manager: manager) }),
             ("scouthandoff", { await testScoutHandOff(manager: manager) }),
             ("scoutprofile", { await testScoutProfile(manager: manager) }),
+            ("scoutfiled", { await testScoutFiled(manager: manager) }),
             ("scoutcommands", { await testScoutCommands(manager: manager) }),
             ("scoutbitmaps", { await testScoutBitmaps() }),
             ("webapps", { await testWebApps(manager: manager) }),
@@ -1208,39 +1293,103 @@ enum SelfTest {
             ("zoomstore", { testZoomStore() }),
             ("tabzoomandmute", { await testTabZoomAndMute(manager: manager) }),
             ("mediareporting", { await testMediaReporting(manager: manager) }),
+            ("speakersymbol", { await testSpeakerSymbol(manager: manager) }),
             ("hiddenpagekeepsplaying", { await testHiddenPageKeepsPlaying(manager: manager) }),
             ("closedpagesfallsilent", { await testClosedPagesFallSilent(manager: manager) }),
+            ("gameinput", { await testGameInput(manager: manager) }),
             ("nowebkitpip", { await testNoWebKitPiP(manager: manager) }),
             ("miniplayer", { await testMiniPlayer(manager: manager) }),
             ("miniplayernotch", { await testMiniPlayerNotch(manager: manager) }),
+            ("miniplayercalls", { await testMiniPlayerCalls(manager: manager) }),
             ("pageresizesettles", { await testPageResizeSettles(manager: manager) }),
             ("swipesnapshot", { await testSwipeSnapshot(manager: manager) }),
             ("swipeundo", { await testSwipeUndo(manager: manager) }),
+            ("haptics", { await testHaptics(manager: manager) }),
+            ("swipespeed", { await testSwipeSpeed(manager: manager) }),
+            ("pageredges", { await testPagerEdges(manager: manager) }),
+            ("swipefeel", { await testSwipeFeel(manager: manager) }),
+            ("swipefollow", { await testSwipeFollow(manager: manager) }),
+            ("inkjoins", { await testInkJoins(manager: manager) }),
+            ("switchinterrupted", { await testSwitchInterrupted(manager: manager) }),
+            ("favswipe", { await testFavouritesSwipe(manager: manager) }),
+            ("swipepeek", { await testSwipePeek(manager: manager) }),
+            ("clickpeek", { await testClickPeek(manager: manager) }),
+            ("selreruns", { await testSelectionReruns(manager: manager) }),
             ("pagestack", { await testPageStack(manager: manager) }),
+            ("emptycard", { await testEmptyCard(manager: manager) }),
+            ("dragback", { await testDragBack(manager: manager) }),
+            ("dragafterswitch", { await testDragAfterSwitch(manager: manager) }),
+            ("dragbackshots", { await testDragBackShots(manager: manager) }),
+            ("emptycardshots", { await testEmptyCardShots(manager: manager) }),
             ("newtabmount", { await testNewTabMount(manager: manager) }),
             ("pagefocus", { await testPageFocus(manager: manager) }),
             ("backgroundwidth", { await testBackgroundWidth(manager: manager) }),
-            ("splitresizeholds", { testSplitResizeHolds(manager: manager); await testSplitDividerLetsGo() }),
+            ("splitresizeholds", { testSplitResizeHolds(manager: manager); testSplitGapsKeepOnResize(); await testSplitDividerLetsGo() }),
             ("windowscopedmonitors", { await testWindowScopedMonitors(manager: manager) }),
             ("mousebuttons", { await testMouseBackForward() }),
+            ("releaseoversidebar", { await testReleaseOverSidebar() }),
+            ("searchselection", { await testSearchSelection(manager: manager) }),
             ("backmenu", { await testBackMenu(manager: manager) }),
             ("middleclick", { await testSidebarMiddleClick(manager: manager) }),
+            ("labclipboard", { await testLabClipboard(manager: manager) }),
+            ("linkcopy", { await testLinkCopy(manager: manager) }),
             ("rowhover", { await testRowHover(manager: manager) }),
+            ("reloadcross", { await testReloadCross(manager: manager) }),
             ("splitpanemoves", { testSplitPaneMoves(manager: manager) }),
+            ("splitswitch", { await testSplitSwitch(manager: manager) }),
+            ("splitscroll", { await testSplitScroll(manager: manager) }),
+            ("splitrestore", { await testSplitRestore(manager: manager) }),
+            ("splitfade", { await testSplitFade(manager: manager) }),
+            ("pageveil", { await testPageVeil(manager: manager) }),
+            ("splitvideo", { await testSplitVideo(manager: manager) }),
+            ("damagedfiles", { await testDamagedFiles(manager: manager) }),
             ("follower", { await testFollower(manager: manager) }),
             ("sitepermissions", { await testSitePermissions(manager: manager) }),
-            ("sitepermissionprofiles", { testSitePermissionProfiles(manager: manager) }),
+            ("asksite", { await testAskSite(manager: manager) }),
+            ("sitepermissionprofiles", {
+                testSitePermissionProfiles(manager: manager)
+                await testSitePermissionCard(manager: manager)
+            }),
+            ("leaveonclose", { await testLeaveOnClose(manager: manager) }),
+            ("typedtext", {
+                await testTypedText(manager: manager)
+                await testTypedTextBack(manager: manager)
+            }),
+            ("askidentity", { await testAskIdentity(manager: manager) }),
             ("webplatformpanels", { await testWebPlatformPanels(manager: manager) }),
             ("webnotifications", { await testWebNotifications(manager: manager) }),
             ("watchpage", { await testWatchPage(manager: manager) }),
             ("appbadge", { await testAppBadge(manager: manager) }),
             ("reopenclosedtab", { await testReopenClosedTab(manager: manager) }),
+            ("reopenstate", { await testReopenKeepsState(manager: manager) }),
             ("tabnames", { await testTabNames(manager: manager) }),
+            ("tabprofiles", { await testTabProfiles(manager: manager) }),
             ("favourites", { await testFavourites(manager: manager) }),
             ("favouritestate", { await testFavouriteState(manager: manager) }),
             ("favouritesreveal", { await testFavouritesReveal(manager: manager) }),
-            ("restoredtitles", { await testRestoredTitles(manager: manager) }),
+            ("restoredtitles", {
+                await testRestoredTitles(manager: manager)
+                await testLaunchPageTakesSpare(manager: manager)
+            }),
+            ("profiledeletequick", {
+                testAccentSpaceHold()
+                await testProfileDelete(manager: manager, .afterQuickSwitches)
+            }),
+            ("profiledeletespace", { await testProfileDelete(manager: manager, .oneSpace) }),
+            ("profiledeleteone", { await testProfileDelete(manager: manager, .oneProfile) }),
+            ("profiledeletetwo", { await testProfileDelete(manager: manager, .profilesOnly) }),
+            ("profiledeleteburst", { await testProfileDelete(manager: manager, .burst) }),
+            ("profiledeletewarm", { await testDeletedProfileWarmPage(manager: manager) }),
+            ("profilerevivewarm", { await testRevivedProfileWarmPage(manager: manager) }),
+            ("profilerevivedata", { await testRevivedProfileData(manager: manager) }),
+            ("orphanjarsweep", { await testOrphanJarSweep(manager: manager) }),
+            ("jarerase", { await testJarErase(manager: manager) }),
+            ("latefetch", { await testLateFetch(manager: manager) }),
+            ("lateextension", { await testLateExtension(manager: manager) }),
+            ("failedfirstload", { await testFailedFirstLoad(manager: manager) }),
             ("pinned", { await testPinnedHome(manager: manager) }),
+            ("asleeplook", { await testAsleepLook(manager: manager) }),
+            ("pinnedfold", { await testPinnedFold(manager: manager) }),
             ("bulkselection", { await testBulkSelection(manager: manager) }),
             ("httpauth", { await testHTTPAuth(manager: manager) }),
             ("uitrust", { await testUITrust(manager: manager) }),
@@ -1248,9 +1397,43 @@ enum SelfTest {
             ("certificateprofiles", { await testCertificateProfiles(manager: manager) }),
             ("httpsupgrade", { await testHTTPSUpgrade(manager: manager) }),
             ("faviconprivacy", { await testFaviconPrivacy() }),
+            ("faviconarrival", { await testFaviconArrival(manager: manager) }),
+            ("icontone", { await testIconTone() }),
             ("extensionfilepages", { await testExtensionFilePages(manager: manager) }),
             ("bookmarkimport", { await testBookmarkImport(manager: manager) }),
             ("arcimport", { await testArcImport(manager: manager) }),
+            ("yabimport", { await testYabImport(manager: manager) }),
+            ("searchimport", { await testSearchImport(manager: manager) }),
+            ("browsaimport", { await testBrowsaImport(manager: manager) }),
+            ("zigzagimport", { await testZigzagImport(manager: manager) }),
+            ("tacetimport", { await testTacetImport(manager: manager) }),
+            ("zephiumimport", { await testZephiumImport(manager: manager) }),
+            ("safariaudit", { await testSafariAudit(manager: manager) }),
+            ("firefoxaudit", { await testFirefoxAudit(manager: manager) }),
+            ("firefoxcurrentaudit", { await testFirefoxCurrentAudit(manager: manager) }),
+            ("zenaudit", { await testZenAudit(manager: manager) }),
+            ("refraxaudit", { await testRefraxAudit(manager: manager) }),
+            ("floorpaudit", { await testFloorpAudit(manager: manager) }),
+            ("nookaudit", { await testNookAudit(manager: manager) }),
+            ("librewolfaudit", { await testLibreWolfAudit(manager: manager) }),
+            ("waterfoxaudit", { await testWaterfoxAudit(manager: manager) }),
+            ("mullvadaudit", { await testMullvadAudit(manager: manager) }),
+            ("svalaudit", { await testSvalAudit(manager: manager) }),
+            ("hilalaudit", { await testHilalAudit(manager: manager) }),
+            ("swellaudit", { await testSwellAudit(manager: manager) }),
+            ("ressacaudit", { await testRessacAudit(manager: manager) }),
+            ("arclaaudit", { await testArclaAudit(manager: manager) }),
+            ("chromeaudit", { await testChromeAudit(manager: manager) }),
+            ("craimport", { await testCraImport(manager: manager) }),
+            ("crackimport", { await testCrackImport(manager: manager) }),
+            ("bayimport", { await testBayImport(manager: manager) }),
+            ("craaudit", { await testCraAudit(manager: manager) }),
+            ("bayaudit", { await testBayAudit(manager: manager) }),
+            ("compassaudit", { await testCompassAudit(manager: manager) }),
+            ("compassimport", { await testCompassImport(manager: manager) }),
+            ("atelierimport", { await testAtelierImport(manager: manager) }),
+            ("localstorageread", { await testLocalStorageRead() }),
+            ("kudiumimport", { await testKudiumImport(manager: manager) }),
             ("importfresh", { await testImportTakesFreshSpace(manager: manager) }),
             ("onboarding", { await testOnboarding(manager: manager) }),
             ("whatsnew", {
@@ -1270,14 +1453,30 @@ enum SelfTest {
             // deliberately-late writes (1.5s after a load settles) land in the
             // middle of testFullTextIndex's row counting if it runs just before
             ("pinnedclosekeep", { await testPinnedCloseKeep(manager: manager) }),
+            ("pagecloses", { await testPageClosesItself(manager: manager) }),
+            ("lockreturn", { await testLockReturn(manager: manager) }),
+            ("peeklock", { await testPeekLock(manager: manager) }),
+            ("lockaddress", { await testLockAddress(manager: manager) }),
+            ("lockleave", { await testLockLeave(manager: manager) }),
+            ("peekfiled", { await testPeekFiled(manager: manager) }),
             ("fingerprintnoise", { await testFingerprintNoise(manager: manager) }),
             ("passkeyformat", { testPasskeyFormat() }),
-            ("passwordstore", { await testPasswordStore() }),
+            ("passwordstore", { await testPasswordStore(manager: manager) }),
+            ("keychainrefusals", { await testKeychainRefusals() }),
             ("applepasswordsimport", { await testApplePasswordsImport() }),
             ("passwordpages", { await testPasswordPages(manager: manager) }),
+            ("passwordrecheck", { await testPasswordRecheck(manager: manager) }),
+            ("passwordcard", { await testPasswordCard(manager: manager) }),
+            ("passkeyclose", { await testPasskeyClose(manager: manager) }),
             ("autofillparse", { await testAutofillParse(manager: manager) }),
+            ("stuckfill", { await testStuckFill(manager: manager) }),
+            ("fillmeanwhile", { await testFillMeanwhile(manager: manager) }),
             ("autofillfill", { await testAutofillFill(manager: manager) }),
             ("autofillstore", { await testAutofillStore(manager: manager) }),
+            ("cardsaves", { await testCardSaves(manager: manager) }),
+            ("sheetfit", { await testSheetFit(manager: manager) }),
+            ("autofillrecheck", { await testAutofillRecheck(manager: manager) }),
+            ("reciperecheck", { await testRecipeRecheck(manager: manager) }),
             ("autofillunlock", { await testAutofillUnlock(manager: manager) }),
             ("cardvault", { await testCardVault(manager: manager, shots: false) }),
             ("chromedisguise", { await testChromeDisguise(manager: manager) }),
@@ -1299,14 +1498,25 @@ enum SelfTest {
                 await testAgentExpiry()
                 await testAgentTools(manager: manager)
             }),
+            ("agentdialogs", { await testAgentDialogs(manager: manager) }),
+            ("hotpathperf", { await agentOn { await testHotPathPerf(manager: manager) } }),
+            ("agentfillsaved", { await testAgentFillSaved(manager: manager) }),
+            ("agentboundary", { await testAgentBoundary(manager: manager) }),
+            ("agentorigin", { await agentOn { await testAgentOrigin(manager: manager) } }),
+            ("agentstuck", { await testAgentStuck(manager: manager) }),
+            ("agentextmenu", { await testAgentExtensionMenu(manager: manager) }),
+            ("agentservers", { await agentOn { await testAgentServers(manager: manager) } }),
             ("agentadvanced", { await testAgentAdvanced(manager: manager) }),
             ("agentparity", { await testAgentParity(manager: manager) }),
             ("agentobserve", { await testAgentObserve(manager: manager) }),
             ("agentdownloads", { await testAgentDownloads(manager: manager) }),
+            ("agentdownloadsignins", { await testAgentDownloadSignIns(manager: manager) }),
+            ("hostinglayouts", { await testHostingLayouts(manager: manager) }),
             ("agentcookies", { await testAgentCookies(manager: manager) }),
             ("agentrepl", { await testAgentRepl(manager: manager) }),
             ("agentpowers", { await testAgentPowers(manager: manager) }),
             ("agentfiles", { await testAgentFiles(manager: manager) }),
+            ("agentclients", { await testAgentClients() }),
             ("agentbaseline", { await agentOn { await testAgentBaseline(manager: manager) } }),
             ("agentrules", {
                 await agentOn {
@@ -1325,14 +1535,18 @@ enum SelfTest {
             }),
             ("agentpanel", { await agentOn { await testAgentPanel(manager: manager) } }),
             ("agentpanelresize", { await testAgentPanelResize(manager: manager) }),
+            ("panelshadow", { await testPanelShadow(manager: manager) }),
             ("tidytitlewiring", { await testTidyTitleWiring(manager: manager) }),
             ("arccommands", { await testArcCommands(manager: manager) }),
+            ("scopehold", { await testCommandBarScopeHold(manager: manager) }),
             ("historyandarchive", { await testHistoryAndArchive(manager: manager) }),
             (
                 "commandbar",
                 {
                     await testCommandBar(manager: manager)
                     await testCommandBarAutofill(manager: manager)
+                    await testCommandBarScopes(manager: manager)
+                    await testQuickLaunch(manager: manager)
                     await testLockedSpaceHistory(manager: manager)
                     await testLockedSpaceReach(manager: manager)
                 }
@@ -1343,10 +1557,26 @@ enum SelfTest {
             ("converter", { await testConverter() }),
             ("sitehides", { await testSiteHides() }),
             ("sitepool", { await testSitePool(manager: manager) }),
+            ("sitewake", { await testSiteWake(manager: manager) }),
             ("swhost", { await testServiceWorkerHost(manager: manager) }),
             ("liveblocking", { await testLiveBlocking() }),
-            ("siteblocking", { await testSiteBlocking() }),
+            ("siteblocking", {
+                await testSiteBlocking()
+                // the lists it puts back reload the shown page once they are in
+                try? await Task.sleep(for: .milliseconds(100))
+                await ContentBlocker.shared.waitForIdle()
+            }),
+            ("siteswitch", { await testSiteBlockingSwitch(manager: manager) }),
+            ("linkclean", { await testLinkCleaner(manager: manager) }),
+            ("blockedcount", { await testBlockedCount(manager: manager) }),
             ("privacycleaner", { await testPrivacyCleaner(manager: manager) }),
+            ("clearsitefiles", { await testClearSiteFiles(manager: manager) }),
+            ("clearfailures", {
+                await testClearFailures(manager: manager)
+                await testOwedText(manager: manager)
+            }),
+            ("clearedtruth", { await testClearedTruth(manager: manager) }),
+            ("quittruth", { await testQuitTruth(manager: manager) }),
             ("printing", { await testPrinting(manager: manager) }),
             ("captureoffer", { await testCaptureOffer(manager: manager) }),
             ("capture", { await testCapturePlugin("capture", manager: manager) }),
@@ -1356,30 +1586,43 @@ enum SelfTest {
             ("captureedges", { await testCapturePlugin("captureedges", manager: manager) }),
             ("capturesensitive", { await testCapturePlugin("capturesensitive", manager: manager) }),
             ("shortcuts", { await testShortcuts(manager: manager) }),
+            ("spacedigits", { await testSpaceDigits(manager: manager) }),
             ("hibernation", { await testHibernation(manager: manager) }),
             ("tabsleep", { await testTabSleep(manager: manager) }),
             ("tablifecycleguards", { await testTabLifecycleGuards() }),
+            ("slowleave", { await testSlowLeave(manager: manager) }),
             ("crashloop", { await testCrashLoop(manager: manager) }),
             ("storebutton", { await testStoreButton() }),
             ("reader", { await testReader() }),
             ("readeronlivepage", { await testReaderOnLivePage() }),
             ("backuparchive", { testBackupArchive(manager: manager) }),
             ("boosts", { await testBoosts(manager: manager) }),
+            ("boostsincognito", { await testBoostsIncognito(manager: manager) }),
             ("crossspacemove", { testCrossSpaceMove(manager: manager) }),
             ("folders", { testFolders(manager: manager) }),
             ("sorttabs", { await testSortTabs(manager: manager) }),
             ("tidy", { await testTidy(manager: manager) }),
             ("tidyoffer", { await testTidyOffer(manager: manager) }),
             ("undo", { await testUndo(manager: manager) }),
+            ("undokeepsdisable", { await testUndoKeepsDisable(manager: manager) }),
             ("sidebarmenus", { await testSidebarMenus(manager: manager) }),
             ("spaceheader", { await testSpaceHeader(manager: manager) }),
             ("settingsundo", { testSettingsUndo(manager: manager) }),
             ("routing", { testRouting(manager: manager) }),
             ("incognitoandcreator", { await testIncognitoAndCreator(manager: manager) }),
+            ("openinincognito", { await testOpenInIncognito(manager: manager) }),
+            ("newwindowspace", { await testNewWindowSpace(manager: manager) }),
+            ("iconsuggestplace", { await testIconSuggestPlace(manager: manager) }),
+            ("spacecolours", { await testSpaceColours(manager: manager) }),
+            ("spacedots", { await testSpaceDots(manager: manager) }),
+            ("addresspicture", { await testAddressPicture(manager: manager) }),
             ("themeeditor", { await testThemeEditor() }),
             ("incognitobar", { await testIncognitoBar(manager: manager) }),
             ("incognitolinkmenu", { await testIncognitoLinkMenu(manager: manager) }),
             ("proxycompat", { await testProxyCompat() }),
+            ("proxynotice", { await testProxyNotice(manager: manager) }),
+            ("proxyreturns", { await testProxyReturns(manager: manager) }),
+            ("halfpatch", { testHalfPatch() }),
             ("webrtcrelay", { await testWebRTCRelay() }),
             (
                 "liveadapters",
@@ -1399,8 +1642,16 @@ enum SelfTest {
             ("commandbarthroughsidebar", { await testCommandBarThroughSidebar(manager: manager) }),
             ("commandbargrow", { await testCommandBarGrow(manager: manager) }),
             ("commandbarkeys", { await testCommandBarKeys(manager: manager) }),
+            ("preloadtophit", { await testPreloadTopHit(manager: manager) }),
+            ("barask", { await testBarAsk(manager: manager) }),
+            ("barranks", { await testBarRanks(manager: manager) }),
             ("sidebarright", { await testSidebarOnRight(manager: manager) }),
             ("sidebarquiet", { await testSidebarQuiet(manager: manager) }),
+            ("splithoverquiet", { await testSplitHoverQuiet(manager: manager) }),
+            ("spaceswitchquiet", { await testSpaceSwitchQuiet(manager: manager) }),
+            ("spaceswitchfresh", { await testSpaceSwitchFresh(manager: manager) }),
+            ("spacepanels", { await testSpacePanels(manager: manager) }),
+            ("spacepanelscovered", { await testSpacePanelsCovered(manager: manager) }),
             ("sidebarfirstframe", { await testSidebarFirstFrame(manager: manager) }),
             ("sidebarjump", { await testSidebarJump(manager: manager) }),
             ("stripmath", { testStripMath() }),
@@ -1413,6 +1664,7 @@ enum SelfTest {
             ("peekpress", { await testPeekPress(manager: manager) }),
             ("peekkeys", { await testPeekKeys(manager: manager) }),
             ("splitclose", { await testSplitClose(manager: manager) }),
+            ("unsplit", { await testUnsplit(manager: manager) }),
             ("splitcap", { await testSplitCap(manager: manager) }),
             ("splitrowkey", { await testSplitRowKey(manager: manager) }),
             ("splitpartner", { await testSplitPartner(manager: manager) }),
@@ -1424,7 +1676,9 @@ enum SelfTest {
             ("archiveplaying", { await testArchivePlaying(manager: manager) }),
             ("findbar", { await testFindBar(manager: manager) }),
             ("libraryfilter", { await testLibraryFilter(manager: manager) }),
+            ("libraryarchive", { await testLibraryArchive(manager: manager) }),
             ("libraryflick", { await testLibraryFlick(manager: manager) }),
+            ("librarypull", { await testLibraryPull(manager: manager) }),
             ("libraryoverlay", { await testLibraryOverlay(manager: manager) }),
             ("libraryreopen", { await testLibraryReopen(manager: manager, widen: false) }),
             ("librarywiden", { await testLibraryReopen(manager: manager, widen: true) }),
@@ -1433,13 +1687,18 @@ enum SelfTest {
             ("updateready", { await testUpdateReadyAtOnce() }),
             ("updatequarantine", { await testUpdateQuarantine() }),
             ("edgeapproach", { await testEdgeApproach() }),
+            ("edgewake", { await testEdgeWake() }),
             ("overlayclicks", { await testOverlaySidebarClicks(manager: manager) }),
             ("downloadshelf", { await testDownloadShelf(manager: manager) }),
+            ("libraryfaults", { await testLibraryFaults(manager: manager) }),
+            ("downloadsafety", { await testDownloadSafety(manager: manager) }),
+            ("downloadleftovers", { await testDownloadLeftovers(manager: manager) }),
             ("settingspanesrender", {
                 testSettingsPanesRender(manager: manager)
                 await testSettingsControls()
                 await testFeatureSwitchSteady(manager: manager)
             }),
+            ("acknowledgements", { await testAcknowledgements() }),
             ("sidebarshowsnames", { testSidebarShowsNames(manager: manager) }),
             ("accessibility", { await testAccessibility(manager: manager) }),
             ("keyboardreach", { await testKeyboardReach(manager: manager) }),
@@ -1448,10 +1707,14 @@ enum SelfTest {
             ("glassedge", { await testGlassEdge(manager: manager) }),
             ("renameanimates", { await testRenameAnimates(manager: manager) }),
             ("pageloadbars", { await testPageLoadBars(manager: manager) }),
+            ("loadbarhidden", { await testLoadBarHidden(manager: manager) }),
+            ("loadstarthold", { await testLoadStartHold(manager: manager) }),
             ("devmode", { await testDevMode(manager: manager) }),
             ("sidebarmargins", { testSidebarMargins() }),
             ("sidebarscroll", { await testSidebarScroll(); await testGutterScroller(manager: manager) }),
             ("sidebarresizehandle", { await testSidebarResizeHandle() }),
+            ("meshspoken", { await testMeshSpoken() }),
+            ("resizesteps", { await testResizeSteps(manager: manager) }),
             ("performancebudgets", { await testPerformanceBudgets(manager: manager) }),
             ("tabswitcher", { await testTabSwitcher(manager: manager) }),
             ("deletekey", { await testDeleteKey(manager: manager) }),
@@ -1466,10 +1729,14 @@ enum SelfTest {
             ("plugins", { await testPlugins() }),
             ("addonlaunch", { await testAddonLaunchCheck() }),
             ("easels", { await testEasels(manager: manager) }),
+            ("easelsafety", { await testEaselSafety(manager: manager) }),
+            ("librarylocks", { await testLibraryLocks(manager: manager) }),
             ("easelcanvas", { await testEaselPlugin("easelcanvas", manager: manager) }),
             ("easellive", { await testEaselLive(manager: manager) }),
+            ("easelsaves", { await testEaselSavesDone() }),
             ("addonstore", { await testAddonStore(manager: manager) }),
             ("addonpages", { await testAddonPages(manager: manager) }),
+            ("settingspreview", { await testSettingsPreview(manager: manager) }),
         ]
         // last: its background web view is briefly another window, which confuses the
         // traffic-light tests
@@ -1478,9 +1745,13 @@ enum SelfTest {
             ("extensionpage", { await testExtensionPageInTab() }),
             ("extensionviews", { await testExtensionViews() }),
             ("extensionpopup", { await testExtensionPopup() }),
+            ("addontabs", { await testAddonTabs(manager: manager) }),
+            ("framedcalls", { await testFramedCalls(manager: manager) }),
             ("tabcapturereach", { await testTabCaptureReach() }),
             ("userscriptworld", { await testUserScriptWorld() }),
             ("userscriptinstall", { await testUserScriptInstall() }),
+            ("userscriptexecute", { await testUserScriptExecute() }),
+            ("userscriptsites", { await testUserScriptSites() }),
             ("extensionmv2probe", { await testExtensionMV2Probe() }),
             ("extensionframerequests", { await testExtensionFrameRequests() }),
             ("extensionupdates", { await testExtensionUpdates() }),
@@ -1489,9 +1760,15 @@ enum SelfTest {
             ("diskwrites", { await testDiskWrites() }),
             ("dnrprofiles", { await testDNRProfiles() }),
             ("dnrhold", { await testDNRHold() }),
+            ("rulesjournal", { await testRulesJournal() }),
+            ("compatrelay", { await testCompatRelay() }),
             ("dnrwriters", { await testRuleWriters() }),
+            ("tidyplain", { await testTidyPlainTab(manager: manager) }),
+            ("actionbackground", { await testActionBackgroundTab() }),
+            ("dnrids", { await testRuleIds() }),
             ("blockerwrites", { await testBlockerWrites() }),
             ("durablewrites", { await testDurableWrites() }),
+            ("quitunsaved", { await testQuitUnsaved(manager: manager) }),
             ("extensionproof", { await testExtensionProof() }),
             ("extensionspage", { await testExtensionsPage() }),
             ("settingspaneburst", { await testSettingsPaneBurst() }),
@@ -1500,18 +1777,34 @@ enum SelfTest {
             ("extensionwindows", { await testExtensionWindows() }),
             ("searchengines", { testSearchEngines(manager: manager) }),
             ("searchengineshots", { await testSearchEngineShots(manager: manager) }),
+            ("webviewteardown", { await testWebViewTeardown(manager: manager) }),
             ("extensionapibridgeprobe", { await testExtensionAPIBridgeProbe() }),
+            ("extensionbridgeguards", { await testExtensionBridgeGuards(manager: manager) }),
             ("workerclients", { await testWorkerClientsProbe() }),
             ("incognitoextensions", { await testIncognitoExtensions(manager: manager) }),
+            ("incognitoaddon", { await testIncognitoAddonPage(manager: manager) }),
+            ("incognitoaddonpopup", { await testIncognitoAddonPopup(manager: manager) }),
+            ("addonlinks", { await testAddonLinks(manager: manager) }),
             ("incognitowarmpage", { await testIncognitoWarmPage(manager: manager) }),
+            ("incognitolasttab", { await testIncognitoLastTab() }),
+            ("incognitopopup", { await testIncognitoPopup(manager: manager) }),
             ("newtabpage", { await testNewTabPage(manager: manager) }),
         ]
+        let enhanced = Selector(("accessibilitySetEnhancedUserInterfaceAttribute:"))
+        let quietPerf: Set<String> = ["hotpathperf", "performancebudgets", "resizesteps", "sidebarjump", "guideddragperf"]
+        let setAX: (Bool) -> Void = { on in
+            if NSApp.responds(to: enhanced) { NSApp.perform(enhanced, with: NSNumber(value: on)) }
+        }
+        defer { setAX(false) }
         let run = plumbing
         Coverage.mark("_launch")
         for (name, test) in run where wants(name) {
             await yieldScreen(emit)
             // typing in a page hides the cursor until a real move, and hover tracking sleeps with it
             NSCursor.setHiddenUntilMouseMoves(false)
+            // a ⌘T bar a group left open shields the page from the next group's clicks
+            if manager.isCommandBarVisible { manager.isCommandBarVisible = false }
+            setAX(!quietPerf.contains(name))
             await test()
             if Coverage.mark(name) { emit("group \(name)") }
         }
@@ -1523,27 +1816,57 @@ enum SelfTest {
             await yieldScreen(emit)
             // typing in a page hides the cursor until a real move, and hover tracking sleeps with it
             NSCursor.setHiddenUntilMouseMoves(false)
+            // a ⌘T bar a group left open shields the page from the next group's clicks
+            if manager.isCommandBarVisible { manager.isCommandBarVisible = false }
+            setAX(!quietPerf.contains(name))
             await test()
             if Coverage.mark(name) { emit("group \(name)") }
         }
+        // only when named: it times the easel canvas and checks nothing
+        if groups.contains("easelprobe") {
+            await testEaselPlugin("easelprobe", manager: manager)
+            await probeEaselLive(manager: manager)
+        }
+        // only when named: it films through shotd
+        if groups.contains("splitjunction") { await testSplitVideo(manager: manager, junction: true) }
+        // only when named: it films through shotd
+        if groups.contains("iconpickershots") { await stageIconPickerShots(manager: manager) }
+        // only when named: it writes a picture of the lab's own window
+        if groups.contains("iconsuggestshots") { await testIconSuggestPlace(manager: manager, shot: true) }
         // only when named: a real fullscreen takes over a Space on the screen
         if groups.contains("lightsfullscreen") { await testLightsFullscreen() }
         if groups.contains("fullscreenescape") { await testFullScreenEscape(manager: manager) }
+        if groups.contains("edgepointer") { await testEdgePointer(manager: manager) }
         if groups.contains("lobbyfullscreen") { await testLobbyFullscreen(manager: manager) }
         // only when named: what youtube.com serves and how fast is not the suite's to hold still
         if groups.contains("miniplayerlive") { await testMiniPlayerLiveShorts(manager: manager) }
         // only when named: it closes every browser window, the suite's own among them
         if groups.contains("windowless") { await testWindowless() }
+        // only when named: it closes every browser window
+        if groups.contains("incognitopanel") {
+            _ = WebExtensionRuntime.controller(for: manager.currentProfile.id)
+            ExtensionManager.shared.isMasterEnabled = true
+            reportedCancel = true
+            await Task { @MainActor in await testIncognitoSidePanel(manager: manager) }.value
+        }
         // only when named: its first launch never ends and is killed from outside
         if groups.contains("windowspaces") { await testWindowSpaces(manager: manager) }
+        // only when named: its first launch quits itself, and its pages are served from outside
+        if groups.contains("splitrelaunch") { await testSplitRelaunch(manager: manager) }
         // only when named: five launches, of the kinds the script driving it makes
         if groups.contains("coldopen") { await testColdOpen(manager: manager) }
+        // only when named: its first launch quits itself
+        if groups.contains("historypreload") { await testHistoryPreload(manager: manager) }
+        // only when named: it needs a lab started on 1.1's data (tools/upgrade-lab.sh), over two launches
+        if groups.contains("upgrade") { await testUpgrade(manager: manager) }
         // only when named: its first launch never ends and is killed from outside
         if groups.contains("addonsquit") { await testAddonsQuit() }
         // only when named: it needs a nightly-packed lab and its catalogue served (tools/addons/nightly-lab.sh), over two launches
         if groups.contains("nightlycatalogue") { await testNightlyCatalogue(manager: manager) }
         // only when named: it needs a lab with a throwaway update key and its feeds served (tools/signed-feed-lab.sh)
         if groups.contains("signedfeed") { await testSignedFeed() }
+        // only when named: its LevelDB samples live under ~/.cache, outside the repo
+        if groups.contains("localstoragesamples") { await testLocalStorageSamples() }
         // only when named: 100,000 searches take minutes in a Debug build
         if groups.contains("answersfuzz") { testAnswersFuzz() }
         // only when named: it holds the window until a recording ends
@@ -1554,9 +1877,16 @@ enum SelfTest {
         let demos = Addons.ID.allCases.filter { groups.contains("addondemos") || groups.contains("demo-\($0.rawValue)") }
         if !demos.isEmpty { await stageAddonDemos(manager: manager, demos) }
         if groups.contains("addonpagesshots") { await stageAddonPagesShots(manager: manager) }
+        if groups.contains("agentpowersshots") { await stageAgentPowersShots(manager: manager) }
+        if groups.contains("acknowledgementsshots") { await stageAcknowledgementsShots() }
+        if groups.contains("tidyshots") { await stageTidyShots(manager: manager) }
         if groups.contains("addonstoredemos") { await testAddonStoreDemos() }
         // only when named: it writes pictures of the lab's own window
         if groups.contains("devmodeshots") { await stageDevModeShots(manager: manager) }
+        // only when named: it writes pictures of the lab's own window
+        if groups.contains("spacecoloursshots") { await testSpaceColours(manager: manager, shots: true) }
+        // only when named: it takes the front and samples itself
+        if groups.contains("guideddragperf") { await testGuidedDragPerf(manager: manager) }
         if groups.contains("designshots") { await stageDesignShots(manager: manager) }
         if groups.contains("radiishots") { await stageRadiusShots(manager: manager) }
         if groups.contains("easelsshots") { await stageEaselsShots(manager: manager) }
@@ -1568,6 +1898,7 @@ enum SelfTest {
         if groups.contains("backmenushots") { await stageBackMenuShots(manager: manager) }
         if groups.contains("zapshots") { await stageZapShots(manager: manager) }
         if groups.contains("parityshots") { await stageParityShots(manager: manager) }
+        if groups.contains("preloadfill") { await testPreloadFill(manager: manager) }
         if groups.contains("followershots") { await stageFollowerShots(manager: manager) }
         if groups.contains("askhistoryshots") { await testAskHistoryShots(manager: manager) }
         if groups.contains("sorttabsshots") { await stageSortTabsShots(manager: manager) }
@@ -1632,13 +1963,22 @@ final class SilentChallengeSender: NSObject, URLAuthenticationChallengeSender {
 }
 
 /// answers each request on 127.0.0.1 with the whole HTTP response `reply` makes for its path, and
-/// keeps each request's head, until `close()`
+/// keeps each request's head, until `close()`. As a CONNECT proxy it plays any host's port 80, and
+/// passes port 443 on to `securePort`, or refuses it
 nonisolated final class LiveLoopback: @unchecked Sendable {
     let port: UInt16
     let socket: Int32
     let lock = NSLock()
     var received: [String] = []
     var heads: [String] { lock.withLock { received } }
+    private var tunnelled: [String] = []
+    /// the CONNECT requests, which `heads` leaves out
+    var tunnelHeads: [String] { lock.withLock { tunnelled } }
+    private var secure: UInt16?
+    var securePort: UInt16? {
+        get { lock.withLock { secure } }
+        set { lock.withLock { secure = newValue } }
+    }
 
     init?(reply: @escaping @Sendable (_ path: String, _ port: UInt16) -> Data) {
         let fd = Darwin.socket(AF_INET, SOCK_STREAM, 0)
@@ -1679,6 +2019,16 @@ nonisolated final class LiveLoopback: @unchecked Sendable {
             head.append(contentsOf: buffer[..<count])
         }
         let text = String(decoding: head, as: UTF8.self)
+        if text.hasPrefix("CONNECT ") {
+            lock.withLock { tunnelled.append(text) }
+            let plain = text.prefix { $0 != "\r" }.contains(":80 "), secure = securePort
+            let answer = plain || secure != nil ? "200 Connection Established" : "502 Bad Gateway"
+            _ = Data("HTTP/1.1 \(answer)\r\n\r\n".utf8).withUnsafeBytes { write(client, $0.baseAddress, $0.count) }
+            if plain { return serve(client, reply: reply, port: port) }
+            if let secure { relay(client, to: secure) }
+            Darwin.close(client)
+            return
+        }
         lock.withLock { received.append(text) }
         let path = text.split(separator: " ").dropFirst().first.map(String.init) ?? "/"
         let response = reply(path, port)
@@ -1689,6 +2039,16 @@ nonisolated final class LiveLoopback: @unchecked Sendable {
             offset += written
         }
         Darwin.close(client)
+    }
+
+    private func relay(_ client: Int32, to port: UInt16) {
+        let relay = Process(), stream = FileHandle(fileDescriptor: client)
+        relay.executableURL = URL(filePath: "/usr/bin/nc")
+        relay.arguments = ["127.0.0.1", "\(port)"]
+        relay.standardInput = stream
+        relay.standardOutput = stream
+        try? relay.run()
+        relay.waitUntilExit()
     }
 
     func close() { Darwin.close(socket) }
@@ -1764,11 +2124,11 @@ extension SelfTest {
                 record(
                     "switcher: \(way) from the third space onto a tab in space \(Int(index) + 1) lands whole",
                     picked === target && manager.selectedSpaceID == space.id && manager.selectedTab === target
-                        && manager.displayedContentTab === target && manager.spacePagePosition == index
+                        && manager.spacePagePosition == index
                         && manager.backdropPosition == index && manager.tintPosition == index && strip
                         && target.webView.window === window && !switcher.isActive
                         && rest != nil && row.map { abs($0 - (rest ?? 0)) < 2 } == true,
-                    "picked \(picked?.displayTitle ?? "nil"), space \(manager.currentSpace.name), tab \(manager.selectedTab?.displayTitle ?? "nil"), shown \(manager.displayedContentTab?.displayTitle ?? "nil"), page \(manager.spacePagePosition), backdrop \(manager.backdropPosition), tint \(manager.tintPosition), strip in order \(strip), on screen \(target.webView.window === window), its row at \(row.map { "\($0)" } ?? "nil") for \(rest.map { "\($0)" } ?? "nil")")
+                    "picked \(picked?.displayTitle ?? "nil"), space \(manager.currentSpace.name), tab \(manager.selectedTab?.displayTitle ?? "nil"), page \(manager.spacePagePosition), backdrop \(manager.backdropPosition), tint \(manager.tintPosition), strip in order \(strip), on screen \(target.webView.window === window), its row at \(row.map { "\($0)" } ?? "nil") for \(rest.map { "\($0)" } ?? "nil")")
             }
         }
     }

@@ -30,13 +30,27 @@ extension SelfTest {
         let supported = (try? await tab.webView.evaluateJavaScript(js)) as? Bool
         record("no webkit pip: a video can't enter WebKit's PiP", supported == false, "\(String(describing: supported))")
 
-        // the panel holds the page's web view, so a page going away must take it down
+        // the page menu's item as WebKit hands it over with its own PiP off
+        func menuItem(on tab: BrowserTab) async -> NSMenuItem? {
+            let menu = NSMenu()
+            menu.autoenablesItems = false
+            let item = menu.addItem(withTitle: "Enter Picture in Picture", action: nil, keyEquivalent: "")
+            item.identifier = NSUserInterfaceItemIdentifier("WKMenuItemIdentifierTogglePictureInPicture")
+            item.isEnabled = false
+            guard
+                let event = NSEvent.mouseEvent(
+                    with: .rightMouseDown, location: .zero, modifierFlags: [], timestamp: 0, windowNumber: tab.webView.window?.windowNumber ?? 0,
+                    context: nil, eventNumber: 0, clickCount: 1, pressure: 1)
+            else { return nil }
+            tab.webView.willOpenMenu(menu, with: event)
+            await settle(.seconds(2)) { item.isEnabled }
+            return item
+        }
         let player = manager.miniPlayer
-
         // WebKit passes TogglePictureInPicture disabled on a menu with autoenablesItems = false
         // because `_allowsPictureInPictureMediaPlayback` is off; ArtemisWebView re-enables and
-        // wires it to the mini-player
-        func makePiPMenu() -> (NSMenu, NSMenuItem, NSEvent)? {
+        // wires it to the mini-player once the top-level document has a video
+        func makePiPMenu(on targetTab: BrowserTab) -> (NSMenu, NSMenuItem, NSEvent)? {
             let menu = NSMenu()
             menu.autoenablesItems = false
             let pip = NSMenuItem(title: "Enter Picture in Picture", action: nil, keyEquivalent: "")
@@ -45,19 +59,20 @@ extension SelfTest {
             menu.addItem(pip)
             guard let event = NSEvent.mouseEvent(
                 with: .rightMouseDown, location: .zero, modifierFlags: [], timestamp: 0,
-                windowNumber: tab.webView.window?.windowNumber ?? 0, context: nil, eventNumber: 0,
+                windowNumber: targetTab.webView.window?.windowNumber ?? 0, context: nil, eventNumber: 0,
                 clickCount: 1, pressure: 1)
             else { return nil }
             return (menu, pip, event)
         }
 
-        if let (menu, pip, event) = makePiPMenu() {
+        if let (menu, pip, event) = makePiPMenu(on: tab) {
             tab.webView.willOpenMenu(menu, with: event)
+            await settle(.seconds(2)) { pip.isEnabled }
             let enabled = pip.isEnabled && pip.target === tab.webView && pip.action != nil
             if let action = pip.action { NSApp.sendAction(action, to: pip.target, from: pip) }
             let entered = player.isActive && player.tab === tab
             var exitTitle = ""
-            if let (menu2, pip2, event2) = makePiPMenu() {
+            if let (menu2, pip2, event2) = makePiPMenu(on: tab) {
                 tab.webView.willOpenMenu(menu2, with: event2)
                 exitTitle = pip2.title
                 if let action = pip2.action { NSApp.sendAction(action, to: pip2.target, from: pip2) }
@@ -74,8 +89,9 @@ extension SelfTest {
         let other = manager.newTab(url: nil, select: false)
         await load(other, html: "<html><body><video controls></video></body></html>")
         player.toggle(other)
-        if let (menu, pip, event) = makePiPMenu() {
+        if let (menu, pip, event) = makePiPMenu(on: tab) {
             tab.webView.willOpenMenu(menu, with: event)
+            await settle(.seconds(2)) { pip.isEnabled }
             if let action = pip.action { NSApp.sendAction(action, to: pip.target, from: pip) }
         }
         await settle { player.isActive && player.tab === tab }
@@ -92,8 +108,9 @@ extension SelfTest {
             locking.currentSpace.requiresUnlock = true
             let unlocked = manager.spaces.filter { $0.requiresUnlock && !SpaceLock.shared.isLocked($0) }
             NotificationCenter.default.post(name: NSApplication.didResignActiveNotification, object: NSApp)
-            if let (menu, pip, event) = makePiPMenu() {
+            if let (menu, pip, event) = makePiPMenu(on: lockedTab) {
                 lockedTab.webView.willOpenMenu(menu, with: event)
+                try? await Task.sleep(for: .milliseconds(100))
                 record(
                     "mini-player: context menu PiP stays disabled behind a locked space",
                     SpaceLock.shared.isLocked(locking.currentSpace) && !pip.isEnabled,
@@ -104,6 +121,14 @@ extension SelfTest {
         }
         locking.windowWillClose()
 
+        let framed = manager.newTab(url: nil, select: false)
+        await load(framed, html: "<html><body><iframe srcdoc='<video controls></video>'></iframe></body></html>")
+        record(
+            "mini-player: the page menu doesn't offer it for a video in a frame, which it can't take",
+            await menuItem(on: framed)?.isEnabled == false)
+        manager.close(framed)
+
+        // the panel holds the page's web view, so a page going away must take it down
         player.toggle(tab)
         let opened = player.isActive
         manager.close(tab)

@@ -75,6 +75,7 @@ struct PeekView: View {
             .overlay(alignment: .topTrailing) {
                 if tabManager.isFindBarVisible { FindBar(tab: tab) }
             }
+            .pageQuestions(permission: tabManager.peekPermissionRequest, fill: tabManager.peekAgentFill)
             .pageDialog(for: tab)
         }
         .background(Color(white: scheme == .dark ? 0.1 : 0.9))
@@ -139,8 +140,8 @@ struct PeekView: View {
     private func startEscMonitor() {
         stopEscMonitor()
         escMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak tabManager, weak tab] event in
-            guard event.keyCode == 53,  // Esc
-                let tabManager, let tab, !tab.isPointerLocked,
+            guard event.keyCode == 53, !PointerLock.isHeld,  // Esc
+                let tabManager, let tab,
                 let window = event.window, BrowserWindows.shared.manager(for: window) === tabManager,
                 tab.pendingDialog == nil,
                 (window.firstResponder as? NSTextInputClient)?.hasMarkedText() != true

@@ -169,7 +169,7 @@ extension SelfTest {
             }
             QuickLaunch.toggle()
             try? await Task.sleep(for: .seconds(1))
-            if let launcher = NSApp.windows.first(where: { $0 is NSPanel && $0.isKeyWindow }) {
+            if let launcher = QuickLaunch.panel, launcher.isVisible {
                 shoot(launcher, "QuickLaunch-\(dark ? "dark" : "light").png")
             }
             QuickLaunch.toggle()

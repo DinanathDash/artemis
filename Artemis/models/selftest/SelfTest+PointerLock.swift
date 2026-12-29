@@ -23,7 +23,7 @@ extension SelfTest {
             }
         }
 
-        let probeTab = manager.newTab(url: nil, select: false)
+        let probeTab = BrowserTab()
         let respondsRequest = probeTab.responds(to: Selector(("_webViewDidRequestPointerLock:completionHandler:")))
         let respondsLose = probeTab.responds(to: Selector(("_webViewDidLosePointerLock:")))
         let respondsLegacy = probeTab.responds(to: Selector(("_webViewRequestPointerLock:")))
@@ -52,6 +52,9 @@ extension SelfTest {
             </body></html>
             """
         await load(probeTab, html: keyHTML)
+        NSApp.activate(ignoringOtherApps: true)
+        becomeKey(probeWindow)
+        await settle(.seconds(5)) { NSApp.isActive && probeWindow.isKeyWindow }
         probeWindow.makeFirstResponder(probeTab.webView)
         if let wDown = NSEvent.keyEvent(
             with: .keyDown, location: .zero, modifierFlags: [],
@@ -80,7 +83,7 @@ extension SelfTest {
         probeTab.webView.removeFromSuperview()
         host.tab = nil
         probeWindow.close()
-        manager.close(probeTab)
+        probeTab.retire()
         record(
             "game keys: unhandled non-Command page keyDown reaches JS without beeping while Command keys pass through",
             seenKeys == 1 && plainSuper == 0 && plainBeeps == 0 && cmdSuper == 1,
@@ -135,7 +138,7 @@ extension SelfTest {
         // Command bar visible rejects delegate requests
         manager.isCommandBarVisible = true
         var refused = true
-        tab._webView(tab.webView, didRequestPointerLockWithCompletionHandler: { refused = $0 })
+        tab._webViewDidRequestPointerLock(tab.webView, completionHandler: { refused = $0 })
         manager.isCommandBarVisible = false
         record(
             "pointer lock: refused while command bar is open",
@@ -145,8 +148,16 @@ extension SelfTest {
         // Delegate grant clears hovered link, skips EdgeOverhang WindowServer asks, and resets on navigation commit
         if window.isKeyWindow {
             manager.hoveredLinkURL = URL(string: "https://hover.pointerlock.selftest.example/")
+            let mid = tab.webView.convert(NSPoint(x: tab.webView.bounds.midX, y: tab.webView.bounds.midY), to: nil)
+            if let down = NSEvent.mouseEvent(
+                with: .leftMouseDown, location: mid, modifierFlags: [],
+                timestamp: ProcessInfo.processInfo.systemUptime, windowNumber: window.windowNumber,
+                context: nil, eventNumber: 0, clickCount: 1, pressure: 1)
+            {
+                tab.webView.mouseDown(with: down)
+            }
             var granted = false
-            tab._webView(tab.webView, didRequestPointerLockWithCompletionHandler: { granted = $0 })
+            tab._webViewDidRequestPointerLock(tab.webView, completionHandler: { granted = $0 })
             let hoverCleared = manager.hoveredLinkURL == nil
             EdgeOverhang.asked = []
             if let move = NSEvent.mouseEvent(
@@ -162,7 +173,7 @@ extension SelfTest {
                 timestamp: ProcessInfo.processInfo.systemUptime, windowNumber: window.windowNumber,
                 context: nil, characters: "w", charactersIgnoringModifiers: "w", isARepeat: false, keyCode: 13
             ).map { !AppDelegate.isTabSwitchKey($0) } == true
-            let diag = "win=\(tab.webView.window === window) key=\(window.isKeyWindow) hidden=\(tab.webView.isHiddenOrHasHiddenAncestor) shown=\(manager.displayedContentTab === tab) url=\(tab.url?.absoluteString ?? "nil") err=\(tab.loadError ?? "none")"
+            let diag = "win=\(tab.webView.window === window) key=\(window.isKeyWindow) hidden=\(tab.webView.isHiddenOrHasHiddenAncestor) shown=\(manager.selectedTab === tab) url=\(tab.url?.absoluteString ?? "nil") err=\(tab.loadError ?? "none")"
             let wasLocked = granted && tab.isPointerLocked
             await navigate(tab, to: URL(string: "https://reset.pointerlock.selftest.example/")!)
             record(

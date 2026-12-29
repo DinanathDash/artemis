@@ -27,8 +27,15 @@ struct ArtemisApp: App {
     @State private var seedManager: TabManager
     @State private var windows = BrowserWindows.shared
     /// the focused window's manager, mirrored into `@State`: menu items refresh
-    /// only against `@State`, never against `windows.current`
-    @State private var focusedManager: TabManager?
+    /// only against `@State`, never against `windows.current`. Weak: a menu keeps
+    /// its last build, and the window it was built for, until it next opens
+    @State private var focus = Focus()
+    private var focusedManager: TabManager? { focus.manager }
+
+    private final class Focus {
+        weak var manager: TabManager?
+        init(_ manager: TabManager? = nil) { self.manager = manager }
+    }
     /// the Edit menu's Undo and Redo, which `UndoRoute` names and routes
     @State private var undoRoute = UndoRoute.shared
     @State private var plugins = AddonPlugins.shared
@@ -37,6 +44,7 @@ struct ArtemisApp: App {
     /// which pinned extension ⌘E reaches next
     @State private var extensionCycleIndex = 0
     @AppStorage(BrowserToolbar.shownKey) private var showsToolbar = false
+    @AppStorage(LinkCopy.swappedKey) private var copiesLinksClean = false
     @AppStorage(WindowChrome.tabsOnTopKey) private var storedTabsOnTop = false
     private var tabsOnTop: Bool { WindowChrome.allowsTop(storedTabsOnTop) }
     @AppStorage(WindowChrome.sidebarOnRightKey) private var sidebarOnRight = false
@@ -81,7 +89,21 @@ struct ArtemisApp: App {
 
     init() {
         #if ARTEMIS_LAB
+            LabClipboard.install()
+            // an exception crashes at its raise: one caught by AppKit leaves Swift concurrency's state stale
+            UserDefaults.standard.register(defaults: ["NSApplicationCrashOnExceptions": true])
             Bench.mark("ArtemisApp.init")
+            if Bench.isLaunchRequested {
+                Bench.launchBusy.start()
+                for (name, note) in [("will finish launching", NSApplication.willFinishLaunchingNotification), ("did become active", NSApplication.didBecomeActiveNotification), ("window did update", NSWindow.didUpdateNotification), ("app will update", NSApplication.willUpdateNotification), ("windows restored", NSApplication.didFinishRestoringWindowsNotification), ("window became key", NSWindow.didBecomeKeyNotification)] {
+                    NotificationCenter.default.addObserver(forName: note, object: nil, queue: nil) { _ in Bench.markOnce(name) }
+                }
+                DispatchQueue.main.async { Bench.markOnce("main queue: first turn") }
+                let entered = CFRunLoopObserverCreateWithHandler(nil, CFRunLoopActivity.entry.rawValue | CFRunLoopActivity.afterWaiting.rawValue, true, 0) { _, activity in
+                    Bench.markOnce(activity == .entry ? "run loop: first entry" : "run loop: first wake")
+                }
+                CFRunLoopAddObserver(CFRunLoopGetMain(), entered, .commonModes)
+            }
         #endif
         // before anything saves a session, which would read as an existing install
         _ = Onboarding.isDue
@@ -100,7 +122,7 @@ struct ArtemisApp: App {
 
     private func syncFocusedManager() {
         let current = windows.current
-        if focusedManager !== current { focusedManager = current }
+        if focusedManager !== current { focus = Focus(current) }
     }
 
     private func windowContent(_ root: some View) -> some View {
@@ -108,7 +130,7 @@ struct ArtemisApp: App {
             .environment(ExtensionManager.shared)
             .navigationTitle("")
             .onDisappear {
-                if windows.current == nil, focusedManager != nil { focusedManager = nil }
+                if windows.current == nil, focusedManager != nil { focus = Focus() }
             }
     }
 
@@ -247,7 +269,7 @@ struct ArtemisApp: App {
             .keyboardShortcut(shortcuts[.duplicate])
             .disabled(strip?.unlockedContentTab?.url == nil)
 
-            Button("Clear Today's Tabs") {
+            Button("Clear Unpinned Tabs") {
                 strip?.clearTodayTabs()
             }
             .keyboardShortcut(shortcuts[.clearToday])
@@ -271,17 +293,18 @@ struct ArtemisApp: App {
 
             Divider()
 
-            Button("Copy Page Link") {
-                tabManager.unlockedContentTab?.copyLink()
+            Button(LinkCopy.title(shift: true, swapped: copiesLinksClean)) {
+                let tab = tabManager.frontPage
+                Task { await LinkCopy.copyHighlighted(or: tab) }
             }
             .keyboardShortcut(shortcuts[.copyURL])
-            .disabled(tabManager.unlockedContentTab?.url == nil)
+            .disabled(tabManager.frontPage == nil && !tabManager.isCommandBarVisible)
 
             Button("Copy Page Link as Markdown") {
-                tabManager.unlockedContentTab?.copyLink(asMarkdown: true)
+                tabManager.frontPage?.copyMarkdownLink()
             }
             .keyboardShortcut(shortcuts[.copyMarkdown])
-            .disabled(tabManager.unlockedContentTab?.url == nil)
+            .disabled(tabManager.frontPage?.url == nil)
 
             Divider()
 
@@ -546,7 +569,7 @@ struct ArtemisApp: App {
 
                 Divider()
 
-                Button("Picture in Picture") {
+                Button("Mini-Player") {
                     tabManager.togglePictureInPicture()
                 }
                 .keyboardShortcut(shortcuts[.pip])
@@ -597,7 +620,7 @@ struct ArtemisApp: App {
                 .keyboardShortcut(shortcuts[.reload])
                 .disabled(tabManager.unlockedContentTab?.url == nil)
 
-                Button("Reload From Origin") {
+                Button("Reload from Origin") {
                     tabManager.unlockedContentTab?.reloadFromOrigin()
                 }
                 .keyboardShortcut(shortcuts[.reloadFromOrigin])
@@ -675,12 +698,12 @@ struct ArtemisApp: App {
                 Divider()
 
                 Button("History") {
-                    shown(browser).openLibrary(.history)
+                    shown(browser).openLibrary(.archive, showing: .history)
                 }
                 .keyboardShortcut(shortcuts[.history])
 
                 Button("Archive") {
-                    shown(browser).openLibrary(.archive)
+                    shown(browser).openLibrary(.archive, showing: .tabs)
                 }
                 .keyboardShortcut(shortcuts[.archive])
 
@@ -834,18 +857,45 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     /// a quit first lands the rule writes extension backgrounds hold while they start, waiting up to 5 s
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
-        ExtensionManager.shared.landHeldWrites { NSApp.reply(toApplicationShouldTerminate: true) } ? .terminateLater : .terminateNow
+        let waits = ExtensionManager.shared.landHeldWrites { NSApp.reply(toApplicationShouldTerminate: self.mayQuit()) }
+        return waits ? .terminateLater : mayQuit() ? .terminateNow : .terminateCancel
+    }
+
+    /// saves everything while nothing is torn down yet; the user decides when a write can't land.
+    /// AppKit drops ⌘Q and quit events meanwhile, but a direct `NSApp.terminate` closes at once
+    private func mayQuit() -> Bool {
+        saveStores()
+        let unsaved = UnsavedAtQuit.afterTrying()
+        guard !unsaved.isNothing else { return true }
+        let alert = NSAlert()
+        (alert.messageText, alert.informativeText) = (unsaved.title, unsaved.message)
+        let cancel = alert.addButton(withTitle: "Cancel")
+        alert.addButton(withTitle: "Quit Anyway")
+        // a button holds one key: Return here, Esc on an unseen one that presses it
+        cancel.keyEquivalent = "\r"
+        let escape = NSButton(title: "", target: cancel, action: #selector(NSButton.performClick(_:)))
+        escape.frame = .zero
+        escape.keyEquivalent = "\u{1B}"
+        escape.isTransparent = true
+        escape.setAccessibilityElement(false)
+        alert.layout()
+        alert.window.contentView?.addSubview(escape)
+        NSApp.activate()
+        guard alert.runModal() == .alertSecondButtonReturn else {
+            Updates.shared.quitCancelled()
+            return false
+        }
+        // pages kept running behind the question
+        saveStores()
+        return true
     }
 
     /// every debounced or queued store write, made synchronously: a quit from
     /// the front never leaves `.active`, so `scenePhase` alone misses it
-    func applicationWillTerminate(_ notification: Notification) {
-        BrowserWindows.shared.quitting = true
-        for manager in BrowserWindows.shared.mainManagers {
-            manager.endAgent()
-            manager.touchOnScreen()
-        }
-        AgentBridge.shared.closeRepls()
+    private func saveStores() {
+        for manager in BrowserWindows.shared.mainManagers { manager.touchOnScreen() }
+        // the archive clock of an agent's tab starts when the agent lets go, which a quit makes it do
+        for tab in BrowserCore.shared.spaces.flatMap(\.tabs) where tab.agentName != nil { tab.touch() }
         BrowserWindows.shared.browserOrSeed?.saveNow()
         TabNameStore.shared.saveNow()
         for profile in BrowserCore.shared.profiles { profile.saveNow() }
@@ -853,10 +903,23 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         RoutingStore.shared.saveNow()
         WebApps.shared.saveNow()
         AutofillStore.shared.saveNow()
+    }
+
+    /// `mayQuit` has saved the stores
+    func applicationWillTerminate(_ notification: Notification) {
+        BrowserWindows.shared.quitting = true
+        ExtensionManager.shared.keepRulesJournals()
+        for manager in BrowserWindows.shared.mainManagers {
+            manager.endAgent()
+            manager.dropTopHit()
+        }
+        AgentBridge.shared.closeRepls()
+        DownloadManager.shared.cancelRunning()
         PasswordStore.saveNow()
         Addons.capture?.flushAll()
         Addons.easels?.flushAll()
         AppStorageLocation.retryUnsavedNow()
+        FullTextIndex.settleNow()
         // a page's notifications die with its document
         UNUserNotificationCenter.current().removeAllDeliveredNotifications()
     }
@@ -870,6 +933,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         ScoutWindow.watchActivation()
         _ = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { event in
             if Shortcuts.shared.record(event) || Self.tiles(event) || Shortcuts.shared.runBarAction(event) { return nil }
+            if KeyCombo(event) == KeyCombo("c", .command) { LinkCopy.cleanNextCopy() }
             // under keyboard navigation SwiftUI's own Tab skips the sidebar's nested hosting views; AppKit's
             // key-view loop holds every sidebar control in reading order
             if event.keyCode == 48, NSApp.isFullKeyboardAccessEnabled,
@@ -881,12 +945,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 return nil
             }
             let fKey = event.charactersIgnoringModifiers?.unicodeScalars.first.map { (0xF704...0xF726).contains($0.value) } == true
-            guard fKey || !event.modifierFlags.isDisjoint(with: [.command, .control]),
-                let menu = NSApp.mainMenu
-            else { return event }
-            guard let (holder, index) = Self.tabSwitchItem(in: Self.refresh(menu, for: event), for: event) else { return event }
-            holder.performActionForItem(at: index)
-            return nil
+            guard fKey || !event.modifierFlags.isDisjoint(with: [.command, .control]), let menu = NSApp.mainMenu else { return event }
+            if let (holder, index) = Self.keyItem(in: Self.refresh(menu, for: event), for: event) {
+                holder.performActionForItem(at: index)
+                return nil
+            }
+            return Self.selectSpace(for: event) ? nil : event
         }
         Lobby.install()
         // ⌘⌥N from any app
@@ -896,6 +960,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         SpotlightIndex.scheduleRefresh()
         // Safari exports a quit or crash left unpacked
         try? FileManager.default.removeItem(at: SafariImport.exports)
+        UnfinishedDownloads.clear()
         if AppStorageLocation.reportsAndUpdates() {
             Diagnostics.watchExceptions()
             Task { await Reports.run() }
@@ -945,9 +1010,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     private static let keyModifiers: NSEvent.ModifierFlags = [.command, .shift, .option, .control]
 
-    /// only the menus holding an item for the key and its modifiers; every menu when none does, as
-    /// an item may only appear once its menu updates. Keys are read through ⌘'s layout, as AppKit
-    /// matches them (Dvorak – QWERTY ⌘)
+    /// the menus holding an item for the key and its modifiers, each after the menus above it, as a submenu's
+    /// items are written from its parent's last update; every menu when none does, as an item may only
+    /// appear once its menu updates. Keys are read through ⌘'s layout, as AppKit matches them
     static func refresh(_ menu: NSMenu, for event: NSEvent) -> [NSMenu] {
         let keys = Set([event.charactersIgnoringModifiers, event.characters(byApplyingModifiers: .command)].compactMap { $0?.lowercased() }.filter { !$0.isEmpty })
         let modifiers = event.modifierFlags.intersection(keyModifiers)
@@ -962,9 +1027,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             refresh(menu)
             return []
         }
+        var updated = Set<ObjectIdentifier>()
         for holder in holders {
-            holder.delegate?.menuNeedsUpdate?(holder)
-            holder.update()
+            for level in sequence(first: holder, next: \.supermenu).prefix(while: { $0 !== menu }).reversed()
+            where updated.insert(ObjectIdentifier(level)).inserted {
+                level.delegate?.menuNeedsUpdate?(level)
+                level.update()
+            }
         }
         return holders
     }
@@ -983,19 +1052,39 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     /// Next Tab and Previous Tab's keys switch tabs from the key monitor, before AppKit's search of every menu and before the
-    /// page; not under a modal panel, nor in the Web Inspector, whose own panels switch on them
+    /// page; not under a modal panel, nor in the Web Inspector, nor over the launcher
     static func isTabSwitchKey(_ event: NSEvent) -> Bool {
-        guard PerfFlags.reservesTabKeys, NSApp.modalWindow == nil, !inInspector(event.window), let combo = KeyCombo(event)
-        else { return false }
-        return [ShortcutCommand.nextTab, .previousTab].contains(where: { Shortcuts.shared.combo($0) == combo })
+        guard ownsKeys(event), let combo = KeyCombo(event) else { return false }
+        return PerfFlags.reservesTabKeys
+            && [ShortcutCommand.nextTab, .previousTab].contains(where: { Shortcuts.shared.combo($0) == combo })
     }
 
-    static func tabSwitchItem(in menus: [NSMenu], for event: NSEvent) -> (NSMenu, Int)? {
-        guard isTabSwitchKey(event), let combo = KeyCombo(event) else { return nil }
+    /// Next Tab and Previous Tab's keys, and ⌃ with a digit, fire their own item from the key monitor: before the page, and
+    /// before AppKit's search of every menu, where ⌃⇧3 takes ⌃3. Not under a modal panel, nor in the Web Inspector, whose
+    /// own panels switch on them, nor over the launcher
+    static func keyItem(in menus: [NSMenu], for event: NSEvent) -> (NSMenu, Int)? {
+        guard ownsKeys(event), let combo = KeyCombo(event),
+            combo.key.isNumber && combo.modifiers.contains(.control) || isTabSwitchKey(event)
+        else { return nil }
         for menu in menus {
             if let index = menu.items.firstIndex(where: { $0.isEnabled && KeyCombo($0) == combo }) { return (menu, index) }
         }
         return nil
+    }
+
+    /// ⌃N with no enabled item to answer it selects space N, as the item would: the Spaces menu keeps the items of its
+    /// last build until it next updates, which a key's refresh does not always finish
+    private static func selectSpace(for event: NSEvent) -> Bool {
+        guard ownsKeys(event), let combo = KeyCombo(event), combo.modifiers == .control, let digit = combo.key.wholeNumberValue,
+            let manager = BrowserWindows.shared.manager(for: event.window), manager.isSharedBrowser,
+            manager.spaces.indices.contains(digit - 1)
+        else { return false }
+        manager.selectSpace(at: digit - 1)
+        return true
+    }
+
+    private static func ownsKeys(_ event: NSEvent) -> Bool {
+        NSApp.modalWindow == nil && !inInspector(event.window) && event.window !== QuickLaunch.panel
     }
 
     private static func inInspector(_ window: NSWindow?) -> Bool {
@@ -1005,8 +1094,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         return named(window) || responders?.contains { named($0) } == true
     }
 
-    private static func menus(in menu: NSMenu) -> [NSMenu] {
-        [menu] + menu.items.compactMap(\.submenu).flatMap { menus(in: $0) }
+    static func menus(in menu: NSMenu) -> [NSMenu] {
+        [menu] + menu.items.compactMap(\.submenu).flatMap(menus(in:))
     }
 
     /// a page handed off from another device opens in a tab, not a Scout window
